@@ -11,6 +11,8 @@ use moly_protocol::{
     ToolResult, ToolsRegister,
 };
 use serde_json::{Value, json};
+#[path = "pressure.rs"]
+mod pressure;
 #[path = "../support/provider_process.rs"]
 mod provider_process;
 use std::{error::Error, future::Future, io, sync::Arc, time::Duration};

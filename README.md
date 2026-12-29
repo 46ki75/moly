@@ -267,6 +267,12 @@ are returned to the model as [correlated tool results](docs/protocol.md#tool-exe
 to correct its request or ask for help. Runtime faults still fail the run. Tools
 are not automatically retried. Only `read_file` is enabled by default.
 
+If a normal run fails with `provider_request_too_large`, the Agent Server has
+already accepted your message. Earlier actions may have taken effect. Check
+before repeating them. Use `/new` to start a fresh session on your next message.
+Moly does not retry the run or clear the session automatically. In `--direct`
+mode, failed turns are discarded.
+
 This is a single-line REPL, not a full-screen TUI: no streaming output, multiline
 editor, persistent input history, completion, or session browser. `/new` does not
 delete the old Agent Server-owned session in normal mode; direct mode has no saved

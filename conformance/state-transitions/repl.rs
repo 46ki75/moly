@@ -266,7 +266,8 @@ async fn repl_keeps_context_recovers_rejections_and_resets_without_stopping_serv
         respond(stream, 500, "provider-body-must-not-appear").await?;
         let (stdout, stderr) = cli.finish().await?;
         assert_eq!(stdout, "fresh-answer\nmoly> moly> ");
-        assert!(stderr.contains("run failed:"));
+        assert!(stderr.contains("run failed: provider_error:"));
+        assert!(!stderr.contains("/new"));
         assert!(!stderr.contains("provider-body-must-not-appear"));
         assert!(!stderr.contains("must-not-be-used"));
         assert!(server.is_running()?);
@@ -279,6 +280,81 @@ async fn repl_keeps_context_recovers_rejections_and_resets_without_stopping_serv
             old_session
         );
         replay.close();
+        observer.close();
+        server.stop().await?;
+        Ok::<_, TestError>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn oversized_request_keeps_the_accepted_message_until_explicit_new() -> Result<(), TestError>
+{
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (directory, endpoint, mut server, listener, observer) = fixture(true).await?;
+        let mut cli = Cli::spawn(&endpoint, directory.path())?;
+        cli.prompt().await?;
+        cli.send("private-message\n").await?;
+        let (_, stream) = request(&listener).await?;
+        let session = cli.session(&server).await?;
+
+        // The results alone fill the 1 MiB frame before the next step reaches HTTP.
+        std::fs::write(
+            directory.path().join("private-file"),
+            "private-".repeat(8192),
+        )?;
+        let calls: Vec<_> = (0..16)
+            .map(|id| {
+                json!({"id":format!("read-{id}"), "type":"function", "function":{
+                    "name":"read_file", "arguments":r#"{"path":"private-file"}"#
+                }})
+            })
+            .collect();
+        respond_body(
+            stream,
+            200,
+            json!({"choices":[{
+                "finish_reason":"tool_calls", "message":{"role":"assistant", "tool_calls":calls}
+            }]}),
+        )
+        .await?;
+        tokio::select! {
+            biased;
+            _ = listener.accept() => return Err("unexpected HTTP after oversized step".into()),
+            prompt = cli.prompt() => assert_eq!(prompt?, "moly> "),
+        }
+        let diagnostic = cli.diagnostic().await?;
+        assert!(diagnostic.starts_with("run failed: provider_request_too_large:"));
+        assert!(!diagnostic.contains("private-") && !diagnostic.contains("must-not-be-used"));
+        assert!(diagnostic.contains("Your message was accepted"));
+        assert!(diagnostic.contains("may already have taken effect"));
+        assert!(diagnostic.contains("/new to start a fresh session"));
+
+        cli.send("follow-up\n").await?;
+        let (body, stream) = request(&listener).await?;
+        assert!(
+            body["messages"]
+                == json!([
+                    {"role":"user", "content":"private-message"},
+                    {"role":"user", "content":"follow-up"}
+                ])
+        );
+        respond(stream, 200, "done").await?;
+        assert_eq!(cli.prompt().await?, "done\nmoly> ");
+
+        cli.send("/new\nfresh\n").await?;
+        assert_eq!(
+            cli.prompt().await?,
+            "New conversation on the next message.\nmoly> "
+        );
+        let (body, stream) = request(&listener).await?;
+        assert_ne!(cli.session(&server).await?, session);
+        assert!(body["messages"] == json!([{"role":"user", "content":"fresh"}]));
+        respond(stream, 200, "recovered").await?;
+        assert_eq!(
+            cli.finish().await?,
+            ("recovered\nmoly> ".into(), String::new())
+        );
         observer.close();
         server.stop().await?;
         Ok::<_, TestError>(())
