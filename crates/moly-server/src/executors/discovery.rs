@@ -4,17 +4,16 @@ mod observations;
 
 use super::{ReadFailure, path_argument, read_content};
 pub(super) use moly_protocol::workspace::LIST_DIRECTORY as LIST;
-use moly_protocol::workspace::{MAX_OBSERVATION_BYTES as MAX_OUTPUT, MAX_PATH_BYTES};
+use moly_protocol::workspace::{
+    MAX_LIST_ENTRIES as MAX_ENTRIES, MAX_OBSERVATION_BYTES as MAX_OUTPUT, MAX_PATH_BYTES,
+    MAX_PATH_COMPONENTS as MAX_COMPONENTS, MAX_SCAN_ENTRIES as MAX_SCAN,
+};
 use serde_json::{Value, json};
 use std::{
     fs::Metadata,
     path::{Path, PathBuf},
 };
 use tokio::fs;
-
-const MAX_COMPONENTS: usize = 32;
-const MAX_SCAN: usize = 512;
-const MAX_ENTRIES: usize = 128;
 
 pub(super) async fn execute(
     root: &Path,

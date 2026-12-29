@@ -20,8 +20,18 @@ pub const MAX_FILE_BYTES: u64 = 64 * 1024;
 pub const MAX_READ_OUTPUT_BYTES: u64 = br#"{"content":""}"#.len() as u64 + 6 * MAX_FILE_BYTES;
 /// UTF-8 byte limit for a discovery path (not the legacy whole-file reader).
 pub const MAX_PATH_BYTES: usize = 1024;
+/// Maximum number of components in a discovery path.
+pub const MAX_PATH_COMPONENTS: usize = 32;
+/// Maximum directory entries examined, excluding one lookahead for truncation.
+pub const MAX_SCAN_ENTRIES: usize = 512;
+/// Maximum entries returned in one listing, even when more fit in the byte budget.
+pub const MAX_LIST_ENTRIES: usize = 128;
+/// Maximum matching line numbers across all files in a single search.
+pub const MAX_SEARCH_HITS: usize = 64;
 /// Compact JSON output budget for listings, line windows and search.
 pub const MAX_OBSERVATION_BYTES: usize = 16 * 1024;
+/// Bytes reserved for the line window envelope, including both line numbers.
+pub const WINDOW_ENVELOPE_BYTES: usize = 96;
 /// Maximum number of complete lines per read window.
 pub const MAX_LINES: usize = 200;
 /// Maximum number of distinct input files in one search.

@@ -1,10 +1,10 @@
 //! Small observations over the same files as discovery-mode read_file.
 use super::{MAX_OUTPUT, Path, ReadFailure, Value, json, read_content, resolve};
-use moly_protocol::workspace::{MAX_FILES, MAX_LINES, MAX_QUERY_BYTES};
+use moly_protocol::workspace::{
+    MAX_FILES, MAX_LINES, MAX_QUERY_BYTES, MAX_SEARCH_HITS, WINDOW_ENVELOPE_BYTES,
+};
 pub(super) use moly_protocol::workspace::{READ_LINES as LINES, SEARCH_TEXT as SEARCH};
 use serde::Deserialize;
-
-const MAX_HITS: usize = 64;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,7 +35,7 @@ pub(super) async fn window(root: &Path, arguments: &Value) -> Result<Value, Read
     let mut taken = 0;
     // Reserve the envelope including both line numbers. Count JSON escapes
     // once per line rather than repeatedly serializing the growing window.
-    let mut available = MAX_OUTPUT - 96;
+    let mut available = MAX_OUTPUT - WINDOW_ENVELOPE_BYTES;
     while taken < count {
         let Some(line) = lines.peek() else { break };
         let size = json!(line).to_string().len() - 2;
@@ -92,7 +92,7 @@ pub(super) async fn search(root: &Path, arguments: &Value) -> Result<Value, Read
         let mut lines = Vec::new();
         for (index, line) in text.lines().enumerate() {
             if line.contains(query) {
-                if hits == MAX_HITS {
+                if hits == MAX_SEARCH_HITS {
                     truncated = true;
                     break;
                 }
