@@ -4,6 +4,9 @@ min_version = "2026.9.9"
 disable_tools = ["rust"]
 auto_install = false
 
+[env]
+_.file = ".env"
+
 [tool_config]
 locked = true
 
@@ -27,7 +30,11 @@ run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
 
 [tasks.test]
 description = "Build products and Provider, then run executable-boundary conformance (requires Python 3)"
-run = ["cargo build --locked --workspace --bins", "cargo nextest run --locked --workspace", "cargo test --locked --workspace --doc"]
+run = [
+  "cargo build --locked --workspace --bins",
+  "cargo nextest run --locked --workspace",
+  "cargo test --locked --workspace --doc",
+]
 
 [tasks."check:quick"]
 run = "cargo check --locked --workspace --all-targets"
