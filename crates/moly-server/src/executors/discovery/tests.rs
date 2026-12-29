@@ -68,6 +68,33 @@ async fn discovery_and_reads_share_the_same_relative_path_policy() -> TestResult
 }
 
 #[tokio::test]
+async fn discovery_validates_input_bounds_before_the_first_lookup() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    // Missing first components distinguish admitted requests from policy
+    // refusals without depending on the OS's maximum absolute path length.
+    let depth = ["d"; MAX_COMPONENTS].join("/");
+    let bytes = vec!["b".repeat(127); 8].join("/") + "x";
+    assert_eq!(bytes.len(), MAX_PATH_BYTES);
+    for (at_limit, over) in [
+        (&bytes, format!("{bytes}x")),
+        (&depth, format!("{depth}/d")),
+    ] {
+        for tool in [LIST, "read_file"] {
+            assert_eq!(
+                execute(&root, tool, &json!({"path":at_limit})).await,
+                Err(ReadFailure::NotFound)
+            );
+            assert_eq!(
+                execute(&root, tool, &json!({"path":over})).await,
+                Err(ReadFailure::PermissionDenied)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn all_limits_signal_partial_results_including_a_scan_of_skipped_files() -> TestResult {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

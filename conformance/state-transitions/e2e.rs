@@ -379,6 +379,31 @@ fn assert_wire_remote(result: Result<Value, transport::Error>, code: &str) {
 }
 
 #[tokio::test]
+async fn default_server_preserves_client_hosted_discovery_names() -> TestResult {
+    bounded(async {
+        let mut fixture = Fixture::new().await?;
+        let (client, mut events) = fixture.client().await?;
+        fixture.configure(&client).await?;
+        let session = client.create_session().await?;
+        client.subscribe(session, 0).await?;
+        let mut definition = tool_definition();
+        definition.name = "list_directory".into();
+        let tool = Tool::new(definition, |_| async { Ok(json!({"hosted":true})) });
+        let executor = client.register_tools(session, vec![tool]).await?;
+        let run = client.start_run(session, "hosted".into()).await?;
+        fixture.next_request().await?.respond(tool_response("list_directory", json!({"text":"probe"}))).await?;
+        let request = fixture.next_request().await?;
+        assert_tool_output(&request.body["messages"][2], "call-1", json!({"hosted":true}))?;
+        request.respond(final_response("done")).await?;
+        let committed = until_terminal(&mut events, run).await?;
+        assert_tool_leases(&committed, 1);
+        assert!(committed.iter().any(|e| matches!(&e.kind, EventKind::ToolCompleted { lease, .. } if lease.executor_id == executor)));
+        assert!(matches!(committed.last().map(|e| &e.kind), Some(EventKind::RunCompleted { .. })));
+        fixture.stop().await
+    }).await
+}
+
+#[tokio::test]
 async fn discovery_lists_then_reads_without_exposing_excluded_files() -> TestResult {
     bounded(async {
         let mut fixture = Fixture::with_args(&["--discover"]).await?;
