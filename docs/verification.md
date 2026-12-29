@@ -27,6 +27,12 @@ and Windows console behavior and ACL enforcement are not established by CI.
 
 ### Follow-up checks
 
+[Workspace conformance](../conformance/state-transitions/virtual_read.rs)
+compares the bundled and Client-hosted `read_file` through real processes
+with scripted HTTP. It checks the schema, exact bytes, malformed arguments,
+missing resources, UTF-8 and escaped-output limits. This compares the common
+contract, not filesystem visibility or another host's access control.
+
 [Guarded admission tests](../conformance/protocol/admission.rs) exercise
 Agent Server step and frame boundaries with a deliberately missing Provider.
 [Process tests](../conformance/state-transitions/guarded.rs) check mixed

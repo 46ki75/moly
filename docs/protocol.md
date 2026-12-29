@@ -199,6 +199,23 @@ cancellation terminates the run, all calls in an accepted batch return results
 before the next model step; the model may correct a request or ask for help.
 The Agent Server does not automatically retry tools.
 
+### Reusable workspace tools
+
+The following are optional contracts for replaceable workspace tools. A Client
+can implement the same operations over a different backing store. Keep the
+argument and result shapes, error codes, read-only effects and size limits;
+adapt descriptions to the actual path policy. Resolve related operations
+against one workspace. A description or a name does not enforce that policy,
+reserve a name, or imply guarded registration.
+
+Rust hosts can use the [shared definitions](../crates/moly-protocol/src/workspace.rs)
+via `moly_client::protocol::workspace`. Validate actual inputs, not just the
+advertised schema: a single path is a nonempty string without NUL, and byte
+limits apply even when JSON Schema measures characters. A 64 KiB file may
+need **393,230 bytes** including JSON escaping and the `content` envelope.
+For guarded reads, include any error outputs in the bound as well. The
+bundled executor still does not declare a guarded bound to the Server.
+
 The bundled `read_file` returns `{"content": string}` on success and the failure
 shape above for invalid arguments, path refusals, or read errors:
 

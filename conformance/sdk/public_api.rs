@@ -15,6 +15,24 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 
+#[test]
+fn workspace_contract_exposes_non_schema_limits_to_hosts() {
+    use moly_client::protocol::workspace as tools;
+    // These compact outputs fit the byte budget, but an Executor must
+    // truncate on count independently of that budget.
+    let entries = (0..129)
+        .map(|n| json!({"kind":"file","path":n.to_string()}))
+        .collect::<Vec<_>>();
+    let hits = (1..=65).collect::<Vec<_>>();
+    let listing = json!({"entries":entries,"truncated":false});
+    let search = json!({"matches":[{"path":"x","lines":hits}],"truncated":false});
+    for value in [listing, search] {
+        assert!(value.to_string().len() < tools::MAX_OBSERVATION_BYTES);
+    }
+    assert_eq!(entries.len(), tools::MAX_LIST_ENTRIES + 1);
+    assert_eq!(hits.len(), tools::MAX_SEARCH_HITS + 1);
+}
+
 #[tokio::test]
 async fn public_client_config_tools_replay_and_clone_lifetime() -> Result<(), TestError> {
     fn shared_client<T: Clone + Send + Sync>() {}
