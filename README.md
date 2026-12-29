@@ -233,10 +233,10 @@ starting `moly-server --endpoint <endpoint>`:
 | `--tools read-only` or `--discover` | Restricted `read_file`, `list_directory`, `read_lines`, `search_text` |
 | `--tools none` | No local tools; use [Client-hosted tools](crates/moly-client/README.md#hosted-tools) |
 
-Choose one option. These profiles do **not** restrict tools that trusted Clients
-can register. In particular, `read-only` is not a sandbox and `none` does not
-disable the agentic loop. Attach with `moly --connect <endpoint>`; the CLI
-does not change the running Server's profile.
+Choose one option. Enabled local tool names are reserved. Profiles do **not**
+limit what Client-hosted tools can do: `read-only` is not a sandbox, and
+`none` does not disable the agentic loop. Use trusted Clients. Attach with
+`moly --connect <endpoint>`; the CLI does not change the running Server's profile.
 
 ### Bounded workspace discovery
 

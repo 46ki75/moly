@@ -110,9 +110,9 @@ tool has `name`, `description`, `input_schema`. The names of enabled local tools
 are reserved: `read_file` with the local executor, plus `list_directory`,
 `search_text` and `read_lines` only in discovery mode. With no local executor
 there are no local reservations. The [standalone profile](../README.md#standalone-tool-profiles)
-is a startup choice, not a wire setting or a restriction on Client tools.
-Registration during an active run
-returns `run_busy` without changing the registered set. A successful registration
+is a startup choice, not a wire setting. It does not restrict what a Client's
+registered tools can do. Registration during an active run returns `run_busy`
+without changing the registered set. A successful registration
 returns a fresh `executor_id` shared by that set, not a stable connection ID.
 An empty set unregisters the tools. A tool callback may issue ordinary commands
 using the same Client; it does not block reverse-response correlation.
