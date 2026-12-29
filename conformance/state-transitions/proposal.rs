@@ -3,6 +3,9 @@
 use super::*;
 use serde::Deserialize;
 
+#[path = "verification.rs"]
+mod verification;
+
 const TOOL: &str = "preview_replacement";
 const TARGET: &str = "notes.txt";
 const ORIGINAL: &str = "ééé 🌱\n";
@@ -249,31 +252,40 @@ fn a_prepared_preview_requires_the_same_path_version_and_bytes() -> TestResult {
     Ok(())
 }
 
+fn preview_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: TOOL.into(),
+        description: format!(
+            "Preview simultaneous exact replacements in {TARGET}, without approval or execution"
+        ),
+        input_schema: json!({
+            "type":"object", "additionalProperties":false, "required":["edits"],
+            "properties":{"edits":{
+                "type":"array", "minItems":1, "maxItems":MAX_EDITS,
+                "items":{
+                    "type":"object", "additionalProperties":false, "required":["oldText","newText"],
+                    "properties":{"oldText":{"type":"string","minLength":1}, "newText":{"type":"string"}}
+                }
+            }}
+        }),
+    }
+}
+
 #[tokio::test]
 async fn hosted_proposal_is_correlated_read_only_and_bound_to_its_base() -> TestResult {
     bounded(async {
         let mut fixture = Fixture::new().await?;
-        let selected = Snapshot { path: TARGET, version: 2, bytes: CHANGED.as_bytes() };
+        let selected = Snapshot {
+            path: TARGET,
+            version: 2,
+            bytes: CHANGED.as_bytes(),
+        };
         // Only the fixture seeds the selected file. The callback receives immutable bytes.
         let path = fixture.directory.path().join(selected.path);
         tokio::fs::write(&path, selected.bytes).await?;
-        let definition = ToolDefinition {
-            name: TOOL.into(),
-            description: format!("Preview simultaneous exact replacements in {TARGET}, without approval or execution"),
-            input_schema: json!({
-                "type":"object", "additionalProperties":false, "required":["edits"],
-                "properties":{"edits":{
-                    "type":"array", "minItems":1, "maxItems":MAX_EDITS,
-                    "items":{
-                        "type":"object", "additionalProperties":false, "required":["oldText","newText"],
-                        "properties":{"oldText":{"type":"string","minLength":1}, "newText":{"type":"string"}}
-                    }
-                }}
-            }),
-        };
         // Keep the sole successful preparation on the Executor side, not in model arguments.
         let (capture, mut captured) = mpsc::channel(1);
-        let tool = Tool::new(definition, move |args| {
+        let tool = Tool::new(preview_definition(), move |args| {
             let output = match prepare(selected, args) {
                 Ok(prepared) => {
                     let output = prepared.output.clone();
@@ -298,37 +310,83 @@ async fn hosted_proposal_is_correlated_read_only_and_bound_to_its_base() -> Test
             ("ambiguous", TOOL, batch(&[("éé", "x")])),
             ("duplicate", TOOL, batch(&[("🌱", "x"), ("🌱", "x")])),
             ("overlap", TOOL, batch(&[("ééé ", "x"), (" 🌱", "y")])),
-            ("large", TOOL, batch(&[("🌱", &"\\".repeat(MAX_OUTPUT / 2))])),
+            (
+                "large",
+                TOOL,
+                batch(&[("🌱", &"\\".repeat(MAX_OUTPUT / 2))]),
+            ),
             ("preview", TOOL, batch(&[("🌱", "🌳"), ("end", "done")])),
         ];
-        fixture.next_request().await?.respond(tool_batch_response(&calls)).await?;
+        fixture
+            .next_request()
+            .await?
+            .respond(tool_batch_response(&calls))
+            .await?;
         let next = fixture.next_request().await?;
         let messages = next.body["messages"].as_array().ok_or("missing messages")?;
         assert_eq!(messages.len(), 2 + calls.len());
-        assert_tool_output(&messages[2], "claim", failure("invalid_params", "Expected a nonempty batch of exact edits"))?;
-        assert_tool_output(&messages[3], "missing", failure("missing_match", "Match text not found"))?;
-        assert_tool_output(&messages[4], "ambiguous", failure("ambiguous_match", "Match text is not unique"))?;
-        assert_tool_output(&messages[5], "duplicate", failure("duplicate_target", "Target is repeated"))?;
-        assert_tool_output(&messages[6], "overlap", failure("overlapping_matches", "Match spans overlap"))?;
-        assert_tool_output(&messages[7], "large", failure("tool_result_too_large", "Preview exceeds output limit"))?;
+        assert_tool_output(
+            &messages[2],
+            "claim",
+            failure("invalid_params", "Expected a nonempty batch of exact edits"),
+        )?;
+        assert_tool_output(
+            &messages[3],
+            "missing",
+            failure("missing_match", "Match text not found"),
+        )?;
+        assert_tool_output(
+            &messages[4],
+            "ambiguous",
+            failure("ambiguous_match", "Match text is not unique"),
+        )?;
+        assert_tool_output(
+            &messages[5],
+            "duplicate",
+            failure("duplicate_target", "Target is repeated"),
+        )?;
+        assert_tool_output(
+            &messages[6],
+            "overlap",
+            failure("overlapping_matches", "Match spans overlap"),
+        )?;
+        assert_tool_output(
+            &messages[7],
+            "large",
+            failure("tool_result_too_large", "Preview exceeds output limit"),
+        )?;
         let result = &messages[8];
         assert_eq!(result["role"], "tool");
         assert_eq!(result["tool_call_id"], "preview");
-        let proposal: Value = serde_json::from_str(result["content"].as_str().ok_or("missing preview")?)?;
-        assert!(proposal == json!({
-            "status":"proposal_only", "approved":false, "applied":false,
-            "path":TARGET, "version":2, "before":CHANGED, "after":"added\r\nééé 🌳\ndone"
-        }));
+        let proposal: Value =
+            serde_json::from_str(result["content"].as_str().ok_or("missing preview")?)?;
+        assert!(
+            proposal
+                == json!({
+                    "status":"proposal_only", "approved":false, "applied":false,
+                    "path":TARGET, "version":2, "before":CHANGED, "after":"added\r\nééé 🌳\ndone"
+                })
+        );
 
         let prepared = captured.try_recv()?;
         assert!(prepared.output == proposal);
         // Both matches still exist, but an unrelated change now invalidates this exact preview.
-        let later = Snapshot { version: 3, bytes: "other\r\nééé 🌱\nend".as_bytes(), ..selected };
-        assert!(prepared.checked_preview(later) == failure("stale_snapshot", "Target, version or contents differ"));
+        let later = Snapshot {
+            version: 3,
+            bytes: "other\r\nééé 🌱\nend".as_bytes(),
+            ..selected
+        };
+        assert!(
+            prepared.checked_preview(later)
+                == failure("stale_snapshot", "Target, version or contents differ")
+        );
         next.respond(final_response("Preview received")).await?;
         let committed = until_terminal(&mut events, run).await?;
         assert_tool_leases(&committed, calls.len());
-        assert!(matches!(committed.last().ok_or("missing terminal")?.kind, EventKind::RunCompleted { .. }));
+        assert!(matches!(
+            committed.last().ok_or("missing terminal")?.kind,
+            EventKind::RunCompleted { .. }
+        ));
         assert!(tokio::fs::read(path).await? == selected.bytes);
         client.close();
         fixture.stop().await
