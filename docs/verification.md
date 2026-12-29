@@ -20,14 +20,18 @@ and Windows console behavior and ACL enforcement are not established by CI.
 - [Cancellation tests](../conformance/protocol/queued_tools.rs) exercise
   work that can still be withdrawn before dispatch. [Pressure tests](../conformance/state-transitions/pressure.rs)
   show that a callback can run even when its result cannot reach the model.
-  The [admission experiment](../conformance/protocol/admission.rs) uses
-  synthetic effect classes and output bounds, not guarantees from v3 tools.
 - The [replacement fixture](../conformance/state-transitions/proposal.rs)
   tests simultaneous matches against one immutable snapshot and invalidates
   the preview on later path, version or content changes. It tests neither
   physical edits nor concurrent filesystem safety.
 
 ### Follow-up checks
+
+[Guarded admission tests](../conformance/protocol/admission.rs) exercise
+Agent Server step and frame boundaries with a deliberately missing Provider.
+[Process tests](../conformance/state-transitions/guarded.rs) check mixed
+batches and output limits through the SDK and a scripted HTTP endpoint.
+These use harmless callbacks, not file mutation or live inference.
 
 [Interrupted-run tests](../conformance/state-transitions/interrupted.rs)
 use in-memory markers to show why the CLI warns before repeating an action.

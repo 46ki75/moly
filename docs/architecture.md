@@ -56,13 +56,14 @@ crates/
 │   ├── backend.rs     shared CLI config resolution and Agent Server startup policy
 │   └── direct.rs      direct MPP chat/auth host; local history and credential slot
 ├── moly-client/src/
-│   ├── lib.rs         public Client, Events, Tool, Error, and protocol facade
+│   ├── lib.rs         public Client, Events, Tool, GuardedTool, Error, and protocol facade
 │   ├── client.rs      semantic Client and callback dispatcher
 │   └── transport/     private client-side IPC, JSONL, duplex RPC
 ├── moly-provider-client/src/  public MPP operations; private framing/supervision
 ├── moly-server/src/
 │   ├── main.rs        Agent Server composition root
 │   ├── core.rs        authoritative live state machine
+│   ├── core/guarded.rs  registration contracts and batch admission
 │   ├── model_provider.rs  MPP SDK adapter; binds UI, Core retains leases/deadlines
 │   ├── secrets.rs     generic memory-only credential storage
 │   ├── executors.rs   physical local side effects
@@ -87,9 +88,10 @@ Agent Server-client example use this library.
 
 The [MPP host SDK](../crates/moly-provider-client/README.md), `moly-provider-client`,
 exposes stateless `ProviderClient`
-(`Default`/`Clone`/`Copy`) operations `validate`, `authenticate`, and `step`, plus
-an `Interaction` callback for explicit authentication. It re-exports `moly-protocol`
-as `protocol`. Each operation launches one initialized child from a resolved
+(`Default`/`Clone`/`Copy`) operations `validate`, `authenticate`, `check_step`, and
+`step`, plus an `Interaction` callback for explicit authentication. It re-exports
+`moly-protocol` as `protocol`. The offline `check_step` does not launch a child.
+Each Provider operation launches one initialized child from a resolved
 `ProviderConfig`; options and credentials come from that config and the borrowed
 credential slot, not stale copies in request fields. A step without a credential
 scope sends no credential. Status may read but not replace; login/logout/model
@@ -212,20 +214,22 @@ request queue and skips work observed canceled before the first write. It
 or revoke an already dispatched callback. Connection closure aborts callbacks;
 run cancellation rejects their late results.
 
-**Mutation admission is not deployed.** The
-[Server admission experiment](../conformance/protocol/admission.rs) assigns
-synthetic result bounds and effect classes to confirmed registrations. It
-refuses an entire batch containing a simulated mutation unless it can reserve
-a model step and fit all maximum-size correlated outputs in the next MPP
-frame. It uses the SDK's offline `check_step` and reserves up to six escaped
-JSON bytes per credential byte plus quotes when a slot is selected. This
-permits rotation without holding a slot across callbacks. It guarantees
-neither successful inference nor the behavior of an untrusted executor.
+[Guarded registration](protocol.md#guarded-registration-and-batch-admission)
+binds an Executor's effect and output bound to a confirmed capability. Core
+snapshots that contract with the executor ID for the run, so losing a
+registration cannot turn a mutating batch into an ordinary one. It checks the
+bound on the matching assignment before committing a result. Only a declared
+mutation triggers whole-batch admission; ordinary callbacks can still run
+before a failed continuation or on the last step.
 
-Agent Server v3 does not carry those contracts. Existing callbacks can still
-execute before a continuation fails, including on the final step. Do not
-infer effect class, output size or approval from a tool name, schema or model
-argument. The experiment does not enable edits or command execution.
+The session actor serializes dispatch, so no other step can consume the
+reserved capacity. Core checks the next model request with maximum-size
+JSON values in every result slot and the SDK's offline `check_step`. A
+selected slot reserves 64 KiB at six escaped bytes per byte plus quotes.
+This allows rotation without holding a credential lease across callbacks.
+The SDK still checks the actual frame. This is not an inference guarantee,
+approval policy, or defense against an untrusted Executor. It adds no editor
+or command execution.
 
 Known local tool execution failures are typed in the executor and returned as
 sanitized `output.error` data with the original lease. Core commits the result,
@@ -376,8 +380,9 @@ are recorded separately in [verification.md](verification.md).
 - Installing Client callbacks before registration succeeded allowed a rejected
   replacement to run. The Agent Server now issues a fresh executor ID per set.
   The SDK waits for the affected session's registration outcome, checks the
-  current ID at dispatch, and closes on uncertain outcomes. Disconnect retires
-  callbacks even when they capture Client clones. [Lifetime tests](../conformance/protocol/client_lifetime.rs)
+  current ID at dispatch, and closes on uncertain outcomes. It retains one
+  identity per distinct session/executor pair until disconnect to reject reuse
+  across replacements and unregistrations. Disconnect retires callbacks even when they capture Client clones. [Lifetime tests](../conformance/protocol/client_lifetime.rs)
   cover delayed assignments, rejection, interruption, and closure. This fences
   registration changes, not canceled runs within an unchanged registration.
 - Validation must agree across boundaries: the Core originally accepted a

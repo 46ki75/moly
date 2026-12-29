@@ -13,7 +13,7 @@ terminology aliases Agent Server. The executable/crate `moly-server`, Rust symbo
 (including `ServerId` and `SERVER_VERSION`), wire role `server`, method strings,
 schema IDs/filenames, and protocol versions remain unchanged for compatibility.
 
-This document governs the normal Agent Server path, which remains unchanged. Opt-in
+This document governs the normal Agent Server path. Opt-in
 `moly --direct` uses MPP without an Agent Server; it provides model-only chat/authentication,
 not an agentic loop, and does not implement this protocol or gain Agent Server
 sessions, replay, tool execution, or multi-client authority. It is incompatible with
@@ -80,6 +80,7 @@ have equivalent authority. There is no daemon-specific code path.
 | `run.start` | `session_id`, `message` | `run_id` |
 | `run.cancel` | `session_id`, `run_id` | null |
 | `tools.register` | `session_id`, `tools` | `executor_id` |
+| `tools.register_guarded` (additive) | `session_id`, `tools` (guarded records) | `executor_id`, `guarded: true` |
 | `tool.execute` (reverse) | `session_id`, `lease`, `name`, `arguments` | matching `lease`, `output` |
 
 Resolved config contains `provider: {command: {executable, args, env}, options}`,
@@ -125,6 +126,59 @@ Codex/ChatGPT Provider consumes upstream Responses SSE internally; this does not
 add Client-visible streaming. Native provider features are a different execution
 class and currently unsupported. A run may make up to 16 model steps; a provider
 step may request up to 32 sequential hosted tools.
+
+### Guarded registration and batch admission
+
+Use the distinct v3 `tools.register_guarded` operation for capabilities that
+require continuation capacity. For example, a synthetic in-memory counter:
+
+```json
+{"version":1,"type":"request","id":7,"method":"tools.register_guarded","params":{"session_id":"00000000-0000-4000-8000-000000000002","tools":[{"definition":{"name":"count","description":"Increment a test counter","input_schema":{"type":"object"}},"effect":"mutation","max_output_bytes":64}]}}
+{"version":1,"type":"response","id":7,"result":{"executor_id":"00000000-0000-4000-8000-000000000003","guarded":true}}
+```
+
+- Both methods atomically replace the **same** set for this connection and
+  session (at most 32 distinct tools), including replacement by an empty set.
+  The same namespace, active-run and lease rules apply. A rejected replacement
+  leaves the previous set in place, **which may be unguarded**.
+- Each guarded record must be an object with a normal `definition` object,
+  `effect` string (`read_only` or `mutation`), and integer `max_output_bytes`
+  from 1 through 1,048,576. Only the definition goes to the model. Neither
+  the name, schema nor call arguments can supply or override the contract.
+- Publish callbacks only after a correlated success object explicitly accepts
+  the whole set with boolean `guarded: true` and a fresh executor ID, even
+  when unregistering. Close on ambiguous success, including an ID alone.
+  Duplicate object keys anywhere in a guarded request or acknowledgment
+  (including escaped variants of the same key) are invalid frames. Check
+  the original JSON before accepting a parser's last value for a key.
+  Older v3 Servers return `unknown_method`: report it, **never** fall back to
+  `tools.register`. Extra fields on ordinary registration do not request
+  enforcement. Never expose the same mutation through an ordinary alias.
+
+If **any** requested call is a guarded mutation, the Agent Server must admit
+the whole batch **before the first** `tool_started`. It requires another model
+step (`step_limit`), a bound for every call (`unbounded_result` for ordinary
+or bundled siblings), and available matching registrations (`executor_lost`).
+The next MPP request must fit (`provider_request_too_large`), including
+history, assistant calls and replay, all maximum-size results with their
+individual correlations, tools, options, context, envelope and possible
+credential rotation. Count repeated calls separately. Without a declared
+mutation, dispatch is unchanged: a tool can run even on step 16 or before an
+oversized continuation fails.
+
+For **every** guarded tool, including reads, the bound covers the UTF-8 bytes
+of `output` alone as compact JSON **re-encoded by the Agent Server**. Include
+quotes, escaping and recoverable errors; the original wire length can differ
+(e.g. `1e15` can expand). The complete reverse response must independently fit
+its frame. An over-bound result fails the run with `result_contract` instead
+of committing that result, dispatching later calls or resuming inference.
+The tool may already have acted. Check effects before repeating the action.
+
+This is a cooperative contract, not authorization or enforcement against a
+dishonest Executor. Use shallow, fixed result shapes: byte capacity does not
+guarantee decoder depth in a different envelope, token limits, Provider
+availability or a successful response. Cancellation and disconnection still
+apply. There is no rollback, automatic retry, bundled editor or shell.
 
 ### Tool execution outcomes
 
@@ -286,6 +340,7 @@ Common error codes: `not_initialized`, `incompatible_version`, `unknown_method`,
 `invalid_params`, `invalid_config`, `revision_conflict`, `not_found`, `run_busy`,
 `not_active`, `not_configured`, `invalid_seq`, `replay_unavailable`, `invalid_tool`,
 `unknown_tool`, `executor_lost`, `stale_tool_result`, `tool_timeout`, `step_limit`,
+`unbounded_result`, `provider_request_too_large`, `result_contract`,
 `slow_consumer`, and provider/executor-specific failures. Consumers must tolerate
 new codes and must not parse human-readable messages.
 

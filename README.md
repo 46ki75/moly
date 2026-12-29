@@ -17,6 +17,10 @@ terminology aliases Agent Server.
 
 - Lazy, multi-turn REPL CLI and a standalone, multi-client local-IPC Agent Server.
 - Bounded JSONL and duplex correlated RPC, including Client-hosted tools.
+  [Guarded registration](crates/moly-client/README.md#guarded-registration)
+  lets a trusted Executor declare effects and output bounds so the Agent
+  Server can check continuation capacity before a mutating batch. It does
+  not enable file writes or shell execution.
 - Agent Server-owned agentic loops, session actors, runs, model calls, cancellation,
   and event replay.
 - Cross-language [Moly Provider Protocol (MPP)](docs/model-provider-protocol.md),
