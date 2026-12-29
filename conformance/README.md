@@ -41,6 +41,9 @@ Keep this directory outside implementation archives.
   recursively by a test. Agent Server-path fixtures talk to the actual Agent Server executable;
   direct MPP fixtures host separate Providers, not Agent Server implementation code.
 - `startup.py`: first-prompt latency measurement with an unusable backend endpoint.
+- `discovery.py`: offline generator and grader checks for the [paired discovery
+  pilot](../docs/coding-agent-research.md#can-the-model-find-both-files). Run
+  separately with `python3 conformance/discovery.py`; no model or credentials required.
 
 `mise run --silent test` builds the workspace executables before running test adapters.
 For standalone tests, first build the workspace binaries beside the test profile,

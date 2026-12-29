@@ -285,8 +285,11 @@ a persistent service after CLI exit.
   deletes a session or cancels a run. Slow consumers close instead of silently
   dropping events; reconnect explicitly with the last observed sequence.
 - Agent Server sessions and conversation context are memory-resident and currently have no
-  quota, deletion, compaction, or expiration. This is a local experiment, not a
-  hardened multi-tenant service.
+  quota, deletion, compaction, or expiration. Each [MPP request](model-provider-protocol.md)
+  must still fit in a 1 MiB frame. Tool results and opaque replay metadata can leave
+  [even a successful turn](coding-agent-research.md#where-moly-runs-out-of-room) too large
+  for the next request (`provider_request_too_large`). The CLI can start a fresh
+  session with `/new`. This is a local experiment, not a hardened multi-tenant service.
 - No automatic reconnect, request deduplication, or exactly-once command delivery.
   A lost response leaves command outcome uncertain: inspect/replay, do not blindly
   retry side effects. Request cancellation is not semantic run cancellation.
