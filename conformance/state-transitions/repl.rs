@@ -12,6 +12,9 @@ use tokio::{
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
 };
 
+#[path = "interrupted.rs"]
+mod interrupted;
+
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 
 struct Cli {
@@ -328,6 +331,7 @@ async fn oversized_request_keeps_the_accepted_message_until_explicit_new() -> Re
         assert!(!diagnostic.contains("private-") && !diagnostic.contains("must-not-be-used"));
         assert!(diagnostic.contains("Your message was accepted"));
         assert!(diagnostic.contains("may already have taken effect"));
+        assert!(diagnostic.contains("Check for tool effects before repeating the action"));
         assert!(diagnostic.contains("/new to start a fresh session"));
 
         cli.send("follow-up\n").await?;
