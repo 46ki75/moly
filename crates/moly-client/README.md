@@ -251,11 +251,10 @@ client.register_tools(session, vec![echo]).await?;
 
 ### Optional tool approval
 
-By default, tools registered with `register_tools` run without prompting.
-Use `register_tools_with_approval` instead to check every call in an ordinary
-registration. This is not guarded registration and provides no continuation
-guarantee. Registering guarded tools replaces the hook; it does not carry over.
-The application can ask the user asynchronously or apply a policy. For example:
+Both `register_tools` and `register_guarded_tools` run without prompting.
+To check each invocation, use the corresponding `_with_approval` method.
+Approval is local policy, not a continuation guarantee. For example, an
+ordinary registration can apply this policy:
 
 ```no_run
 use moly_client::{Client, Error, Tool, ToolApproval, protocol::SessionId};
@@ -272,12 +271,13 @@ client.register_tools_with_approval(session, tools, |call| async move {
 # }
 ```
 
-The hook receives a copy of `protocol::ToolExecute`. Treat arguments as sensitive
-and untrusted. Only `Allow` runs the callback, with the original arguments.
-`Deny` skips it and returns a sanitized `tool_permission_denied` result with
-the original lease. A hook `Err(ProtocolError)` skips execution and fails the run.
-Replacing the tools replaces the hook; it never gates Agent Server-local tools
-or another Client's tools.
+The hook receives a copy of `protocol::ToolExecute`. Guarded approval also
+receives an isolated [preview](#prepared-invocations) or `None` for
+`GuardedTool::new`. Treat arguments and previews as sensitive and untrusted.
+Only `Allow` permits execution. `Deny` returns a sanitized `tool_permission_denied`
+result with the original lease. A hook `Err(ProtocolError)` skips execution
+and fails the run. Successful replacement replaces the hook; it never gates
+Agent Server-local tools or another Client's tools.
 
 The Agent Server's 60-second reverse request timeout includes approval. A timeout
 or run cancellation does **not** withdraw a pending prompt: a late approval may
@@ -339,6 +339,72 @@ ordinary or local tools), or the next MPP request cannot be sized to fit. Read-o
 batches keep their existing admission behavior. This relies on a trusted Server
 and honest executor declarations. It does not authorize tools, enable an editor,
 guarantee a subsequent model response, or roll back effects on failure.
+
+### Prepared invocations
+
+Use `GuardedTool::prepared` when approval must cover a specific operation,
+not just its arguments. Each assignment owns one preparation, even when two
+requests and their snapshots look identical. Prepare without effects. With
+a hook, derive a local preview from a shared borrow. The hook can return
+a decision, not a replacement. The SDK waits for pending registration
+changes and rechecks the session, executor and callback after preparation
+and again after review. Only then can execution consume the original value.
+
+```no_run
+use moly_client::{
+    Client, Error, GuardedTool, ToolApproval,
+    protocol::{SessionId, ToolDefinition, ToolEffect, ToolRegistration},
+};
+use serde_json::json;
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering::SeqCst}};
+
+# async fn register(client: &Client, session: SessionId, counter: Arc<AtomicUsize>) -> Result<(), Error> {
+struct Increment { before: usize }
+let source = counter.clone();
+let tool = GuardedTool::prepared(
+    ToolRegistration {
+        definition: ToolDefinition {
+            name: "increment".into(),
+            description: "Increment the demo counter once".into(),
+            input_schema: json!({"type":"object", "additionalProperties":false}),
+        },
+        effect: ToolEffect::Mutation,
+        max_output_bytes: 128,
+    },
+    move |_| std::future::ready(Ok(Increment { before: source.load(SeqCst) })),
+    |change| json!({"before": change.before}),
+    move |change, _lease| {
+        let counter = counter.clone();
+        async move {
+            let before = change.before;
+            let updated = before.checked_add(1).is_some_and(|after| {
+                counter.compare_exchange(before, after, SeqCst, SeqCst).is_ok()
+            });
+            Ok(json!({"updated": updated}))
+        }
+    },
+);
+client.register_guarded_tools_with_approval(session, vec![tool], |_, preview| async move {
+    Ok(if preview == Some(json!({"before": 0})) {
+        ToolApproval::Allow
+    } else {
+        ToolApproval::Deny
+    })
+}).await?;
+# Ok(())
+# }
+```
+
+Every tool in a guarded registration with approval must fit the serialized
+denial in its own output bound. Otherwise `Error::DenialTooLarge` leaves the
+old registration in place without sending a request. Never retry unguarded.
+
+Without a hook, preparation and registration checks still run. The Executor,
+not the SDK, must revalidate the actual target immediately before acting
+(e.g. path, version and bytes). Do not rebuild from arguments, store operations
+by argument value, or act on drop. At-most-once consumption of one preparation
+does not guarantee exactly-once effects. A lost reply leaves the outcome
+uncertain.
 
 ## Lifetime, replay, and errors
 

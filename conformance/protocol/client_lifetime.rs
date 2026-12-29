@@ -12,6 +12,9 @@ use std::sync::{
 use std::task::{Context, Wake, Waker};
 use tokio::io::{AsyncReadExt, BufReader};
 
+#[path = "prepared.rs"]
+mod prepared;
+
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 
 async fn request_id(inbox: &mut Inbox) -> Result<u64, TestError> {
@@ -764,9 +767,14 @@ async fn blocked_callback_does_not_retain_retired_siblings() -> Result<(), TestE
             }
             Ok::<_, TestError>(())
         };
+        let policy = Arc::new(());
+        let retired = Arc::downgrade(&policy);
         let exercise = async {
             client
-                .register_tools(session, vec![blocked, sibling])
+                .register_tools_with_approval(session, vec![blocked, sibling], move |_| {
+                    let _ = &policy;
+                    async { Ok(ToolApproval::Allow) }
+                })
                 .await?;
             let call = peer.request("tool.execute", call(session, id));
             tokio::pin!(call);
@@ -776,6 +784,7 @@ async fn blocked_callback_does_not_retain_retired_siblings() -> Result<(), TestE
             }
             client.register_tools(session, vec![]).await?;
             assert!(weak.upgrade().is_none(), "unrelated handler retained");
+            assert!(retired.upgrade().is_none(), "retired hook retained");
             client.close();
             Ok::<_, TestError>(())
         };

@@ -216,10 +216,18 @@ run cancellation rejects their late results.
 
 Client-hosted tools run without approval by default. A Client can attach an
 [async approval hook](../crates/moly-client/README.md#optional-tool-approval)
-to one session's ordinary tool registration. The SDK checks that the same callback is
-still registered after approval. This is local application policy, not a global
-permission system: it cannot gate other executors or detect a canceled run
-from the lease. The Agent Server's 60-second timeout includes the hook.
+to one session's ordinary or guarded tool registration. This local policy
+cannot gate other executors or detect a canceled run from the lease. The
+Agent Server's 60-second timeout includes preparation and review.
+
+A [prepared invocation](../crates/moly-client/README.md#prepared-invocations)
+owns its operation in the Client dispatch future. The hook sees only request
+and preview data. After each asynchronous preparation or review, the SDK
+waits for pending registration and checks the original executor and callback.
+The Executor consumes that same preparation and must recheck external state
+before acting, even without review. Guarded approval requires room for
+denial in every declared result bound. No preview or decision protocol is
+added to Agent Server IPC.
 
 [Guarded registration](protocol.md#guarded-registration-and-batch-admission)
 binds an Executor's effect and output bound to a confirmed capability. Core

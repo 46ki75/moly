@@ -19,8 +19,9 @@ terminology aliases Agent Server.
 - Bounded JSONL and duplex correlated RPC, including Client-hosted tools.
   [Guarded registration](crates/moly-client/README.md#guarded-registration)
   lets a trusted Executor declare effects and output bounds so the Agent
-  Server can check continuation capacity before a mutating batch. It does
-  not enable file writes or shell execution.
+  Server can check continuation capacity before a mutating batch. Optional
+  [Client approval](crates/moly-client/README.md#prepared-invocations) can
+  cover one prepared invocation. Neither enables file writes or shell execution.
 - Agent Server-owned agentic loops, session actors, runs, model calls, cancellation,
   and event replay.
 - Cross-language [Moly Provider Protocol (MPP)](docs/model-provider-protocol.md),

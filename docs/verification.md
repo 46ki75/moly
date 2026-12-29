@@ -33,6 +33,12 @@ Agent Server step and frame boundaries with a deliberately missing Provider.
 batches and output limits through the SDK and a scripted HTTP endpoint.
 These use harmless callbacks, not file mutation or live inference.
 
+[Approval lifetime tests](../conformance/protocol/prepared.rs) check denial
+capacity, pending replacements and abandonment. [Prepared invocation tests](../conformance/state-transitions/approval.rs)
+overlap identical snapshots across cancellation and check the origin of the
+consumed preparation, not just the number of markers. The Executor rechecks
+synthetic path, version and bytes. These are not filesystem race tests.
+
 [Interrupted-run tests](../conformance/state-transitions/interrupted.rs)
 use in-memory markers to show why the CLI warns before repeating an action.
 A callback can act after a terminal cancellation, lose its reply, or return

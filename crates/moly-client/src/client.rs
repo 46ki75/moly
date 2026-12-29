@@ -42,6 +42,10 @@ pub enum Error {
     /// Invalid operation parameters or response.
     #[error("unexpected protocol value")]
     Json(#[from] serde_json::Error),
+    /// A guarded tool's output bound cannot fit the configured hook's denial.
+    /// No registration request was sent.
+    #[error("guarded output bound cannot fit an approval denial")]
+    DenialTooLarge,
     /// Endpoint was not a compatible Server.
     #[error("incompatible Server handshake")]
     Handshake,
@@ -59,8 +63,20 @@ impl From<transport::Error> for Error {
     }
 }
 type ToolFuture<T> = Pin<Box<dyn Future<Output = Result<T, ProtocolError>> + Send>>;
-type Handler = Arc<dyn Fn(Value) -> ToolFuture<Value> + Send + Sync>;
-type ApprovalHandler = Arc<dyn Fn(ToolExecute) -> ToolFuture<ToolApproval> + Send + Sync>;
+type Handler = Arc<Callback>;
+enum Callback {
+    Direct(Box<dyn Fn(Value) -> ToolFuture<Value> + Send + Sync>),
+    Prepared(Box<dyn Fn(ToolExecute, bool) -> ToolFuture<PreparedCall> + Send + Sync>),
+}
+
+// Only the dispatch future owns this continuation. The hook gets data, never
+// the captured state or the authority to substitute a different operation.
+struct PreparedCall {
+    preview: Option<Value>,
+    execute: Box<dyn FnOnce(ToolLease) -> ToolFuture<Value> + Send>,
+}
+type ApprovalHandler =
+    Arc<dyn Fn(ToolExecute, Option<Value>) -> ToolFuture<ToolApproval> + Send + Sync>;
 struct ToolSet {
     executor_id: ExecutorId,
     approval: Option<ApprovalHandler>,
@@ -199,7 +215,8 @@ impl Events {
 }
 /// Local decision for one invocation of a Client-hosted tool.
 ///
-/// See [`Client::register_tools_with_approval`]. Decisions are not cached.
+/// See [ordinary](Client::register_tools_with_approval) and
+/// [guarded](Client::register_guarded_tools_with_approval) approval. Decisions are not cached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolApproval {
     /// Invoke the registered callback with the original arguments.
@@ -230,12 +247,15 @@ impl Tool {
     {
         Self {
             definition,
-            handler: Arc::new(move |arguments| Box::pin(execute(arguments))),
+            handler: Arc::new(Callback::Direct(Box::new(move |arguments| {
+                Box::pin(execute(arguments))
+            }))),
         }
     }
 }
 /// A Client-owned tool with an effect declaration and an output byte bound.
-/// Register only through [`Client::register_guarded_tools`].
+/// Register through [guarded registration](Client::register_guarded_tools)
+/// or its [approval variant](Client::register_guarded_tools_with_approval).
 pub struct GuardedTool {
     registration: ToolRegistration,
     handler: Handler,
@@ -253,7 +273,54 @@ impl GuardedTool {
     {
         Self {
             registration,
-            handler: Arc::new(move |arguments| Box::pin(execute(arguments))),
+            handler: Arc::new(Callback::Direct(Box::new(move |arguments| {
+                Box::pin(execute(arguments))
+            }))),
+        }
+    }
+
+    /// Prepare once per assignment and consume that same value at most once.
+    ///
+    /// `prepare` receives a copy of the assignment. It and `preview` must have no
+    /// effects. When approval is configured, `preview` derives local review data
+    /// from a shared borrow of the preparation. Neither this data nor the decision
+    /// can replace the value passed to `execute` with the original lease.
+    ///
+    /// Own an immutable snapshot in `P`. Even without a hook, `execute` must
+    /// revalidate external state (e.g. path, version and contents) immediately
+    /// before acting. The SDK checks registration, not that state. Denial, faults
+    /// or abandonment drop unconsumed state; do not execute on drop. As with
+    /// [`Tool::new`], a `ProtocolError` fails the RPC and there is no retry.
+    pub fn prepared<P, F, Fut, V, E, Run>(
+        registration: ToolRegistration,
+        prepare: F,
+        preview: V,
+        execute: E,
+    ) -> Self
+    where
+        P: Send + 'static,
+        F: Fn(ToolExecute) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<P, ProtocolError>> + Send + 'static,
+        V: Fn(&P) -> Value + Send + Sync + 'static,
+        E: Fn(P, ToolLease) -> Run + Send + Sync + 'static,
+        Run: Future<Output = Result<Value, ProtocolError>> + Send + 'static,
+    {
+        let callbacks = Arc::new((preview, execute));
+        let prepare = move |request, review: bool| -> ToolFuture<PreparedCall> {
+            let pending = prepare(request);
+            let callbacks = callbacks.clone();
+            Box::pin(async move {
+                let state = pending.await?;
+                let (preview, _) = &*callbacks;
+                Ok(PreparedCall {
+                    preview: review.then(|| preview(&state)),
+                    execute: Box::new(move |lease| Box::pin((callbacks.1)(state, lease))),
+                })
+            })
+        };
+        Self {
+            registration,
+            handler: Arc::new(Callback::Prepared(Box::new(prepare))),
         }
     }
 }
@@ -628,7 +695,7 @@ impl Client {
         F: Fn(ToolExecute) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<ToolApproval, ProtocolError>> + Send + 'static,
     {
-        let approval: ApprovalHandler = Arc::new(move |request| Box::pin(approve(request)));
+        let approval: ApprovalHandler = Arc::new(move |request, _| Box::pin(approve(request)));
         self.register_ordinary(session_id, tools, Some(approval))
             .await
     }
@@ -668,6 +735,46 @@ impl Client {
         session_id: SessionId,
         tools: Vec<GuardedTool>,
     ) -> Result<ExecutorId, Error> {
+        self.register_guarded(session_id, tools, None).await
+    }
+
+    /// Like [`Client::register_guarded_tools`], with the same per-call policy as
+    /// [`Client::register_tools_with_approval`]. Never falls back to ordinary tools.
+    ///
+    /// The hook receives the assignment and an isolated preview for
+    /// [`GuardedTool::prepared`], or `None` for [`GuardedTool::new`]. Treat both
+    /// as sensitive and untrusted. Only [`ToolApproval::Allow`] permits execution.
+    /// Every output bound must fit the denial result, otherwise registration
+    /// fails locally with [`Error::DenialTooLarge`] and the old set stays active.
+    pub async fn register_guarded_tools_with_approval<F, Fut>(
+        &self,
+        session_id: SessionId,
+        tools: Vec<GuardedTool>,
+        approve: F,
+    ) -> Result<ExecutorId, Error>
+    where
+        F: Fn(ToolExecute, Option<Value>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ToolApproval, ProtocolError>> + Send + 'static,
+    {
+        let size = serde_json::to_vec(&denial())?.len() as u64;
+        if tools
+            .iter()
+            .any(|tool| tool.registration.max_output_bytes < size)
+        {
+            return Err(Error::DenialTooLarge);
+        }
+        let approval: ApprovalHandler =
+            Arc::new(move |request, preview| Box::pin(approve(request, preview)));
+        self.register_guarded(session_id, tools, Some(approval))
+            .await
+    }
+
+    async fn register_guarded(
+        &self,
+        session_id: SessionId,
+        tools: Vec<GuardedTool>,
+        approval: Option<ApprovalHandler>,
+    ) -> Result<ExecutorId, Error> {
         let (registrations, handlers) = tools
             .into_iter()
             .map(|tool| {
@@ -680,7 +787,7 @@ impl Client {
             tools: registrations,
         })?;
         Ok(self
-            .replace_tools(session_id, REGISTER_GUARDED, params, handlers, None)
+            .replace_tools(session_id, REGISTER_GUARDED, params, handlers, approval)
             .await?
             .0)
     }
@@ -825,29 +932,54 @@ async fn execute(
     let request: ToolExecute = serde_json::from_value(params)
         .map_err(|_| ProtocolError::new("invalid_params", "invalid tool request"))?;
     let (handler, approval) = resolve_tool(peer, handlers, &request).await?;
-    let decision = if let Some(approve) = approval {
-        let decision = approve(request.clone()).await?;
-        // A prompt can outlive the registration. Never transfer its decision to
-        // another callback, even if the peer eventually reuses an executor ID.
-        let (current, _) = resolve_tool(peer, handlers, &request).await?;
+    // Both preparation and a prompt can outlive the registration. Re-resolve
+    // after each, without holding the registry lock across application code.
+    let recheck = async || {
+        let (current, policy) = resolve_tool(peer, handlers, &request).await?;
         if !Arc::ptr_eq(&handler, &current) {
             return Err(stale_lease());
         }
-        decision
-    } else {
-        ToolApproval::Allow
+        Ok(policy)
     };
-    let output = match decision {
-        ToolApproval::Allow => handler(request.arguments).await?,
-        ToolApproval::Deny => json!({"error": {
-            "code": "tool_permission_denied", "message": "Tool execution denied"
-        }}),
+    let decide = async |policy: Option<ApprovalHandler>, preview| {
+        let Some(approve) = policy else {
+            return Ok::<_, ProtocolError>(ToolApproval::Allow);
+        };
+        let pending = approve(request.clone(), preview);
+        drop(approve);
+        let decision = pending.await?;
+        recheck().await?;
+        Ok(decision)
+    };
+    let output = match handler.as_ref() {
+        Callback::Direct(run) => match decide(approval, None).await? {
+            ToolApproval::Allow => run(request.arguments).await?,
+            ToolApproval::Deny => denial(),
+        },
+        Callback::Prepared(prepare) => {
+            // A stalled preparation must not retain a retired hook. Get it
+            // from the same confirmed registration only when ready to review.
+            let review = approval.is_some();
+            drop(approval);
+            let call = prepare(request.clone(), review).await?;
+            let policy = recheck().await?;
+            match decide(policy, call.preview).await? {
+                ToolApproval::Allow => (call.execute)(request.lease.clone()).await?,
+                ToolApproval::Deny => denial(),
+            }
+        }
     };
     serde_json::to_value(ToolResult {
         lease: request.lease,
         output,
     })
     .map_err(|_| ProtocolError::new("internal", "cannot serialize tool output"))
+}
+
+fn denial() -> Value {
+    json!({"error": {
+        "code": "tool_permission_denied", "message": "Tool execution denied"
+    }})
 }
 
 fn stale_lease() -> ProtocolError {
