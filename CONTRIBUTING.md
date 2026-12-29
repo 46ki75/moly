@@ -65,6 +65,12 @@ TOML, JSON schemas, and Python fixtures/helpers receive manual review, not an au
 guarantee.
 Hooks check formatting without modifying/staging files; CI remains authoritative.
 
+The [check workflow](.github/workflows/check.yml) runs on pull requests and
+pushes to `main`. Before merging, verify that the **pull request** run for the
+current revision passed on Linux, macOS, and Windows. Missing, skipped, or
+canceled jobs are not passes. For diagnosis, use `gh workflow run check.yml --ref BRANCH`
+to check a branch rather than the PR's test merge.
+
 Compatibility is multidimensional: Rust source APIs, wire semantics, checkpoints,
 and config/UX are separate contracts. Everything is experimental today; internal
 crates are unpublished and freely replaceable. Update docs, fixtures, and tests
