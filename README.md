@@ -293,8 +293,9 @@ After the [tooling setup](CONTRIBUTING.md#tooling):
 mise run --silent check
 ```
 
-The current gate passes **298 tests and 6 SDK doctests**, including history-contract,
-MPP, and direct-mode fixtures. These checks do not validate live OAuth or model services.
+The gate runs formatting, Clippy, binary builds, workspace tests and SDK
+doctests. Test counts vary by platform. See the [native CI checkpoint and
+verification limits](docs/verification.md#read-only-agent-checkpoint).
 
 Tests require Python 3 for the independent Provider implementation, in addition to
 the pinned Rust tooling. They use temporary workspaces and local mock HTTP, never
@@ -305,6 +306,8 @@ Additional Python 3 checks after building:
 
 ```sh
 python3 conformance/startup.py target/debug/moly
+# Offline discovery fixture and grader, not a model benchmark:
+python3 conformance/discovery.py
 # Unix-only subprocess/signal regression:
 python3 conformance/state-transitions/cli_unmanaged_unix.py
 python3 conformance/state-transitions/cli_unmanaged_unix.py --discover

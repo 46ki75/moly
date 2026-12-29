@@ -1,7 +1,51 @@
 # Verification
 
-Verified on macOS arm64 with pinned Rust 1.98.0 and system Python 3.9.6. The repository
-started empty. Earlier checkpoints reached 59, 82, 86, and 93 tests. The Provider
+Each checkpoint describes its own revision and environment. Run
+[`mise run check`](../CONTRIBUTING.md#tooling) for the current checkout.
+Ordinary checks use local fixtures, not live inference.
+
+## Read-only agent checkpoint
+
+The [automatic push run for `d28708a`](https://github.com/46ki75/moly/actions/runs/52546893736)
+passed on native Linux (343 tests), macOS (341) and Windows (315), with
+six SDK doctests on each and no skipped tests. Platform-specific cases
+change the number compiled. This covers the bundled binaries, not every
+OS feature: Unix process-group signals remain a separate manual smoke,
+and Windows console behavior and ACL enforcement are not established by CI.
+
+- [Bounded discovery](coding-agent-research.md#on-demand-discovery-results)
+  has separate live retrieval and scripted capacity measurements. Those
+  live trials used a configured Chat Completions gateway, not the bundled
+  Codex OAuth flow.
+- [Cancellation tests](../conformance/protocol/queued_tools.rs) exercise
+  work that can still be withdrawn before dispatch. [Pressure tests](../conformance/state-transitions/pressure.rs)
+  show that a callback can run even when its result cannot reach the model.
+  The [admission experiment](../conformance/protocol/admission.rs) uses
+  synthetic effect classes and output bounds, not guarantees from v3 tools.
+- The [replacement fixture](../conformance/state-transitions/proposal.rs)
+  tests simultaneous matches against one immutable snapshot and invalidates
+  the preview on later path, version or content changes. It tests neither
+  physical edits nor concurrent filesystem safety.
+
+### Follow-up checks
+
+[Interrupted-run tests](../conformance/state-transitions/interrupted.rs)
+use in-memory markers to show why the CLI warns before repeating an action.
+A callback can act after a terminal cancellation, lose its reply, or return
+a result before a later model step fails. These are distinct from rollback.
+
+The [checked-preview fixture](../conformance/state-transitions/verification.rs)
+tests one numeric rule against proposed bytes. A conflict-free preview can
+still fail. The committed repair sequence is scripted. In a separate
+[guided gateway smoke](https://github.com/46ki75/moly/issues/31#issuecomment-8189933989),
+a model corrected two deliberately seeded failures, one on each side of
+the boundary. The grader rejected a scripted success claim without a passing
+preview. This is not a general code verifier or an autonomous editing benchmark.
+
+## Earlier local checkpoints
+
+The following reports used macOS arm64 with pinned Rust 1.98.0 and system
+Python 3.9.6. The repository started empty. Earlier checkpoints reached 59, 82, 86, and 93 tests. The Provider
 protocol work began by rerunning the **93-test / 3-doctest baseline successfully**.
 
 ## Conversation history v1 / Agent Server naming checkpoint
@@ -291,11 +335,11 @@ Client-visible streaming, usage accounting, durable credentials, remote OAuth
 callback routing, device-code login, and persistent Provider workers remain outside
 this slice. Upstream Responses SSE is consumed internally by the new Provider.
 
-No live provider credentials or external inference services were exercised.
-Windows/Linux native behavior, bundled-Provider cross-compilation, Windows ACLs and
-console signals, arbitrary process-tree cleanup, terminal emulators, production
-load, and durable recovery remain unverified. Native multi-platform CI is configured
-but has not run here. JSON Schema references and typed fixtures are checked, not a
+The earlier macOS checkpoints did not exercise live inference or native
+Windows/Linux runners. See the [later results](#read-only-agent-checkpoint)
+above. Bundled-Provider cross-compilation, arbitrary process-tree cleanup,
+terminal emulators, production load and durable recovery remain outside that
+evidence. JSON Schema references and typed fixtures are checked, not a
 complete third-party JSON Schema validator. Python tests require an available Python
 3 interpreter; its version is not pinned by mise. Unix signal smoke and startup
 measurement remain manual checks; Python Provider conformance is in the normal gate.

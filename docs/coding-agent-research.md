@@ -1,6 +1,10 @@
 # Coding-agent research: what to build next in Moly
 
-Research snapshot · December 29, 2026 · Moly `b6536c7` / `6f0f0ed`
+Original research snapshot · December 29, 2026 · Moly `b6536c7` / `6f0f0ed`
+
+**Follow-up:** [On-demand discovery](#on-demand-discovery-results) found
+both target files more often, but required more steps and bytes. The
+[discovery tools](protocol.md#workspace-discovery) are opt-in and read-only.
 
 **Test bounded path discovery and budget each model request before enabling
 writes.** Moly's default tool, `read_file`, needs a known path and returns
@@ -14,7 +18,7 @@ A discovery tool that returns too much data can trade one problem for the other.
 - [Can the model find both files?](#can-the-model-find-both-files) — live pilot
 - [Lessons from twelve agents](#lessons-from-twelve-agents)
 - [Implementation order and acceptance tests](#implementation-order-and-acceptance-tests)
-- [Next experiment](#next-experiment)
+- [Discovery plan](#next-experiment) and [results](#on-demand-discovery-results)
 - [Reproduce the local measurements](#reproduce-the-local-measurements)
 
 ## Where Moly runs out of room
@@ -221,6 +225,8 @@ parallel workers until a single worker can reliably find and verify evidence.
 
 ## Next experiment
 
+This was the original plan. See [results below](#on-demand-discovery-results).
+
 Compare the same read-only baseline with a bounded, on-demand path listing.
 Include missing targets, large directories, opaque filenames and references
 across modules. Hold instructions, model settings, time and step limits fixed.
@@ -245,7 +251,51 @@ If listing reduces misses but large directories hide the targets, compare
 filtered search. If both arms locate the files but answers still fail, separate
 context overflow from reasoning errors before adding another tool.
 
+## On-demand discovery results
+
+**Live retrieval.** At `5891544`, [eight matched pairs](https://github.com/46ki75/moly/issues/9#issuecomment-8188075271)
+compared default `read_file` with the same tool plus `list_directory`
+under the stricter discovery path policy. This was **before** line windows
+and grouped search. Each arm had a fresh workspace, CLI, Agent Server and
+session. After 16 scripted controls, the live trials used the configured
+Chat Completions gateway through a loopback adapter, not the earlier Pi
+translation. The adapter checked returned bytes and call IDs in memory.
+One trial per arm, balanced order, no retries.
+
+| Six pairs with both targets present | Default | Discovery |
+| --- | ---: | ---: |
+| Both files verified | 2/6 | 6/6 |
+| Both witnesses and exact maximum | 2/6 | 5/6 |
+| Reads / listings | 35 / 0 | 24 / 26 |
+| Tool errors | 22 | 1 |
+| Model steps | 29 | 48 |
+| HTTP request-body bytes | 58,931 | 172,002 |
+
+[Retrieval improved in four pairs](https://github.com/46ki75/moly/issues/9#issuecomment-8188268613)
+and tied in two. Strict answers improved in four, tied in one and regressed
+in one. Only discovery established absence for the 15-file missing-target
+case. Both 600-file trials returned HTTP 503 before any tool ran. The
+scripted control treated a truncated listing as inconclusive, not proof of
+absence. These trials do not estimate billing or general model accuracy.
+
+**Scripted capacity.** At `8ea378b`, [six loopback controls](https://github.com/46ki75/moly/issues/20#issuecomment-8188886657)
+advertised all four discovery-mode tools. Each 64 KiB file had a marker
+on line 257. With eight files, whole reads used 537,481 total HTTP
+request-body bytes, known line windows used 6,593, and grouped literal
+lookup followed by windows used 9,790. With sixteen, the whole-read
+continuation exceeded the MPP frame limit before HTTP. Line windows used
+9,525 bytes and lookup plus windows used 13,602.
+
+These are different questions: the retrieval trial tested which files a
+model could find; the capacity controls prescribed the calls. Narrower
+observations reduced context, not whole-file validation or I/O. A separate
+guided live smoke retrieved one witness with listing, search and a window.
+It did not test whether an unprompted model would choose that sequence.
+
 ## Reproduce the local measurements
+
+The instructions below reproduce the original scripted pressure tests,
+not the later discovery trials or live model behavior.
 
 <details>
 <summary>Ten synthetic cases, no credentials or external model calls</summary>
