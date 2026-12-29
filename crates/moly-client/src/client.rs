@@ -58,10 +58,12 @@ impl From<transport::Error> for Error {
         }
     }
 }
-type ToolFuture = Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send>>;
-type Handler = Arc<dyn Fn(Value) -> ToolFuture + Send + Sync>;
+type ToolFuture<T> = Pin<Box<dyn Future<Output = Result<T, ProtocolError>> + Send>>;
+type Handler = Arc<dyn Fn(Value) -> ToolFuture<Value> + Send + Sync>;
+type ApprovalHandler = Arc<dyn Fn(ToolExecute) -> ToolFuture<ToolApproval> + Send + Sync>;
 struct ToolSet {
     executor_id: ExecutorId,
+    approval: Option<ApprovalHandler>,
     handlers: HashMap<String, Handler>,
 }
 
@@ -195,6 +197,17 @@ impl Events {
         self.0.recv().await
     }
 }
+/// Local decision for one invocation of a Client-hosted tool.
+///
+/// See [`Client::register_tools_with_approval`]. Decisions are not cached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolApproval {
+    /// Invoke the registered callback with the original arguments.
+    Allow,
+    /// Skip the callback and return a correlated `tool_permission_denied` result.
+    Deny,
+}
+
 /// One Client-owned executable capability. The callback does not own ToolRun state.
 pub struct Tool {
     definition: ToolDefinition,
@@ -401,7 +414,7 @@ impl Client {
         let result = match method {
             REGISTER | REGISTER_GUARDED => {
                 let target = SessionRef::deserialize(&params)?;
-                self.replace_tools(target.session_id, method, params, HashMap::new())
+                self.replace_tools(target.session_id, method, params, HashMap::new(), None)
                     .await?
                     .1
             }
@@ -574,6 +587,9 @@ impl Client {
     }
     /// Replace this connection's tools for a session; an empty list unregisters them.
     ///
+    /// Calls execute without an approval hook, even if the previous registration
+    /// used [`Client::register_tools_with_approval`].
+    ///
     /// The Server rejects changes during an active run. Registration is serialized
     /// across clones. Reverse calls for this session await the outcome: acceptance
     /// publishes the new callbacks; rejection preserves the previous set. An
@@ -585,6 +601,43 @@ impl Client {
         &self,
         session_id: SessionId,
         tools: Vec<Tool>,
+    ) -> Result<ExecutorId, Error> {
+        self.register_ordinary(session_id, tools, None).await
+    }
+
+    /// Like [`Client::register_tools`], but consult an application hook before each
+    /// invocation of any tool in this registration. Other executors are unaffected.
+    ///
+    /// This uses ordinary registration, not [`Client::register_guarded_tools`].
+    /// The hook receives a copy of the request, including sensitive, untrusted
+    /// arguments. Only [`ToolApproval::Allow`] permits execution. A hook error is
+    /// an RPC failure, not a denial; return only sanitized [`ProtocolError`]s.
+    /// The SDK rechecks the registration after the hook returns. This does not
+    /// validate tool inputs, state outside the SDK, or whether the run is still
+    /// active: Server cancellation and timeout do not recall a dispatched request.
+    ///
+    /// Like [`Tool::new`] callbacks, hooks may issue nested requests, must not
+    /// block the runtime, and should avoid strong captures of this Client.
+    pub async fn register_tools_with_approval<F, Fut>(
+        &self,
+        session_id: SessionId,
+        tools: Vec<Tool>,
+        approve: F,
+    ) -> Result<ExecutorId, Error>
+    where
+        F: Fn(ToolExecute) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ToolApproval, ProtocolError>> + Send + 'static,
+    {
+        let approval: ApprovalHandler = Arc::new(move |request| Box::pin(approve(request)));
+        self.register_ordinary(session_id, tools, Some(approval))
+            .await
+    }
+
+    async fn register_ordinary(
+        &self,
+        session_id: SessionId,
+        tools: Vec<Tool>,
+        approval: Option<ApprovalHandler>,
     ) -> Result<ExecutorId, Error> {
         let (definitions, handlers) = tools
             .into_iter()
@@ -598,13 +651,14 @@ impl Client {
             tools: definitions,
         })?;
         Ok(self
-            .replace_tools(session_id, REGISTER, params, handlers)
+            .replace_tools(session_id, REGISTER, params, handlers, approval)
             .await?
             .0)
     }
     /// Replace this connection's entire tool set for a session with guarded tools.
     ///
     /// Shares serialization and callback lifetime with [`Client::register_tools`].
+    /// This replaces any previous approval hook and runs without one.
     /// Even an empty set requires `guarded: true` and a fresh executor ID. An
     /// ambiguous success closes the connection. Unsupported Servers return
     /// [`Error::Remote`] with `unknown_method`; the previous set stays registered
@@ -626,7 +680,7 @@ impl Client {
             tools: registrations,
         })?;
         Ok(self
-            .replace_tools(session_id, REGISTER_GUARDED, params, handlers)
+            .replace_tools(session_id, REGISTER_GUARDED, params, handlers, None)
             .await?
             .0)
     }
@@ -636,6 +690,7 @@ impl Client {
         method: &str,
         params: Value,
         handlers: HashMap<String, Handler>,
+        approval: Option<ApprovalHandler>,
     ) -> Result<(ExecutorId, Value), Error> {
         let _registration = self.0.registration.lock().await;
         let mut registering = Registering(Some(self));
@@ -696,6 +751,7 @@ impl Client {
                     session_id,
                     ToolSet {
                         executor_id,
+                        approval,
                         handlers,
                     },
                 );
@@ -768,8 +824,43 @@ async fn execute(
     }
     let request: ToolExecute = serde_json::from_value(params)
         .map_err(|_| ProtocolError::new("invalid_params", "invalid tool request"))?;
+    let (handler, approval) = resolve_tool(peer, handlers, &request).await?;
+    let decision = if let Some(approve) = approval {
+        let decision = approve(request.clone()).await?;
+        // A prompt can outlive the registration. Never transfer its decision to
+        // another callback, even if the peer eventually reuses an executor ID.
+        let (current, _) = resolve_tool(peer, handlers, &request).await?;
+        if !Arc::ptr_eq(&handler, &current) {
+            return Err(stale_lease());
+        }
+        decision
+    } else {
+        ToolApproval::Allow
+    };
+    let output = match decision {
+        ToolApproval::Allow => handler(request.arguments).await?,
+        ToolApproval::Deny => json!({"error": {
+            "code": "tool_permission_denied", "message": "Tool execution denied"
+        }}),
+    };
+    serde_json::to_value(ToolResult {
+        lease: request.lease,
+        output,
+    })
+    .map_err(|_| ProtocolError::new("internal", "cannot serialize tool output"))
+}
+
+fn stale_lease() -> ProtocolError {
+    ProtocolError::new("stale_lease", "obsolete Client executor")
+}
+
+async fn resolve_tool(
+    peer: &Peer,
+    handlers: &Tools,
+    request: &ToolExecute,
+) -> Result<(Handler, Option<ApprovalHandler>), ProtocolError> {
     let unavailable = || ProtocolError::new("unknown_tool", "no matching Client tool");
-    let handler = loop {
+    loop {
         let finished = {
             let registry = handlers.read().expect("tool registry not poisoned");
             // The transport can close before dispatcher cleanup retires the set.
@@ -784,26 +875,14 @@ async fn execute(
                         .get(&request.session_id)
                         .ok_or_else(unavailable)?;
                     if set.executor_id != request.lease.executor_id {
-                        return Err(ProtocolError::new(
-                            "stale_lease",
-                            "obsolete Client executor",
-                        ));
+                        return Err(stale_lease());
                     }
-                    break set
-                        .handlers
-                        .get(&request.name)
-                        .cloned()
-                        .ok_or_else(unavailable)?;
+                    let handler = set.handlers.get(&request.name).ok_or_else(unavailable)?;
+                    return Ok((handler.clone(), set.approval.clone()));
                 }
             }
         };
         // The signal carries no authority: recheck closure, registration and lease.
         finished.cancelled().await;
-    };
-    let output = handler(request.arguments).await?;
-    serde_json::to_value(ToolResult {
-        lease: request.lease,
-        output,
-    })
-    .map_err(|_| ProtocolError::new("internal", "cannot serialize tool output"))
+    }
 }

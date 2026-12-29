@@ -56,7 +56,7 @@ crates/
 │   ├── backend.rs     shared CLI config resolution and Agent Server startup policy
 │   └── direct.rs      direct MPP chat/auth host; local history and credential slot
 ├── moly-client/src/
-│   ├── lib.rs         public Client, Events, Tool, GuardedTool, Error, and protocol facade
+│   ├── lib.rs         public Agent Client SDK and protocol facade
 │   ├── client.rs      semantic Client and callback dispatcher
 │   └── transport/     private client-side IPC, JSONL, duplex RPC
 ├── moly-provider-client/src/  public MPP operations; private framing/supervision
@@ -213,6 +213,13 @@ request queue and skips work observed canceled before the first write. It
 [does not recall in-flight frames](protocol.md#canonical-events-and-ordering)
 or revoke an already dispatched callback. Connection closure aborts callbacks;
 run cancellation rejects their late results.
+
+Client-hosted tools run without approval by default. A Client can attach an
+[async approval hook](../crates/moly-client/README.md#optional-tool-approval)
+to one session's ordinary tool registration. The SDK checks that the same callback is
+still registered after approval. This is local application policy, not a global
+permission system: it cannot gate other executors or detect a canceled run
+from the lease. The Agent Server's 60-second timeout includes the hook.
 
 [Guarded registration](protocol.md#guarded-registration-and-batch-admission)
 binds an Executor's effect and output bound to a confirmed capability. Core

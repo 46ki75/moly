@@ -1,6 +1,6 @@
 //! Connection lifetime and concurrent tool registration over a duplex stream.
 use crate::transport::{Inbox, Incoming, Peer, read_frame};
-use crate::{Client, GuardedTool, Tool};
+use crate::{Client, GuardedTool, Tool, ToolApproval};
 use moly_protocol::{
     ExecutorId, SERVER_VERSION, ServerId, SessionId, ToolDefinition, ToolEffect, ToolRegistration,
 };
@@ -195,6 +195,102 @@ async fn reverse_calls_use_only_confirmed_registrations() -> Result<(), TestErro
         );
         assert_eq!(entries.load(Ordering::SeqCst), 2);
         client.close();
+        Ok::<_, TestError>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn approval_cannot_authorize_a_retired_registration() -> Result<(), TestError> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        enum Change {
+            Close,
+            Ordinary,
+            Guarded,
+        }
+        for change in [Change::Close, Change::Ordinary, Change::Guarded] {
+            let (client, _events, peer, mut inbox) = connected().await?;
+            let session = SessionId::new();
+            let executor = ExecutorId::new();
+            let entries = Arc::<AtomicUsize>::default();
+            let tool = counted_probe("original", entries.clone());
+            let (approve, mut pending) = tokio::sync::mpsc::unbounded_channel();
+            let registration =
+                client.register_tools_with_approval(session, vec![tool], move |_| {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    approve.send(tx).expect("reviewer open");
+                    async move { Ok(rx.await.expect("decision sent")) }
+                });
+            let accept = async |inbox: &mut Inbox| -> Result<(), TestError> {
+                peer.respond(
+                    request_id(inbox).await?,
+                    Ok(json!({"executor_id":executor})),
+                )
+                .await?;
+                Ok(())
+            };
+            let (registered, response) = tokio::join!(registration, accept(&mut inbox));
+            response?;
+            assert_eq!(registered?, executor);
+            let stale = dispatch(&client, session, ExecutorId::new()).await;
+            assert!(matches!(stale, Err(e) if e.code == "stale_lease"));
+            assert!(pending.try_recv().is_err());
+
+            let execution = dispatch(&client, session, executor);
+            tokio::pin!(execution);
+            poll_waiting(execution.as_mut());
+            let decision = pending.try_recv()?;
+            match change {
+                Change::Close => client.0.peer.close(),
+                Change::Ordinary => {
+                    let new = register(&client, &peer, &mut inbox, session, "ordinary").await?;
+                    assert_eq!(dispatch(&client, session, new).await?["output"], "ordinary");
+                }
+                Change::Guarded => {
+                    // Approval arrives during replacement. It must wait for the
+                    // acknowledgment and must not move to the guarded callback.
+                    let tool = guarded_probe(entries.clone());
+                    let replacement = client.register_guarded_tools(session, vec![tool]);
+                    tokio::pin!(replacement);
+                    poll_waiting(replacement.as_mut());
+                    let id = request_id(&mut inbox).await?;
+                    decision
+                        .send(ToolApproval::Allow)
+                        .map_err(|_| "approval dropped")?;
+                    let wake = poll_waiting(execution.as_mut());
+                    let new = ExecutorId::new();
+                    peer.respond(id, Ok(json!({"executor_id":new,"guarded":true})))
+                        .await?;
+                    assert_eq!(replacement.await?, new);
+                    assert!(wake.0.load(Ordering::SeqCst));
+                    assert!(matches!(execution.await, Err(e) if e.code == "stale_lease"));
+                    assert_eq!(entries.load(Ordering::SeqCst), 0);
+                    assert_eq!(dispatch(&client, session, new).await?["output"], "guarded");
+                    assert!(pending.try_recv().is_err());
+                    continue;
+                }
+            }
+            decision
+                .send(ToolApproval::Allow)
+                .map_err(|_| "approval dropped")?;
+            assert!(execution.await.is_err());
+            assert_eq!(entries.load(Ordering::SeqCst), 0);
+            if matches!(change, Change::Ordinary) {
+                // A retired ID is rejected even after an intervening registration.
+                let replacement = counted_probe("replacement", entries.clone());
+                let (registered, response) = tokio::join!(
+                    client.register_tools(session, vec![replacement]),
+                    accept(&mut inbox)
+                );
+                response?;
+                assert!(matches!(
+                    registered,
+                    Err(crate::Error::Frame("reused executor id"))
+                ));
+                client.closed().await;
+                assert_eq!(entries.load(Ordering::SeqCst), 0);
+            }
+        }
         Ok::<_, TestError>(())
     })
     .await?
