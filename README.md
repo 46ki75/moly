@@ -269,6 +269,11 @@ are returned to the model as [correlated tool results](docs/protocol.md#tool-exe
 to correct its request or ask for help. Runtime faults still fail the run. Tools
 are not automatically retried. Only `read_file` is enabled by default.
 
+When the CLI sees a tool assignment followed by failure or cancellation of
+that run, it warns you to check for effects before repeating the action.
+Assignment does not prove the tool ran. A dispatched tool can still act
+after cancellation, and a lost reply does not mean nothing happened.
+
 If a normal run fails with `provider_request_too_large`, the Agent Server has
 already accepted your message. Earlier actions may have taken effect. Check
 before repeating them. Use `/new` to start a fresh session on your next message.
