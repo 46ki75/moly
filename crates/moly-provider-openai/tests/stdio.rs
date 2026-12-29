@@ -13,13 +13,19 @@ type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
 
 fn spawn() -> Result<(Child, ChildStdin, BufReader<ChildStdout>), TestError> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_moly-provider-openai"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_moly-provider-openai"));
+    command
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    // Match the CLI's Windows environment for the networked Provider.
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", root);
+    }
+    let mut child = command.spawn()?;
     let input = child.stdin.take().ok_or("missing stdin")?;
     let output = BufReader::new(child.stdout.take().ok_or("missing stdout")?);
     Ok((child, input, output))
