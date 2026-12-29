@@ -3,7 +3,7 @@
 Research snapshot · December 29, 2026 · Moly `b6536c7` / `6f0f0ed`
 
 **Test bounded path discovery and budget each model request before enabling
-writes.** Moly's only bundled tool, `read_file`, needs a known path and returns
+writes.** Moly's default tool, `read_file`, needs a known path and returns
 a whole file. In six paired live trials, the model made 147 failed reads
 without a path list and none with one. In a separate local experiment, 15
 valid reads and a successful answer left a session unable to send a two-byte

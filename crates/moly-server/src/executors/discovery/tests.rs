@@ -1,0 +1,126 @@
+use super::*;
+
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+#[tokio::test]
+async fn discovery_and_reads_share_the_same_relative_path_policy() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    fs::create_dir(root.join("src")).await?;
+    fs::write(root.join("a.txt"), "hello").await?;
+    fs::create_dir(root.join(".hidden")).await?;
+    fs::write(root.join(".hidden/file"), "excluded").await?;
+    for name in [
+        ".env",
+        ".env.local",
+        "key.PEM",
+        "target",
+        "Credentials.json",
+        "id_rsa",
+    ] {
+        fs::write(root.join(name), "excluded").await?;
+    }
+    let result = execute(&root, LIST, &json!({"path":"."})).await?;
+    assert_eq!(
+        result,
+        json!({"entries":[{"kind":"file","path":"a.txt"},{"kind":"directory","path":"src"}],"truncated":false})
+    );
+    for path in [
+        ".env",
+        ".hidden/file",
+        "key.PEM",
+        "target",
+        "Credentials.json",
+        "id_rsa",
+        "../outside",
+        "/",
+        "src/../a.txt",
+        "a.txt:stream",
+        "C:\\private",
+    ] {
+        for tool in [LIST, "read_file"] {
+            assert_eq!(
+                execute(&root, tool, &json!({"path":path})).await,
+                Err(ReadFailure::PermissionDenied)
+            );
+        }
+    }
+    for args in [
+        json!({}),
+        json!({"path":""}),
+        json!({"path":true}),
+        json!({"path":".","recursive":true}),
+    ] {
+        assert_eq!(
+            execute(&root, LIST, &args).await,
+            Err(ReadFailure::InvalidDirectoryArguments)
+        );
+    }
+    assert_eq!(
+        execute(&root, LIST, &json!({"path":"a.txt"})).await,
+        Err(ReadFailure::NotDirectory)
+    );
+    assert_eq!(
+        execute(&root, LIST, &json!({"path":"missing"})).await,
+        Err(ReadFailure::NotFound)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn all_limits_signal_partial_results_including_a_scan_of_skipped_files() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    for i in 0..MAX_SCAN {
+        fs::write(root.join(format!(".hidden{i}")), "").await?;
+    }
+    assert_eq!(
+        list(root, "").await?,
+        json!({"entries":[],"truncated":false})
+    );
+    fs::write(root.join(".one_more"), "").await?;
+    assert_eq!(
+        list(root, "").await?,
+        json!({"entries":[],"truncated":true})
+    );
+    let dir = tempfile::tempdir()?;
+    for i in 0..=MAX_ENTRIES {
+        fs::write(dir.path().join(format!("{i:03}")), "").await?;
+    }
+    let result = list(dir.path(), "").await?;
+    assert_eq!(result["truncated"], true);
+    let entries = result["entries"].as_array().ok_or("entries missing")?;
+    assert_eq!(entries.len(), MAX_ENTRIES);
+    assert_eq!(entries[0]["path"], "000");
+    let result = list(dir.path(), &"a".repeat(220)).await?;
+    assert_eq!(result["truncated"], true);
+    assert!(result["entries"].as_array().ok_or("entries missing")?.len() < MAX_ENTRIES);
+    assert!(result.to_string().len() <= MAX_OUTPUT);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn links_and_non_utf8_names_are_not_advertised_or_followed() -> TestResult {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    fs::create_dir(root.join(".private")).await?;
+    fs::write(root.join(".private/data"), "excluded").await?;
+    symlink(root.join(".private"), root.join("alias"))?;
+    symlink(root.join(".private/data"), root.join("file"))?;
+    fs::write(root.join(std::ffi::OsStr::from_bytes(b"bad\xff")), "").await?;
+    assert_eq!(
+        list(&root, "").await?,
+        json!({"entries":[],"truncated":true})
+    );
+    for path in ["alias/data", "file", "alias"] {
+        for tool in [LIST, "read_file"] {
+            assert_eq!(
+                execute(&root, tool, &json!({"path":path})).await,
+                Err(ReadFailure::PermissionDenied)
+            );
+        }
+    }
+    Ok(())
+}

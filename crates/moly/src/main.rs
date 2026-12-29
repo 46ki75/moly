@@ -38,19 +38,27 @@ enum Error {
     Disconnected,
 }
 
+enum ServerTarget {
+    Spawn { discover: bool },
+    Connect(String),
+}
+
 enum Mode {
-    Server(Option<String>),
+    Server(ServerTarget),
     Direct,
 }
 
-const USAGE: &str = "usage: moly [--connect <local endpoint> | --direct]";
+const USAGE: &str = "usage: moly [--connect <local endpoint> | --discover | --direct]";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let mode = match args.as_slice() {
-        [] => Mode::Server(None),
+        [] => Mode::Server(ServerTarget::Spawn { discover: false }),
+        [flag] if flag == "--discover" => Mode::Server(ServerTarget::Spawn { discover: true }),
         [flag] if flag == "--direct" => Mode::Direct,
-        [flag, endpoint] if flag == "--connect" => Mode::Server(Some(endpoint.clone())),
+        [flag, endpoint] if flag == "--connect" => {
+            Mode::Server(ServerTarget::Connect(endpoint.clone()))
+        }
         [flag] if matches!(flag.as_str(), "--help" | "-h") => {
             println!("{USAGE}\n\n{}", repl::HELP);
             return ExitCode::SUCCESS;

@@ -8,6 +8,8 @@
 //! with a trusted workspace, or put the executor in an external OS sandbox.
 //! Model text is never interpreted as a command or granted process execution.
 
+mod discovery;
+
 use std::{io, path::Path};
 
 use moly_protocol::{ExecutorId, ProtocolError, ToolDefinition, ToolExecute, ToolResult};
@@ -23,6 +25,10 @@ const GENERATION: u64 = 1;
 enum ReadFailure {
     #[error("read_file requires exactly one nonempty string path")]
     InvalidArguments,
+    #[error("list_directory requires exactly one nonempty string path")]
+    InvalidDirectoryArguments,
+    #[error("Path does not identify a directory")]
+    NotDirectory,
     #[error("File path is outside the workspace")]
     OutsideWorkspace,
     #[error("Path does not identify a regular file")]
@@ -42,9 +48,9 @@ enum ReadFailure {
 impl ReadFailure {
     fn code(&self) -> &'static str {
         match self {
-            Self::InvalidArguments => "invalid_params",
+            Self::InvalidArguments | Self::InvalidDirectoryArguments => "invalid_params",
             Self::OutsideWorkspace => "tool_path_outside_workspace",
-            Self::NotRegularFile => "tool_invalid_path",
+            Self::NotRegularFile | Self::NotDirectory => "tool_invalid_path",
             Self::InvalidUtf8 => "tool_invalid_utf8",
             Self::TooLarge => "tool_result_too_large",
             Self::NotFound => "tool_file_not_found",
@@ -68,13 +74,14 @@ impl From<io::Error> for ReadFailure {
     }
 }
 
-/// An independent logical executor for the `read_file` capability.
+/// An independent logical executor for read-only workspace capabilities.
 ///
 /// Lease checks fence other executors and generations, but are not cryptographic
 /// authorization or replay protection. The server remains the lease authority.
 /// Filesystem confinement is best-effort; see this module's sandbox limitations.
 pub struct LocalExecutor {
     id: ExecutorId,
+    tools: Vec<ToolDefinition>,
 }
 
 impl LocalExecutor {
@@ -82,7 +89,28 @@ impl LocalExecutor {
     pub fn new() -> Self {
         Self {
             id: ExecutorId::new(),
+            tools: vec![Self::definition()],
         }
+    }
+
+    /// Opt in to bounded navigation and the same restricted paths for reads.
+    pub fn with_discovery() -> Self {
+        let mut read = Self::definition();
+        read.description = "Read one listed workspace-relative UTF-8 file (maximum 64 KiB). Hidden paths and links are excluded.".into();
+        Self {
+            id: ExecutorId::new(),
+            tools: vec![read, discovery::definition()],
+        }
+    }
+
+    /// Advertise only capabilities that are enabled for this executor.
+    pub fn definitions(&self) -> impl Iterator<Item = ToolDefinition> + '_ {
+        self.tools.iter().cloned()
+    }
+
+    /// Use the advertised set for local routing and name reservation.
+    pub fn supports(&self, name: &str) -> bool {
+        self.tools.iter().any(|tool| tool.name == name)
     }
 
     /// Return this instance's stable logical identity.
@@ -90,7 +118,7 @@ impl LocalExecutor {
         self.id
     }
 
-    /// Describe the only bundled capability: read a UTF-8 workspace file.
+    /// Describe the default capability: read a UTF-8 workspace file.
     ///
     /// The argument object contains exactly `path: string`; files are limited to
     /// 64 KiB. Relative paths are resolved under the supplied workspace root.
@@ -111,7 +139,7 @@ impl LocalExecutor {
 
     /// Execute a generation-1 lease addressed to this executor.
     ///
-    /// Returns `{"content": string}` or `{"error": {"code": string, "message": string}}`
+    /// Returns a tool-specific output or `{"error": {"code": string, "message": string}}`
     /// with the exact request lease. Only authority/configuration failures are RPC
     /// errors. Failure descriptions never expose paths, contents, arguments, or
     /// underlying filesystem diagnostics.
@@ -138,10 +166,10 @@ impl LocalExecutor {
                 "Tool lease does not match this executor and generation",
             ));
         }
-        if request.name != "read_file" {
+        if !self.supports(&request.name) {
             return Err(ProtocolError::new(
                 "tool_not_found",
-                "This executor supports only read_file",
+                "Unsupported local tool",
             ));
         }
         let workspace = Path::new(workspace);
@@ -157,10 +185,12 @@ impl LocalExecutor {
         if !root_metadata.is_dir() {
             return Err(invalid_workspace());
         }
-        let output = match read_file(&workspace, &request.arguments).await {
-            Ok(content) => json!({"content": content}),
-            Err(failure) => failure.output(),
-        };
+        let output = if self.supports(discovery::LIST) {
+            discovery::execute(&workspace, &request.name, &request.arguments).await
+        } else {
+            read_file(&workspace, &request.arguments).await
+        }
+        .unwrap_or_else(ReadFailure::output);
         Ok(ToolResult {
             lease: request.lease,
             output,
@@ -174,27 +204,37 @@ impl Default for LocalExecutor {
     }
 }
 
-async fn read_file(workspace: &Path, arguments: &serde_json::Value) -> Result<String, ReadFailure> {
-    let arguments = arguments.as_object().ok_or(ReadFailure::InvalidArguments)?;
-    let path = arguments
-        .get("path")
-        .and_then(serde_json::Value::as_str)
-        .filter(|path| !path.is_empty() && !path.contains('\0'))
-        .filter(|_| arguments.len() == 1)
-        .ok_or(ReadFailure::InvalidArguments)?;
+fn path_argument(arguments: &serde_json::Value) -> Option<&str> {
+    let arguments = arguments.as_object()?;
+    arguments
+        .get("path")?
+        .as_str()
+        .filter(|path| arguments.len() == 1 && !path.is_empty() && !path.contains('\0'))
+}
+
+async fn read_file(
+    workspace: &Path,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, ReadFailure> {
+    let path = path_argument(arguments).ok_or(ReadFailure::InvalidArguments)?;
     // Path::join preserves absolute paths, and starts_with compares whole
     // canonical components, not a vulnerable textual root-prefix match.
     let path = tokio::fs::canonicalize(workspace.join(path)).await?;
     if !path.starts_with(workspace) {
         return Err(ReadFailure::OutsideWorkspace);
     }
+    read_content(&path).await
+}
+
+async fn read_content(path: &Path) -> Result<serde_json::Value, ReadFailure> {
     // Check before open to reject ordinary FIFOs/devices without blocking.
     // Recheck the opened handle as well, without claiming race-free opening.
-    check_file(&tokio::fs::metadata(&path).await?)?;
-    let file = tokio::fs::File::open(&path).await?;
+    check_file(&tokio::fs::metadata(path).await?)?;
+    let file = tokio::fs::File::open(path).await?;
     check_file(&file.metadata().await?)?;
     let content = read_bounded(file).await?;
-    String::from_utf8(content).map_err(|_| ReadFailure::InvalidUtf8)
+    let content = String::from_utf8(content).map_err(|_| ReadFailure::InvalidUtf8)?;
+    Ok(json!({"content": content}))
 }
 
 fn check_file(metadata: &std::fs::Metadata) -> Result<(), ReadFailure> {

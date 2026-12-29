@@ -18,16 +18,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.len() != 2 || args[0] != "--endpoint" {
-        return Err("usage: moly-server --endpoint <local endpoint in a private directory>".into());
-    }
-    let executor = executors::LocalExecutor::new();
+    let (endpoint, executor) = match args.as_slice() {
+        [flag, endpoint] if flag == "--endpoint" => (endpoint, executors::LocalExecutor::new()),
+        [flag, endpoint, opt] if flag == "--endpoint" && opt == "--discover" => {
+            (endpoint, executors::LocalExecutor::with_discovery())
+        }
+        _ => return Err(
+            "usage: moly-server --endpoint <local endpoint in a private directory> [--discover]"
+                .into(),
+        ),
+    };
     let server = core::Server::with_local_executor(Some(executor))?;
-    let listener = transport::local::Listener::bind(&args[1])?;
+    let listener = transport::local::Listener::bind(endpoint)?;
     // One readiness record, not a second agent-state protocol or STDIO RPC mode.
     println!(
         "{}",
-        serde_json::json!({"ready":true,"server_id":server.id(),"endpoint":args[1]})
+        serde_json::json!({"ready":true,"server_id":server.id(),"endpoint":endpoint})
     );
     std::io::stdout().flush()?;
     let shutdown = tokio_util::sync::CancellationToken::new();

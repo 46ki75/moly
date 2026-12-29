@@ -48,10 +48,15 @@ pub(crate) struct ServerProcess {
 impl ServerProcess {
     /// Starts a prebuilt Server and awaits its readiness record without polling.
     pub(crate) async fn spawn(endpoint: &str) -> Result<Self, TestError> {
+        Self::spawn_with_args(endpoint, &[]).await
+    }
+
+    pub(crate) async fn spawn_with_args(endpoint: &str, args: &[&str]) -> Result<Self, TestError> {
         let path = binary()?;
         let mut command = Command::new(&path);
         command
             .args(["--endpoint", endpoint])
+            .args(args)
             .env_clear()
             // Configuration must arrive through the Client protocol, never ambient discovery.
             .env("MOLY_MODEL_ENDPOINT", "invalid-and-must-not-be-read")

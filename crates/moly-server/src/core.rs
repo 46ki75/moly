@@ -614,7 +614,10 @@ impl Session {
                             .name
                             .bytes()
                             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-                        || (self.executor.is_some() && tool.name == "read_file")
+                        || self
+                            .executor
+                            .as_ref()
+                            .is_some_and(|local| local.supports(&tool.name))
                         || !tool.input_schema.is_object()
                         || !names.insert(&tool.name)
                         || self
@@ -673,7 +676,7 @@ impl Session {
                 let mut tools: Vec<_> = self
                     .executor
                     .iter()
-                    .map(|_| LocalExecutor::definition())
+                    .flat_map(|local| local.definitions())
                     .collect();
                 let mut registered: Vec<_> = self
                     .registered
@@ -823,7 +826,10 @@ impl Session {
             return;
         }
         let remote = self.registered.get(&call.name).cloned();
-        let local = self.executor.clone().filter(|_| call.name == "read_file");
+        let local = self
+            .executor
+            .clone()
+            .filter(|executor| executor.supports(&call.name));
         let executor_id = if let Some(local) = &local {
             local.id()
         } else if let Some(remote) = &remote {

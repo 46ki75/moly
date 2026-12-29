@@ -105,8 +105,9 @@ Authentication separately pins that snapshot and requires a selected credential 
 hosted model tool and creates no canonical conversation events.
 
 `tools.register` replaces that connection's registrations for one session. Each
-tool has `name`, `description`, `input_schema`. `read_file` is reserved only when
-the local executor is composed into the Agent Server. Registration during an active run
+tool has `name`, `description`, `input_schema`. The names of enabled local tools
+are reserved: `read_file` with the local executor and `list_directory` only
+in discovery mode. Registration during an active run
 returns `run_busy` without changing the registered set. A successful registration
 returns a fresh `executor_id` shared by that set, not a stable connection ID.
 An empty set unregisters the tools. A tool callback may issue ordinary commands
@@ -166,6 +167,39 @@ Agent Server adapter redacts reverse RPC failures to `executor_lost`).
 
 This intentionally changes bundled `read_file` failure behavior without changing
 wire shapes, successful outputs, or protocol versions.
+
+### Workspace discovery
+
+The Agent Server's opt-in `--discover` mode adds `list_directory` and narrows
+`read_file` for all sessions. Both take exactly one `path` string. Use `.` for
+the workspace root, otherwise a relative path of up to 1,024 UTF-8 bytes and
+32 nonempty components separated by `/`. No absolute paths or dot segments.
+`read_file` retains its 64 KiB content limit. Listing a file returns
+`tool_invalid_path`; policy denials use `tool_permission_denied`.
+
+A successful listing returns one level, for example:
+
+```json
+{"entries":[{"kind":"directory","path":"src/lib"},{"kind":"file","path":"src/main.rs"}],"truncated":false}
+```
+
+Paths are workspace-relative and sorted within the scan. At most 512 directory
+entries (including exclusions) are examined, plus one lookahead. Filesystem
+order determines the scanned subset. Output is bounded to 128 entries and
+16 KiB of compact JSON **before** embedding in subsequent requests. A limit
+that omits entries, a non-UTF-8 name or unavailable entry metadata sets
+`truncated: true`. Such results cannot establish absence. Directory I/O errors
+may instead produce a sanitized tool failure. There is no pagination.
+
+Only regular files and directories are visible. Both tools exclude symbolic
+links and components beginning with a dot, containing a control character,
+backslash or colon, matching `target`, `node_modules`, `credentials`,
+`credentials.json`, `id_rsa`, `id_ed25519`, or ending in `.pem`, `.key`,
+`.p12`, `.pfx` (ASCII case insensitive). Windows also excludes hidden entries,
+reparse points, tildes and trailing dots/spaces. Exclusions do not count as
+truncation. This is a name filter, not Git ignore processing, a secret scanner
+or a sandbox. Use a trusted, stable workspace: hard links, mounts, filesystem
+aliases and concurrent mutation can defeat name-based assumptions.
 
 ## Canonical events and ordering
 

@@ -141,6 +141,10 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Result<Self, TestError> {
+        Self::with_args(&[]).await
+    }
+
+    async fn with_args(args: &[&str]) -> Result<Self, TestError> {
         let directory = tempfile::Builder::new().prefix("moly-").tempdir()?;
         #[cfg(unix)]
         let endpoint = {
@@ -174,7 +178,7 @@ impl Fixture {
                 }
             }
         })));
-        let server = ServerProcess::spawn(&endpoint).await?;
+        let server = ServerProcess::spawn_with_args(&endpoint, args).await?;
         Ok(Self {
             server,
             directory,
@@ -375,6 +379,86 @@ fn assert_wire_remote(result: Result<Value, transport::Error>, code: &str) {
 }
 
 #[tokio::test]
+async fn discovery_lists_then_reads_without_exposing_excluded_files() -> TestResult {
+    bounded(async {
+        let mut fixture = Fixture::with_args(&["--discover"]).await?;
+        let root = fixture.directory.path().join("project");
+        tokio::fs::create_dir_all(root.join("src")).await?;
+        tokio::fs::write(root.join("src/lib.rs"), "fixture").await?;
+        tokio::fs::write(root.join("src/.env"), "excluded").await?;
+        let (client, mut events) = fixture.client().await?;
+        let mut config = fixture.config()?;
+        config.workspace = root.to_str().ok_or("invalid test path")?.into();
+        client.apply_config(0, config).await?;
+        let session = client.create_session().await?;
+        let mut definition = tool_definition();
+        definition.name = "list_directory".into();
+        assert_remote(
+            client
+                .register_tools(
+                    session,
+                    vec![Tool::new(definition, |_| async { Ok(Value::Null) })],
+                )
+                .await,
+            "invalid_tool",
+        );
+        client.subscribe(session, 0).await?;
+        let run = client.start_run(session, "find and read".into()).await?;
+        let request = fixture.next_request().await?;
+        let tools = request.body["tools"].as_array().ok_or("tools missing")?;
+        assert!(
+            tools
+                .iter()
+                .any(|t| t["function"]["name"] == "list_directory")
+        );
+        request
+            .respond(tool_batch_response(&[
+                ("listing", "list_directory", json!({"path":"src"})),
+                ("excluded", "read_file", json!({"path":"src/.env"})),
+            ]))
+            .await?;
+        let request = fixture.next_request().await?;
+        let messages = &request.body["messages"];
+        assert_tool_output(
+            &messages[2],
+            "listing",
+            json!({
+                "entries":[{"kind":"file","path":"src/lib.rs"}], "truncated":false
+            }),
+        )?;
+        assert_tool_output(
+            &messages[3],
+            "excluded",
+            json!({"error":{
+                "code":"tool_permission_denied", "message":"Requested file is not accessible"
+            }}),
+        )?;
+        request
+            .respond(tool_batch_response(&[(
+                "file",
+                "read_file",
+                json!({"path":"src/lib.rs"}),
+            )]))
+            .await?;
+        let request = fixture.next_request().await?;
+        assert_tool_output(
+            &request.body["messages"][5],
+            "file",
+            json!({"content":"fixture"}),
+        )?;
+        request.respond(final_response("done")).await?;
+        let committed = until_terminal(&mut events, run).await?;
+        assert_tool_leases(&committed, 3);
+        assert!(matches!(
+            committed.last().map(|e| &e.kind),
+            Some(EventKind::RunCompleted { .. })
+        ));
+        fixture.stop().await
+    })
+    .await
+}
+
+#[tokio::test]
 async fn two_clients_share_config_cas_and_replay_a_local_tool_run() -> TestResult {
     bounded(async {
         let mut fixture = Fixture::new().await?;
@@ -399,6 +483,7 @@ async fn two_clients_share_config_cas_and_replay_a_local_tool_run() -> TestResul
         assert_remote(second.start_run(session, "must not overlap".into()).await, "run_busy");
         assert_remote(second.register_tools(session, vec![]).await, "run_busy");
         assert_eq!(request.body["messages"], json!([{"role":"user", "content":"Read notes.txt"}]));
+        assert_eq!(request.body["tools"].as_array().ok_or("missing default tools")?.len(), 1);
         assert_eq!(request.body["tools"][0]["function"]["name"], "read_file");
         // The active run must keep its accepted snapshot across a global update.
         assert_eq!(second.apply_config(1, changed).await?.revision, 2);

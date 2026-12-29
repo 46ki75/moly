@@ -189,7 +189,12 @@ are never forwarded verbatim. This is a hosting policy, not a
 requirement that every implementation have a separate package or fixed process count.
 Third-party executables are trusted code, not an OS sandbox.
 
-The standalone Agent Server binary explicitly composes `read_file` as a separate executor.
+The standalone Agent Server binary explicitly composes a local executor with
+`read_file`. Its opt-in [discovery mode](protocol.md#workspace-discovery) adds
+`list_directory` and restricts both tools to the same relative paths. A listing
+examines at most 512 entries plus one lookahead and returns at most 128 entries
+and 16 KiB of JSON. It does not recurse or read file contents. These are
+per-call limits, not guarantees about cumulative history or inference cost.
 The same Core can run without a local executor and accept Client-hosted tools only.
 `read_file` is intentionally not a shell tool. Canonical path checks confine ordinary
 reads to the workspace, but are **not an OS sandbox**: concurrent filesystem mutation
@@ -200,7 +205,7 @@ it does not retry or reassign side effects. Cancellation does not undo side effe
 already performed, and remote callback cancellation is best-effort (connection
 closure aborts callbacks; run cancellation rejects their late results).
 
-Known `read_file` execution failures are typed in the executor and returned as
+Known local tool execution failures are typed in the executor and returned as
 sanitized `output.error` data with the original lease. Core commits the result,
 retains the Provider call ID, finishes the accepted tool batch, and resumes inference
 within the existing 16-step limit. `ToolCompleted` denotes a committed outcome,
@@ -297,8 +302,8 @@ a persistent service after CLI exit.
 - Tool registrations are connection-scoped and session-specific. No placement
   policy, tool input-schema validation engine, tool-output streaming, retries,
   process trees, or persistent executors. An executor disappearing during work
-  fails the run rather than migrating its side effect. Only `read_file` is bundled;
-  there is no directory-listing capability. Tool events do not carry outputs or an
+  fails the run rather than migrating its side effect. Bundled tools are read-only.
+  Tool events do not carry outputs or an
   explicit success/failure flag; known execution failures are carried in model context.
 - Config updates have CAS but no `config.changed` subscription yet. Secret updates
   are separate and serialized per reference; a config revision does not freeze secret

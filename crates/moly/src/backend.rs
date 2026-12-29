@@ -350,7 +350,7 @@ fn provider_options(
     Ok(options)
 }
 
-pub(crate) async fn spawn_server() -> Result<String, Error> {
+pub(crate) async fn spawn_server(discover: bool) -> Result<String, Error> {
     let identity = protocol::ConnectionId::new();
     #[cfg(unix)]
     let endpoint = {
@@ -364,8 +364,11 @@ pub(crate) async fn spawn_server() -> Result<String, Error> {
     let binary = std::env::current_exe()?
         .with_file_name(format!("moly-server{}", std::env::consts::EXE_SUFFIX));
     let mut command = tokio::process::Command::new(binary);
+    command.args(["--endpoint", &endpoint]);
+    if discover {
+        command.arg("--discover");
+    }
     command
-        .args(["--endpoint", &endpoint])
         // The unmanaged Server outlives this CLI. Supply keys only by secret.put.
         .env_remove("MOLY_API_KEY")
         .stdin(std::process::Stdio::null())
