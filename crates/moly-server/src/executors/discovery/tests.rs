@@ -101,23 +101,91 @@ async fn all_limits_signal_partial_results_including_a_scan_of_skipped_files() -
 
 #[cfg(unix)]
 #[tokio::test]
-async fn links_and_non_utf8_names_are_not_advertised_or_followed() -> TestResult {
-    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+async fn links_are_not_advertised_or_followed() -> TestResult {
+    use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?;
     fs::create_dir(root.join(".private")).await?;
     fs::write(root.join(".private/data"), "excluded").await?;
     symlink(root.join(".private"), root.join("alias"))?;
     symlink(root.join(".private/data"), root.join("file"))?;
-    fs::write(root.join(std::ffi::OsStr::from_bytes(b"bad\xff")), "").await?;
     assert_eq!(
         list(&root, "").await?,
+        json!({"entries":[],"truncated":false})
+    );
+    assert_paths_denied(&root, &["alias/data", "file", "alias"]).await
+}
+
+// APFS rejects creation of invalid UTF-8 names with EILSEQ.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn non_utf8_names_signal_incomplete_results() -> TestResult {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join(std::ffi::OsStr::from_bytes(b"bad\xff")), "").await?;
+    assert_eq!(
+        list(dir.path(), "").await?,
         json!({"entries":[],"truncated":true})
     );
-    for path in ["alias/data", "file", "alias"] {
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_hidden_ancestors_junctions_and_aliases_are_excluded() -> TestResult {
+    use std::process::Command;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    fs::create_dir(root.join("private")).await?;
+    fs::write(root.join("private/data"), "excluded").await?;
+    fs::write(root.join("hidden"), "excluded").await?;
+    let system =
+        PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing SystemRoot")?).join("System32");
+    for name in ["private", "hidden"] {
+        assert!(
+            Command::new(system.join("attrib.exe"))
+                .args(["+H", name])
+                .current_dir(dir.path())
+                .output()?
+                .status
+                .success()
+        );
+    }
+    // A directory junction does not require symbolic-link privileges.
+    assert!(
+        Command::new(system.join("cmd.exe"))
+            .args(["/d", "/c", "mklink", "/J", "alias", "private"])
+            .current_dir(dir.path())
+            .output()?
+            .status
+            .success()
+    );
+    assert_eq!(
+        list(&root, "").await?,
+        json!({"entries":[],"truncated":false})
+    );
+    assert_paths_denied(
+        &root,
+        &[
+            "private",
+            "private/data",
+            "hidden",
+            "alias",
+            "alias/data",
+            "name.",
+            "name ",
+            "PRIVATE~1",
+        ],
+    )
+    .await
+}
+
+#[cfg(any(unix, windows))]
+async fn assert_paths_denied(root: &Path, paths: &[&str]) -> TestResult {
+    for path in paths {
         for tool in [LIST, "read_file"] {
             assert_eq!(
-                execute(&root, tool, &json!({"path":path})).await,
+                execute(root, tool, &json!({"path":path})).await,
                 Err(ReadFailure::PermissionDenied)
             );
         }
