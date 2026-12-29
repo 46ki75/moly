@@ -8,7 +8,7 @@ Read [CONTRIBUTING.md](../../CONTRIBUTING.md) before changing code.
 
 ## Boundary
 
-`ProviderClient` explicitly launches a resolved Provider command for each
+`ProviderClient` launches at most one resolved Provider command for each
 `validate`, `authenticate`, or `step` call. It owns private JSONL framing,
 initialization, correlation, operation-scoped reverse services, result validation,
 error redaction, and child cleanup. The only shared project dependency is
@@ -62,6 +62,12 @@ match provider.step(&config, request, Some(&mut credential)).await? {
 # Ok(())
 # }
 ```
+
+For offline planning, `provider.check_step(&config, request, credential.as_deref())`
+checks the command shape and exact MPP frame with the supplied credential. It
+does not start a process, contact a service or mutate a slot. It does not reserve
+space or predict the model's token limit. The host must account for possible
+changes to the request or credential. `step` always checks its actual frame.
 
 A step returns one normalized outcome. The SDK validates the entire tool batch
 before returning it, including advertised names, unique IDs, and object arguments.

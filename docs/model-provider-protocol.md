@@ -148,7 +148,7 @@ convenience API over MPP, not the MPP contract or an Agent Client SDK. It depend
 crates and re-exports it as `protocol`. The Agent Server and direct CLI share this host
 implementation; independent Providers still need no Rust linkage.
 
-Stateless `ProviderClient` provides `validate`, `authenticate`, and `step`. Each
+Stateless `ProviderClient` provides `validate`, `authenticate`, `check_step`, and `step`. Each
 method takes a resolved `ProviderConfig`. The SDK derives request options from
 config and credentials from the borrowed slot; a `step` without a credential
 scope sends `credential: null`. After validating the launch command, `step`
@@ -156,6 +156,11 @@ encodes the full `provider.step` frame, including the envelope, escaped JSON,
 tools, and replay metadata. If it exceeds 1,048,576 bytes before LF, the SDK
 returns `provider_request_too_large` without starting a child or changing the
 slot. Otherwise it sends those same bytes after initialization.
+
+`check_step` uses that same command check and encoder with a caller-supplied
+credential or null. It performs no I/O and is **not** a new MPP method. A
+successful check describes only that exact input, not a future step with
+different messages, options, tools or credentials.
 
 Status can read but not replace; login/logout/step can commit scoped replacement
 immediately. Later failure or cancellation does not roll back that replacement.

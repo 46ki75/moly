@@ -281,6 +281,12 @@ async fn step_limit_counts_escaped_replay_and_the_selected_slot_before_launch() 
             (step.clone(), format!("{OLD}x")),
             (more_replay, OLD.to_owned()),
         ] {
+            error_code(
+                ProviderClient
+                    .check_step(&config, attempt.clone(), Some(&slot))
+                    .expect_err("offline preflight must reject the same byte"),
+                "provider_request_too_large",
+            );
             let mut selected = Some(slot.clone());
             error_code(
                 ProviderClient
@@ -296,6 +302,14 @@ async fn step_limit_counts_escaped_replay_and_the_selected_slot_before_launch() 
             "no handshake for oversized replay"
         );
 
+        ProviderClient.check_step(&config, step.clone(), Some(OLD))?;
+        let mut unscoped = step.clone();
+        unscoped.credential = Some("x".repeat(MAX_FRAME_BYTES));
+        ProviderClient.check_step(&config, unscoped, None)?;
+        assert!(
+            inputs.records()?.is_empty(),
+            "offline sizing must never initialize"
+        );
         let mut selected = Some(OLD.into());
         ProviderClient
             .step(&config, step, Some(&mut selected))
@@ -369,6 +383,12 @@ async fn resolved_command_and_outgoing_frame_limits_are_enforced() -> TestResult
             (&missing, "provider_request_too_large"),
             (&config, "provider_request_too_large"),
         ] {
+            error_code(
+                ProviderClient
+                    .check_step(provider, oversized.clone(), None)
+                    .expect_err("invalid command or oversized request"),
+                code,
+            );
             error_code(
                 ProviderClient
                     .step(provider, oversized.clone(), None)
