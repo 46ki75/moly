@@ -16,6 +16,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 mod guarded;
+mod registry;
+use registry::{Authority, Registry};
 
 #[cfg(test)]
 #[path = "auth_tests.rs"]
@@ -331,11 +333,10 @@ impl Server {
                     seq: 0,
                     events: VecDeque::new(),
                     subscribers: HashMap::new(),
-                    registered: HashMap::new(),
+                    registry: Registry::new(self.0.executor.as_ref()),
                     messages: Vec::new(),
                     active: None,
                     provider: self.0.provider.clone(),
-                    executor: self.0.executor.clone(),
                     secrets: self.0.secrets.clone(),
                     tx,
                     shutdown: self.0.shutdown.clone(),
@@ -487,13 +488,6 @@ enum Command {
     ModelDone(RunId, Result<ModelStep, ProtocolError>),
     ToolDone(RunId, ToolLease, Result<ToolResult, ProtocolError>),
 }
-#[derive(Clone)]
-struct Registered {
-    executor_id: ExecutorId,
-    definition: ToolDefinition,
-    contract: Option<guarded::Contract>,
-    connection: Connection,
-}
 struct Assignment {
     lease: ToolLease,
     call_id: String,
@@ -504,8 +498,8 @@ struct Active {
     config: ResolvedConfig,
     messages: Vec<ModelMessage>,
     tools: Vec<ToolDefinition>,
-    // Keep the effect of an advertised tool even if it disconnects during inference.
-    guards: HashMap<String, (ExecutorId, guarded::Contract)>,
+    // Keep the advertised executor and effect even if a route disappears during inference.
+    authorities: HashMap<String, Authority>,
     pending_tools: VecDeque<HostToolCall>,
     expected: Option<Assignment>,
     steps: usize,
@@ -521,11 +515,10 @@ struct Session {
     seq: u64,
     events: VecDeque<SessionEvent>,
     subscribers: HashMap<ConnectionId, Connection>,
-    registered: HashMap<String, Registered>,
+    registry: Registry,
     messages: Vec<ModelMessage>,
     active: Option<Active>,
     provider: Arc<ModelProvider>,
-    executor: Option<Arc<LocalExecutor>>,
     secrets: SecretStore,
     tx: mpsc::Sender<Command>,
     shutdown: CancellationToken,
@@ -552,7 +545,7 @@ impl Session {
                 }
                 Command::Disconnect(id) => {
                     self.subscribers.remove(&id);
-                    self.registered.retain(|_, tool| tool.connection.id != id);
+                    self.registry.remove_client(id);
                 }
                 Command::ModelDone(run, result) if self.is_active(run) => self.model_done(result),
                 Command::ToolDone(run, lease, result) if self.is_active(run) => {
@@ -628,53 +621,8 @@ impl Session {
                         "cannot replace tools during an active run",
                     ));
                 }
-                self.prune_disconnected_tools();
                 let guarded = method == "tools.register_guarded";
-                let tools = guarded::registrations(params, guarded)?;
-                if tools.len() > 32 {
-                    return Err(error("limit", "too many tools"));
-                }
-                let mut names = HashSet::new();
-                for (tool, _) in &tools {
-                    if tool.name.is_empty()
-                        || tool.name.len() > 64
-                        || !tool
-                            .name
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-                        || self
-                            .executor
-                            .as_ref()
-                            .is_some_and(|local| local.supports(&tool.name))
-                        || !tool.input_schema.is_object()
-                        || !names.insert(&tool.name)
-                        || self
-                            .registered
-                            .get(&tool.name)
-                            .is_some_and(|registered| registered.connection.id != connection.id)
-                    {
-                        return Err(error(
-                            "invalid_tool",
-                            "invalid, reserved, or occupied tool name/schema",
-                        ));
-                    }
-                }
-                self.registered
-                    .retain(|_, tool| tool.connection.id != connection.id);
-                // A delayed assignment for the previous set must not authorize a
-                // different callback that happens to reuse its name and connection.
-                let executor_id = ExecutorId::new();
-                for (definition, contract) in tools {
-                    self.registered.insert(
-                        definition.name.clone(),
-                        Registered {
-                            executor_id,
-                            definition,
-                            contract,
-                            connection: connection.clone(),
-                        },
-                    );
-                }
+                let executor_id = self.registry.register(connection, params, guarded)?;
                 if guarded {
                     Ok(json!({"executor_id": executor_id, "guarded":true}))
                 } else {
@@ -706,32 +654,13 @@ impl Session {
                     run_id: id,
                     config_revision: snapshot.revision,
                 });
-                let mut tools: Vec<_> = self
-                    .executor
-                    .iter()
-                    .flat_map(|local| local.definitions())
-                    .collect();
-                self.prune_disconnected_tools();
-                let mut registered: Vec<_> = self
-                    .registered
-                    .values()
-                    .map(|tool| tool.definition.clone())
-                    .collect();
-                registered.sort_by(|a, b| a.name.cmp(&b.name));
-                tools.extend(registered);
-                let guards = self
-                    .registered
-                    .iter()
-                    .filter_map(|(name, tool)| {
-                        Some((name.clone(), (tool.executor_id, tool.contract?)))
-                    })
-                    .collect();
+                let (tools, authorities) = self.registry.snapshot();
                 self.active = Some(Active {
                     id,
                     config,
                     messages: self.messages.clone(),
                     tools,
-                    guards,
+                    authorities,
                     pending_tools: VecDeque::new(),
                     expected: None,
                     steps: 0,
@@ -754,10 +683,6 @@ impl Session {
             }
             _ => Err(error("unknown_method", "unknown session operation")),
         }
-    }
-    fn prune_disconnected_tools(&mut self) {
-        self.registered
-            .retain(|_, tool| !tool.connection.closed.is_cancelled());
     }
     fn start_model(&mut self) {
         let active = self
@@ -842,7 +767,7 @@ impl Session {
                     metadata,
                 });
                 active.pending_tools = calls.into();
-                if let Err(error) = active.admit_batch(self.id, &self.registered, &self.provider) {
+                if let Err(error) = active.admit_batch(self.id, &self.registry, &self.provider) {
                     self.fail(error);
                     return;
                 }
@@ -859,29 +784,24 @@ impl Session {
             self.start_model();
             return;
         };
-        if !active.tools.iter().any(|tool| tool.name == call.name) {
+        let Some(authority) = active.authorities.get(&call.name) else {
             self.fail(error(
                 "unknown_tool",
                 "model requested an unadvertised tool",
             ));
             return;
-        }
-        let remote = self.registered.get(&call.name).cloned();
-        let local = self
-            .executor
-            .clone()
-            .filter(|executor| executor.supports(&call.name));
-        let executor_id = if let Some(local) = &local {
-            local.id()
-        } else if let Some(remote) = &remote {
-            remote.executor_id
-        } else {
+        };
+        let Some(route) = self
+            .registry
+            .route(&call.name, authority.executor_id)
+            .cloned()
+        else {
             self.fail(error("executor_lost", "tool executor disconnected"));
             return;
         };
         let lease = ToolLease {
             tool_run_id: ToolRunId::new(),
-            executor_id,
+            executor_id: authority.executor_id,
             generation: 1,
         };
         let request = ToolExecute {
@@ -893,10 +813,7 @@ impl Session {
         active.expected = Some(Assignment {
             lease: lease.clone(),
             call_id: call.id,
-            max_output_bytes: remote
-                .as_ref()
-                .and_then(|tool| tool.contract)
-                .map(|contract| contract.max_output_bytes),
+            max_output_bytes: authority.contract.map(|contract| contract.max_output_bytes),
         });
         let run = active.id;
         let workspace = active.config.workspace.clone();
@@ -909,26 +826,7 @@ impl Session {
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let work = async {
-                let result = if let Some(remote) = remote {
-                    let (reply, rx) = oneshot::channel();
-                    let effect = Output::Tool {
-                        request,
-                        cancel: cancel.clone(),
-                        reply,
-                    };
-                    match remote.connection.emit(effect) {
-                        Err(error) => Err(error),
-                        Ok(()) => tokio::select! {
-                            biased;
-                            _ = remote.connection.closed() => Err(error("executor_lost", "tool executor disconnected")),
-                            result = rx => result.unwrap_or_else(|_| Err(error("executor_lost", "tool executor disconnected"))),
-                        },
-                    }
-                } else if let Some(executor) = local {
-                    executor.execute(&workspace, request).await
-                } else {
-                    Err(error("executor_lost", "no executor for this capability"))
-                };
+                let result = route.execute(&workspace, request, &cancel).await;
                 let _ = tx.send(Command::ToolDone(run, lease, result)).await;
             };
             tokio::select! {
