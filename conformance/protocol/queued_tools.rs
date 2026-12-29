@@ -282,7 +282,7 @@ async fn unpolled_local_effect_is_fenced_on_cancel_or_shutdown() -> Result<(), T
 }
 
 #[tokio::test]
-async fn cancel_while_first_write_is_pending_skips_callback_and_allows_replacement()
+async fn cancellation_skips_unsent_callbacks_and_releases_unanswered_rpc_slots()
 -> Result<(), TestError> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let server = Server::new()?;
@@ -345,6 +345,24 @@ async fn cancel_while_first_write_is_pending_skips_callback_and_allows_replaceme
             .await?;
         let executor = decode::<ExecutorId>(fresh["executor_id"].clone())?;
         assert_ne!(old["executor_id"], fresh["executor_id"]);
+        // Deliberately leave more assignments unanswered than the 128 outstanding
+        // RPC slots. Cancellation must free each slot without the 60 s timeout.
+        for _ in 0..129 {
+            let run = start().await?;
+            let Some(Incoming::Request { method, params, .. }) = inbox.recv().await else {
+                return Err("connection lost after unanswered callbacks".into());
+            };
+            assert_eq!(method, "tool.execute");
+            let request: ToolExecute = decode(params)?;
+            assert_eq!(request.lease.executor_id, executor);
+            server
+                .request(
+                    &admin,
+                    "run.cancel",
+                    json!({"session_id": session, "run_id": run}),
+                )
+                .await?;
+        }
         let replacement = start().await?;
         // Count even assignments a Client might reject. The second fresh lease
         // proves Core accepted the first result, without consulting any event stream.
