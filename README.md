@@ -117,11 +117,15 @@ export MOLY_MODEL="<gateway-model>"
 ```
 
 Both the full endpoint and model are required. Use HTTPS for remote gateways.
-The same profile works with `--direct`. If mise loads your existing settings from
-`.env`, change just `MOLY_PROVIDER` there and run `mise exec -- ./target/debug/moly`.
-Use a fresh Agent Server: an already configured Server keeps its own settings.
-Moly sends only the selected authentication header and does not retry a rejected
-request with another scheme.
+The same profile works with `--direct`. Use a fresh Agent Server: an already
+configured Server keeps its own settings. Moly sends only the selected
+authentication header and does not retry a rejected request with another scheme.
+
+Keep credentials outside the workspace. In normal mode the CLI uses its current
+directory as the initial workspace. The bundled `read_file` tool can read even
+Git-ignored files such as `.env` there and send their contents to the model.
+For a model-only check with mise-loaded settings, use
+`mise exec -- ./target/debug/moly --direct` (no tools).
 
 ### OpenCode Go
 

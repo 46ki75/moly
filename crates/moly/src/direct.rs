@@ -44,7 +44,7 @@ impl Direct {
 
     async fn authenticate(&mut self, operation: AuthOperation) -> Result<AuthStatus, Error> {
         self.validate().await?;
-        if !self.provider.credential_scope {
+        if self.provider.secret_ref.is_none() {
             return Err(ProtocolError::new(
                 "not_configured",
                 "Authentication requires a selected credential scope",
@@ -103,7 +103,8 @@ impl Direct {
                     tools: vec![],
                 },
                 self.provider
-                    .credential_scope
+                    .secret_ref
+                    .is_some()
                     .then_some(&mut self.provider.credential),
             )
             .await?;

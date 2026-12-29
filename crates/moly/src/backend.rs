@@ -62,11 +62,15 @@ impl Backend {
         let config = ResolvedConfig {
             provider: resolved.config,
             workspace: std::env::current_dir()?.to_string_lossy().into_owned(),
-            secret_ref: resolved.credential_scope.then(|| "cli-provider".into()),
+            secret_ref: resolved.secret_ref,
         };
         rpc(self.client.validate_config(&config)).await?;
         if let Some(secret) = resolved.credential {
-            rpc(self.client.put_secret("cli-provider", &secret)).await?;
+            let slot = config
+                .secret_ref
+                .as_deref()
+                .ok_or(Error::InvalidConfig("missing credential scope"))?;
+            rpc(self.client.put_secret(slot, &secret)).await?;
         }
         let snapshot = rpc(self.client.apply_config(current.revision, config)).await?;
         self.auth_state = resolved.auth_state;
@@ -175,7 +179,7 @@ impl Drop for Backend {
 pub(crate) struct ResolvedProvider {
     pub(crate) config: ProviderConfig,
     pub(crate) credential: Option<String>,
-    pub(crate) credential_scope: bool,
+    pub(crate) secret_ref: Option<String>,
     pub(crate) auth_state: Option<AuthState>,
 }
 
@@ -194,7 +198,7 @@ pub(crate) fn resolve_provider() -> Result<ResolvedProvider, Error> {
     };
     Ok(ResolvedProvider {
         config: provider_config(&profile, auth_state.as_ref())?,
-        credential_scope: secret_reference(&profile, credential.is_some()).is_some(),
+        secret_ref: secret_reference(&profile, credential.is_some()),
         credential,
         auth_state,
     })
@@ -211,7 +215,13 @@ fn optional_env(name: &'static str) -> Result<Option<String>, Error> {
 }
 
 fn secret_reference(profile: &str, api_key: bool) -> Option<String> {
-    (profile == "openai-codex" || api_key).then(|| "cli-provider".into())
+    if profile == "openai-codex" {
+        // Login starts with an empty slot; reattachment recognizes this name.
+        return Some("cli-provider".into());
+    }
+    // secret.put precedes config.apply. A losing CAS must not overwrite the
+    // winner's key, even if both Clients selected the same gateway profile.
+    api_key.then(|| format!("cli-api-key-{}", protocol::ConnectionId::new()))
 }
 fn matches_profile(config: &ResolvedConfig, intended: &ProviderConfig) -> bool {
     if let (Some(current), Some(saved)) = (

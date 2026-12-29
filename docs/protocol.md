@@ -93,6 +93,13 @@ Validation invokes the selected implementation's `provider.validate`, without a
 model call or credentials. It is not configuration discovery or model connectivity
 validation. The first apply uses revision zero. A conflict fails without mutating
 the active snapshot. Runs retain their accepted config revision/snapshot.
+
+`secret.put` is independent of configuration revisions. The CLI uses a fresh
+reference for each initial API-key configuration attempt so a losing writer
+cannot change the winner's credential. A failed attempt can leave an unselected
+slot in memory until Agent Server exit. Other Clients staging keys before
+`config.apply` must likewise avoid sharing references across attempts.
+
 Authentication separately pins that snapshot and requires a selected credential reference; see
 [authentication routing, cancellation, and limits](authentication.md). It is not a
 hosted model tool and creates no canonical conversation events.

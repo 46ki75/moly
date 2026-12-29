@@ -19,6 +19,14 @@ struct Cli {
 }
 impl Cli {
     fn spawn(endpoint: &str, directory: &std::path::Path) -> Result<Self, TestError> {
+        Self::spawn_with_env(endpoint, directory, &[])
+    }
+
+    fn spawn_with_env(
+        endpoint: &str,
+        directory: &std::path::Path,
+        settings: &[(&str, &str)],
+    ) -> Result<Self, TestError> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_moly"))
             .args(["--connect", endpoint])
             .env_clear()
@@ -27,6 +35,7 @@ impl Cli {
             .env("MOLY_AUTH_STATE_FILE", directory.join("auth.json"))
             .env("MOLY_API_KEY", "must-never-be-sent\n")
             .env("RUST_LOG", "off")
+            .envs(settings.iter().copied())
             .current_dir(directory)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -112,12 +121,12 @@ impl Fake {
         self.send(json!({"version":1,"type":"response","id":id,"result":result}))
             .await
     }
-    async fn handshake(&mut self) -> Result<(), TestError> {
+    async fn handshake(&mut self, server: ServerId) -> Result<(), TestError> {
         let (id, params) = self.request("initialize").await?;
         assert_eq!(params["protocol_version"], SERVER_VERSION);
         self.respond(
             id,
-            json!({"server_id":ServerId::new(),"role":"server","protocol_version":SERVER_VERSION}),
+            json!({"server_id":server,"role":"server","protocol_version":SERVER_VERSION}),
         )
         .await
     }
@@ -138,7 +147,7 @@ async fn fixture(command: &str) -> Result<(tempfile::TempDir, Cli, Fake, Value),
         input: BufReader::new(input),
         output,
     };
-    fake.handshake().await?;
+    fake.handshake(ServerId::new()).await?;
     let (id, _) = fake.request("config.get").await?;
     fake.respond(id, json!({"revision":0,"config":null}))
         .await?;
@@ -185,6 +194,73 @@ async fn present(cli: &mut Cli, fake: &mut Fake, attempt: Value) -> Result<(), T
     assert_eq!(response["result"]["attempt_id"], attempt);
     assert_eq!(response["result"]["outcome"], "opened");
     Ok(())
+}
+
+#[tokio::test]
+async fn racing_cli_configs_cannot_replace_each_others_api_keys() -> Result<(), TestError> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let directory = tempfile::tempdir()?;
+        let endpoint = directory.path().join("server.sock");
+        let listener = UnixListener::bind(&endpoint)?;
+        let server = ServerId::new();
+        let mut pending = Vec::new();
+        let mut slots = std::collections::HashMap::new();
+        // Hold every apply at revision zero. All puts precede the winning CAS.
+        for (i, profile) in [
+            "openai-x-api-key",
+            "openai-x-api-key",
+            "openai",
+            "opencode-go",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let key = format!("fixture-key-{i}");
+            let url = format!("https://gateway-{i}.invalid/v1/chat/completions");
+            let mut cli = Cli::spawn_with_env(
+                endpoint.to_str().ok_or("invalid endpoint")?,
+                directory.path(),
+                &[
+                    ("MOLY_PROVIDER", profile),
+                    ("MOLY_API_KEY", &key),
+                    ("MOLY_MODEL_ENDPOINT", &url),
+                ],
+            )?;
+            cli.prompt().await?;
+            cli.send("hello\n").await?;
+            let (stream, _) = listener.accept().await?;
+            let (input, output) = stream.into_split();
+            let mut fake = Fake {
+                input: BufReader::new(input),
+                output,
+            };
+            fake.handshake(server).await?;
+            let (id, _) = fake.request("config.get").await?;
+            fake.respond(id, json!({"revision":0,"config":null}))
+                .await?;
+            let (id, config) = fake.request("config.validate").await?;
+            fake.respond(id, Value::Null).await?;
+            let (id, put) = fake.request("secret.put").await?;
+            let slot = put["key"].as_str().ok_or("missing reference")?.to_owned();
+            assert!(put["value"] == key);
+            slots.insert(slot.clone(), key.clone());
+            fake.respond(id, Value::Null).await?;
+            let (_, apply) = fake.request("config.apply").await?;
+            assert_eq!(apply["base_revision"], 0);
+            assert!(apply["config"] == config && config["secret_ref"] == slot);
+            assert!(!config.to_string().contains(&key));
+            pending.push((cli, fake, slot, key));
+        }
+        for (_, _, slot, key) in pending {
+            assert!(
+                slots.get(&slot) == Some(&key),
+                "another CLI overwrote a pending key"
+            );
+            assert_ne!(slot, "cli-provider", "the OAuth slot must remain separate");
+        }
+        Ok::<_, TestError>(())
+    })
+    .await?
 }
 
 #[tokio::test]
@@ -235,7 +311,7 @@ async fn configured_unrelated_providers_never_supply_managed_local_registration(
             let (stream, _) = listener.accept().await?;
             let (input, output) = stream.into_split();
             let mut fake = Fake { input: BufReader::new(input), output };
-            fake.handshake().await?;
+            fake.handshake(ServerId::new()).await?;
             let (id, _) = fake.request("config.get").await?;
             let executable = if same_binary {
                 std::path::Path::new(env!("CARGO_BIN_EXE_moly")).with_file_name("moly-provider-openai-codex")
