@@ -222,16 +222,30 @@ An attached CLI creates a new session and does not overwrite an existing Agent S
 configuration. Protocol Clients can attach to an existing session by SessionId and
 subscribe from the last observed sequence. The endpoint is not the Agent Server identity.
 
+### Standalone tool profiles
+
+The operator selects the bundled workspace tools for **all sessions** when
+starting `moly-server --endpoint <endpoint>`:
+
+| Option | Bundled tools |
+| --- | --- |
+| Omitted or `--tools default` | `read_file` |
+| `--tools read-only` or `--discover` | Restricted `read_file`, `list_directory`, `read_lines`, `search_text` |
+| `--tools none` | No local tools; use [Client-hosted tools](crates/moly-client/README.md#hosted-tools) |
+
+Choose one option. Enabled local tool names are reserved. Profiles do **not**
+limit what Client-hosted tools can do: `read-only` is not a sandbox, and
+`none` does not disable the agentic loop. Use trusted Clients. Attach with
+`moly --connect <endpoint>`; the CLI does not change the running Server's profile.
+
 ### Bounded workspace discovery
 
 Run `moly --discover` in a **trusted, credential-free workspace** to let the
 model list one directory at a time, find literal text in selected files and
 read a window of complete lines. All file tools retain the 64 KiB input limit.
-This option starts a new unmanaged Agent Server lazily. For an existing service,
-its operator must start it with
-`moly-server --endpoint <endpoint> --discover`; use plain `moly --connect <endpoint>`
-to attach. The option applies to **all** sessions and configured workspaces on
-that Server. It cannot be combined with `--connect` or `--direct`.
+This CLI option lazily starts an unmanaged Agent Server with the
+[read-only profile](#standalone-tool-profiles). It cannot be combined with
+`--connect` or `--direct`.
 
 In this mode, all tools in the local executor require relative paths. They skip
 dot-prefixed names, symbolic links and [selected other names](docs/protocol.md#workspace-discovery).
