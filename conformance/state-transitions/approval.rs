@@ -1,6 +1,6 @@
 //! Invocation ownership through the real Client dispatcher. The only effect is a marker.
 use super::*;
-use crate::GuardedTool;
+use crate::{GuardedTool, Preparation};
 use moly_protocol::{ProtocolError, ToolEffect, ToolLease, ToolRegistration, ToolRunId};
 
 const BASE: Snapshot<'static> = Snapshot {
@@ -85,6 +85,79 @@ fn instrumented(
 
 fn arguments() -> Value {
     batch(&[("🌱", "🌳")])
+}
+
+#[tokio::test]
+async fn rejected_edit_skips_review_and_can_be_corrected_only_within_bound() -> TestResult {
+    bounded(async {
+        let mut fixture = Fixture::new().await?;
+        let (client, mut events) = fixture.client().await?;
+        fixture.configure(&client).await?;
+        let rejection = failure("invalid_params", "Expected a nonempty batch of exact edits");
+        let exact = rejection.to_string().len() as u64;
+        for max_output_bytes in [exact, exact - 1] {
+            let session = client.create_session().await?;
+            client.subscribe(session, 0).await?;
+            let (log, mut trace) = mpsc::unbounded_channel();
+            let preview = log.clone();
+            let execute = log.clone();
+            let tool = GuardedTool::try_prepared(
+                ToolRegistration {
+                    definition: preview_definition(),
+                    effect: ToolEffect::Mutation,
+                    max_output_bytes,
+                },
+                |call| async move {
+                    Ok(prepare(BASE, call.arguments)
+                        .map_or_else(Preparation::Rejected, Preparation::Ready))
+                },
+                move |edit| {
+                    preview.send("preview").expect("recorder");
+                    edit.output.clone()
+                },
+                move |edit, _| {
+                    execute.send("execute").expect("recorder");
+                    assert!(edit.checked_preview(BASE)["after"] == "ééé 🌳\n");
+                    std::future::ready(Ok(json!("recorded")))
+                },
+            );
+            client.register_guarded_tools_with_approval(session, vec![tool], move |_, preview| {
+                log.send("approve").expect("recorder");
+                assert!(preview == Some(super::preview(BASE.version, BASE.bytes, arguments())));
+                std::future::ready(Ok(ToolApproval::Allow))
+            }).await?;
+            let run = client.start_run(session, "edit".into()).await?;
+            fixture.next_request().await?.respond(tool_batch_response(&[
+                ("invalid", TOOL, batch(&[("", "🌳")])),
+            ])).await?;
+            if max_output_bytes < exact {
+                let ended = tokio::select! {
+                    events = until_terminal(&mut events, run) => events?,
+                    _ = fixture.next_request() => return Err("oversized rejection resumed inference".into()),
+                };
+                assert!(matches!(ended.last().map(|e| &e.kind),
+                    Some(EventKind::RunFailed { error, .. }) if error.code == "result_contract"));
+                assert!(!ended.iter().any(|e| matches!(e.kind, EventKind::ToolCompleted { .. })));
+                assert!(trace.is_empty());
+                continue;
+            }
+            let next = fixture.next_request().await?;
+            assert_tool_output(&next.body["messages"][2], "invalid", rejection.clone())?;
+            assert!(trace.is_empty());
+            next.respond(tool_batch_response(&[("corrected", TOOL, arguments())])).await?;
+            let next = fixture.next_request().await?;
+            assert_tool_output(&next.body["messages"][4], "corrected", json!("recorded"))?;
+            assert_eq!(trace.try_recv()?, "preview");
+            assert_eq!(trace.try_recv()?, "approve");
+            assert_eq!(trace.try_recv()?, "execute");
+            assert!(trace.is_empty());
+            next.respond(final_response("done")).await?;
+            let ended = until_terminal(&mut events, run).await?;
+            assert_tool_leases(&ended, 2);
+            assert!(matches!(ended.last().map(|e| &e.kind), Some(EventKind::RunCompleted { .. })));
+        }
+        fixture.stop().await
+    }).await
 }
 
 #[tokio::test]

@@ -1,5 +1,6 @@
 //! Guarded approval bounds and prepared operation lifetime across registration changes.
 use super::*;
+use crate::Preparation;
 use moly_protocol::{ProtocolError, ToolLease};
 use std::{sync::Mutex, time::Duration};
 use tokio::sync::oneshot;
@@ -131,13 +132,22 @@ struct Probe {
     entries: Arc<AtomicUsize>,
 }
 
+#[derive(Clone, Copy)]
+enum Pause {
+    NoHook,
+    BeforeRejection,
+    BeforeReview,
+    InReview,
+}
+
 async fn install(
     client: &Client,
     peer: &Peer,
     inbox: &mut Inbox,
     session: SessionId,
-    with_approval: bool,
+    pause: Pause,
 ) -> Result<Probe, TestError> {
+    let with_approval = !matches!(pause, Pause::NoHook);
     let executor = ExecutorId::new();
     let (finish_preparing, ready) = oneshot::channel();
     let (lifetime, held) = oneshot::channel();
@@ -145,16 +155,19 @@ async fn install(
     let entries = Arc::<AtomicUsize>::default();
     let callback = entries.clone();
     let record = registration("probe", if with_approval { 128 } else { 16 });
-    let tool = GuardedTool::prepared(
+    let tool = GuardedTool::try_prepared(
         record.clone(),
         move |request| {
             let (ready, held) = inputs.lock().expect("inputs").take().expect("prepare once");
             async move {
                 ready.await.expect("preparation released");
-                Ok(Operation {
+                if matches!(pause, Pause::BeforeRejection) {
+                    return Ok(Preparation::Rejected(json!("rejected")));
+                }
+                Ok(Preparation::Ready(Operation {
                     lease: request.lease,
                     _held: held,
-                })
+                }))
             }
         },
         move |op| {
@@ -216,22 +229,19 @@ async fn install(
 async fn prepared_execution_waits_for_replacement_after_prepare_or_approval()
 -> Result<(), TestError> {
     tokio::time::timeout(Duration::from_secs(5), async {
-        enum Pause {
-            NoHook,
-            BeforeReview,
-            InReview,
-        }
         for (pause, accepted) in [
             (Pause::NoHook, false),
             (Pause::NoHook, true),
+            (Pause::BeforeRejection, false),
+            (Pause::BeforeRejection, true),
             (Pause::BeforeReview, true),
             (Pause::InReview, false),
             (Pause::InReview, true),
         ] {
             let (client, _events, peer, mut inbox) = connected().await?;
             let session = SessionId::new();
-            let with_approval = !matches!(pause, Pause::NoHook);
-            let mut probe = install(&client, &peer, &mut inbox, session, with_approval).await?;
+            let reject = matches!(pause, Pause::BeforeRejection);
+            let mut probe = install(&client, &peer, &mut inbox, session, pause).await?;
             let execution = dispatch(&client, session, probe.executor);
             tokio::pin!(execution);
             let preparing = poll_waiting(execution.as_mut());
@@ -252,10 +262,10 @@ async fn prepared_execution_waits_for_replacement_after_prepare_or_approval()
             release.send(()).expect("operation pending");
             assert!(waiting.0.load(Ordering::SeqCst));
             let wake = poll_waiting(execution.as_mut());
-            if matches!(pause, Pause::BeforeReview) {
+            if matches!(pause, Pause::BeforeReview | Pause::BeforeRejection) {
                 assert!(matches!(probe.review.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
             }
-            assert!(!probe.lifetime.is_closed());
+            assert_eq!(probe.lifetime.is_closed(), reject);
             assert_eq!(probe.entries.load(Ordering::SeqCst), 0);
             if accepted {
                 let new = ExecutorId::new();
@@ -268,10 +278,12 @@ async fn prepared_execution_waits_for_replacement_after_prepare_or_approval()
             assert!(wake.0.load(Ordering::SeqCst));
             if accepted {
                 assert!(matches!(execution.await, Err(e) if e.code == "stale_lease"));
+            } else if reject {
+                assert_eq!(execution.await?["output"], "rejected");
             } else {
                 assert_eq!(execution.await?["output"], "prepared");
             }
-            assert_eq!(probe.entries.load(Ordering::SeqCst), usize::from(!accepted));
+            assert_eq!(probe.entries.load(Ordering::SeqCst), usize::from(!accepted && !reject));
             assert!(probe.lifetime.is_closed());
             client.close();
         }
@@ -285,7 +297,7 @@ async fn stalled_preparation_releases_retired_policy_without_prompting() -> Resu
     tokio::time::timeout(Duration::from_secs(5), async {
         let (client, _events, peer, mut inbox) = connected().await?;
         let session = SessionId::new();
-        let mut probe = install(&client, &peer, &mut inbox, session, true).await?;
+        let mut probe = install(&client, &peer, &mut inbox, session, Pause::BeforeReview).await?;
         let execution = dispatch(&client, session, probe.executor);
         tokio::pin!(execution);
         poll_waiting(execution.as_mut());
@@ -313,7 +325,7 @@ async fn disconnect_or_abandonment_drops_the_operation_during_review() -> Result
         for disconnect in [false, true] {
             let (client, _events, peer, mut inbox) = connected().await?;
             let session = SessionId::new();
-            let mut probe = install(&client, &peer, &mut inbox, session, true).await?;
+            let mut probe = install(&client, &peer, &mut inbox, session, Pause::InReview).await?;
             probe.finish_preparing.send(()).expect("preparation open");
             if disconnect {
                 let reverse = peer.request("tool.execute", call(session, probe.executor));

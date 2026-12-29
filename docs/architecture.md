@@ -235,9 +235,11 @@ owns its operation in the Client dispatch future. The hook sees only request
 and preview data. After each asynchronous preparation or review, the SDK
 waits for pending registration and checks the original executor and callback.
 The Executor consumes that same preparation and must recheck external state
-before acting, even without review. Guarded approval requires room for
-denial in every declared result bound. No preview or decision protocol is
-added to Agent Server IPC.
+before acting, even without review. A recoverable preparation rejection
+returns a bounded tool result after the authority check, without preview,
+approval or execution. An RPC failure remains fatal. Guarded approval
+requires room for denial in every declared result bound. No preview or
+decision protocol is added to Agent Server IPC.
 
 [Guarded registration](protocol.md#guarded-registration-and-batch-admission)
 binds an Executor's effect and output bound to a confirmed capability. Core
