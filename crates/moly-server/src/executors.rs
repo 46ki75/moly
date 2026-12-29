@@ -13,12 +13,12 @@ mod discovery;
 use std::{io, path::Path};
 
 use moly_protocol::{
-    ExecutorId, ProtocolError, ToolDefinition, ToolExecute, ToolResult, workspace,
+    ExecutorId, ProtocolError, ToolDefinition, ToolExecute, ToolResult,
+    workspace::{self, MAX_FILE_BYTES, path_argument},
 };
 use serde_json::json;
 use tokio::io::AsyncReadExt;
 
-const MAX_FILE_BYTES: u64 = 64 * 1024;
 const GENERATION: u64 = 1;
 
 // A known execution outcome is model context, not an RPC/authority failure.
@@ -114,9 +114,9 @@ impl LocalExecutor {
             id: ExecutorId::new(),
             tools: vec![
                 read,
-                discovery::definition(),
-                discovery::lines_definition(),
-                discovery::search_definition(),
+                workspace::list_directory(),
+                workspace::read_lines(),
+                workspace::search_text(),
             ],
         }
     }
@@ -201,14 +201,6 @@ impl Default for LocalExecutor {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn path_argument(arguments: &serde_json::Value) -> Option<&str> {
-    let arguments = arguments.as_object()?;
-    arguments
-        .get("path")?
-        .as_str()
-        .filter(|path| arguments.len() == 1 && !path.is_empty() && !path.contains('\0'))
 }
 
 async fn read_file(

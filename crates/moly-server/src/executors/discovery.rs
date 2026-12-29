@@ -1,10 +1,10 @@
 //! Opt-in navigation for trusted workspaces. This is a visibility policy, not a sandbox.
 
 mod observations;
-pub(super) use observations::{lines_definition, search_definition};
 
 use super::{ReadFailure, path_argument, read_content};
-use moly_protocol::ToolDefinition;
+pub(super) use moly_protocol::workspace::LIST_DIRECTORY as LIST;
+use moly_protocol::workspace::{MAX_OBSERVATION_BYTES as MAX_OUTPUT, MAX_PATH_BYTES};
 use serde_json::{Value, json};
 use std::{
     fs::Metadata,
@@ -12,23 +12,9 @@ use std::{
 };
 use tokio::fs;
 
-pub(super) const LIST: &str = "list_directory";
-const MAX_PATH_BYTES: usize = 1024;
 const MAX_COMPONENTS: usize = 32;
 const MAX_SCAN: usize = 512;
 const MAX_ENTRIES: usize = 128;
-const MAX_OUTPUT: usize = 16 * 1024;
-
-pub(super) fn definition() -> ToolDefinition {
-    ToolDefinition {
-        name: LIST.into(),
-        description: "List files and directories one level down. Use . for the workspace root or a returned relative path. Hidden paths, links, selected sensitive names and build directories are excluded. A truncated listing is incomplete.".into(),
-        input_schema: json!({
-            "type":"object", "properties":{"path":{"type":"string"}},
-            "required":["path"], "additionalProperties":false
-        }),
-    }
-}
 
 pub(super) async fn execute(
     root: &Path,

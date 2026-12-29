@@ -1,42 +1,10 @@
 //! Small observations over the same files as discovery-mode read_file.
-use super::{MAX_OUTPUT, Path, ReadFailure, ToolDefinition, Value, json, read_content, resolve};
+use super::{MAX_OUTPUT, Path, ReadFailure, Value, json, read_content, resolve};
+use moly_protocol::workspace::{MAX_FILES, MAX_LINES, MAX_QUERY_BYTES};
+pub(super) use moly_protocol::workspace::{READ_LINES as LINES, SEARCH_TEXT as SEARCH};
 use serde::Deserialize;
 
-pub(super) const LINES: &str = "read_lines";
-pub(super) const SEARCH: &str = "search_text";
-const MAX_LINES: usize = 200;
-const MAX_FILES: usize = 16;
-const MAX_QUERY_BYTES: usize = 256;
 const MAX_HITS: usize = 64;
-
-pub(in crate::executors) fn lines_definition() -> ToolDefinition {
-    ToolDefinition {
-        name: LINES.into(),
-        description: "Read complete lines of one UTF-8 workspace file (64 KiB max). Line numbers start at 1. Follow next_line until null; a window may be shorter than requested.".into(),
-        input_schema: json!({
-            "type":"object", "additionalProperties":false, "required":["path","start_line","count"],
-            "properties":{
-                "path":{"type":"string","minLength":1},
-                "start_line":{"type":"integer","minimum":1},
-                "count":{"type":"integer","minimum":1,"maximum":MAX_LINES}
-            }
-        }),
-    }
-}
-
-pub(in crate::executors) fn search_definition() -> ToolDefinition {
-    ToolDefinition {
-        name: SEARCH.into(),
-        description: "Find a case-sensitive literal (one line, max 256 UTF-8 bytes) in the given UTF-8 files (64 KiB each). Returns matching line numbers per file for read_lines. A truncated result is incomplete.".into(),
-        input_schema: json!({
-            "type":"object", "additionalProperties":false, "required":["paths","query"],
-            "properties":{
-                "paths":{"type":"array","minItems":1,"maxItems":MAX_FILES,"uniqueItems":true,"items":{"type":"string","minLength":1}},
-                "query":{"type":"string","minLength":1,"maxLength":MAX_QUERY_BYTES}
-            }
-        }),
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
