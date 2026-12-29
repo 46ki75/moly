@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod client;
+mod memory;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -8,6 +9,7 @@ mod transport;
 pub use client::{
     Client, Error, Events, GuardedTool, Interaction, Preparation, Tool, ToolApproval,
 };
+pub use memory::{MemorySnapshot, MemoryWorkspace, WorkspaceError};
 /// Shared identities, configuration, events, and protocol error types.
 ///
 /// Re-exported so consumers need not add a separate schema dependency.

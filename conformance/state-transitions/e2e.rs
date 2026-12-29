@@ -13,6 +13,8 @@ use moly_protocol::{
 use serde_json::{Value, json};
 #[path = "guarded.rs"]
 mod guarded;
+#[path = "memory.rs"]
+mod memory;
 #[path = "pressure.rs"]
 mod pressure;
 #[path = "../support/provider_process.rs"]

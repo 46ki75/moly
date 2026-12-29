@@ -10,12 +10,15 @@ Rust API yet. Wire compatibility is a separate contract.
 Contributors must read [CONTRIBUTING.md](../../CONTRIBUTING.md) before making changes.
 
 The public surface is `Client`, `Events`, `Tool`, `GuardedTool`, `Preparation`,
-`ToolApproval`, `Interaction`, `Error`, and the `protocol` schema re-export.
-JSONL framing, correlation, IPC types, and dispatch tasks stay private.
+`ToolApproval`, `Interaction`, `Error`, the `protocol` schema re-export, and
+`MemoryWorkspace`, `MemorySnapshot` and `WorkspaceError` for optional
+[in-memory editing](#in-memory-editing). JSONL framing, correlation, IPC
+types and dispatch tasks stay private.
+
 The SDK never imports Agent Server code, launches processes, discovers configuration,
-connects directly to Providers, installs tracing subscribers, or owns authoritative
-state or an agentic loop. The Agent Server owns that loop. Session Store access
-remains Agent Server-only; storage integration and CLI save/resume are not implemented.
+connects directly to Providers, installs tracing subscribers, or owns the agentic
+loop or authoritative agent state. Session Store access remains Agent Server-only;
+storage integration and CLI save/resume are not implemented.
 
 ## Connect and use a session
 
@@ -374,6 +377,42 @@ ordinary or local tools), or the next MPP request cannot be sized to fit. Read-o
 batches keep their existing admission behavior. This relies on a trusted Server
 and honest executor declarations. It does not authorize tools, enable an editor,
 guarantee a subsequent model response, or roll back effects on failure.
+
+### In-memory editing
+
+`MemoryWorkspace` supplies a guarded read and exact-text edit for one existing
+UTF-8 document. The Client owns the buffer; no file is opened or saved.
+Start a dedicated Server with `--tools none`. Supply the path to the model
+as part of the task. Register both tools together; never combine reads of
+a disk file with edits to an unsaved buffer.
+
+**Only register documents the model is allowed to see.** Approval does not
+protect confidentiality. Even with a deny-all hook, a rejected preparation
+can reveal whether text is absent, unique or repeated. Tool calls and results,
+including successful reads, can remain in the Server's model context.
+
+```no_run
+use moly_client::{Client, MemoryWorkspace, protocol::SessionId};
+
+# async fn install(client: &Client, session: SessionId) -> Result<MemoryWorkspace, Box<dyn std::error::Error>> {
+let buffer = MemoryWorkspace::new("notes.txt", "original\r\n")?;
+client.register_guarded_tools(session, buffer.tools()).await?;
+// Keep the handle: inspect buffer.snapshot().await after the run.
+# Ok(buffer)
+# }
+```
+
+No approval prompt is installed by default. For review, use
+`register_guarded_tools_with_approval`. A read supplies no preview; a valid
+edit supplies the exact `path`, `version`, `before` and `after` text. Treat the
+preview as sensitive and untrusted. A read sends the content to the model;
+a successful edit returns just `applied` and the new version. See the
+[edit contract](../../docs/protocol.md#in-memory-editing) for failure codes.
+
+Cloning a workspace or registering it for another session shares its state.
+Make separate workspaces for isolation. An edit already dispatched may
+outlive cancellation. Inspect the snapshot before proposing further changes;
+neither cancellation nor a missing reply implies rollback.
 
 ### Prepared invocations
 

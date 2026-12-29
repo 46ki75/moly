@@ -310,6 +310,43 @@ the first requested line cannot fit, the result is `tool_result_too_large`.
 Both tools validate the **whole file** as UTF-8 within 64 KiB, even for a
 single hit or line. They do not bind a file version between calls.
 
+### In-memory editing
+
+The optional Client workspace offers guarded `read_file` and `edit_file`
+together. The Client selects one existing UTF-8 document. Both tools require
+its exact path (1–1,024 UTF-8 bytes without NUL). This is an opaque identifier:
+no filesystem lookup, normalization, creation, rename or deletion. A different
+path returns `tool_file_not_found`. Content is limited to 64 KiB before and
+after editing.
+
+`edit_file` is a mutation. Supply exactly `path` and an array of 1–16 `edits`.
+Each edit contains only `oldText` (nonempty) and `newText` (possibly empty),
+both strings. For example:
+
+```json
+{"path":"notes.txt","edits":[{"oldText":"apple","newText":"pear"}]}
+```
+
+The Executor matches all targets literally against **one current snapshot**,
+not the model's previous read. Each must occur exactly once, counting
+overlapping occurrences. Unique, disjoint replacements apply simultaneously.
+Bytes outside the spans, including line endings, are unchanged. Approval,
+if configured, covers that specific version and result. Immediately before
+commit the Executor compares the selected path, version and full content.
+Success returns `{"applied":true,"version":2}` for the first change; the
+version starts at 1 and advances once per successful batch.
+
+Malformed requests (`invalid_params`), missing, ambiguous or overlapping
+targets (`missing_match`, `ambiguous_match`, `overlapping_matches`, including
+duplicates), an unchanged result (`no_change`) or an oversized result
+(`tool_result_too_large`) reject the entire preparation before review. A
+denial (`tool_permission_denied`), changed snapshot (`stale_snapshot`) or
+exhausted version (`version_exhausted`) also leaves this call unapplied.
+These return the ordinary structured error shape. Because match diagnostics
+precede approval, registration itself permits content probing. Use only with
+documents already authorized for disclosure to the model. Reread on conflict;
+a lost reply is **not** such a result and is unsafe to retry blindly.
+
 ## Canonical events and ordering
 
 Events use `type: event`, `event: session.event`, and a typed `params` object with

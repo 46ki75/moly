@@ -31,6 +31,8 @@ terminology aliases Agent Server.
   Server; no agentic loop, tools, Agent Server sessions/replay, or multi-client authority.
 - Normal Agent Server mode: Client-supplied resolved config, memory-only credentials, and
   a local `read_file` tool. Opt in to [bounded discovery](#bounded-workspace-discovery) with `--discover`.
+- For SDK hosts: [guarded in-memory editing](crates/moly-client/README.md#in-memory-editing)
+  of one selected document. No CLI editor, disk writes by workspace tools, or shell tool.
 - Independent [conversation history v1](docs/conversation-history.md) schema and
   pure JSONL snapshot validation; stable session IDs, branches, and opaque replay data.
 - No Session Store, runtime save/resume, Daemon, scheduler, or remote gateway yet.
