@@ -133,26 +133,25 @@ async fn list(directory: &Path, relative: &str) -> Result<Value, ReadFailure> {
         if !visible(&name) {
             continue;
         }
-        let path = format!("{prefix}{name}");
-        if path.len() > MAX_PATH_BYTES || path.split('/').count() > MAX_COMPONENTS {
-            truncated = true;
-            continue;
-        }
         // DirEntry::metadata does not follow symbolic links.
         let Ok(metadata) = entry.metadata().await else {
             truncated = true;
             continue;
         };
-        if allowed(&metadata) {
-            entries.push((
-                path,
-                if metadata.is_dir() {
-                    "directory"
-                } else {
-                    "file"
-                },
-            ));
+        if !allowed(&metadata) {
+            continue;
         }
+        let path = format!("{prefix}{name}");
+        if path.len() > MAX_PATH_BYTES || path.split('/').count() > MAX_COMPONENTS {
+            truncated = true;
+            continue;
+        }
+        let kind = if metadata.is_dir() {
+            "directory"
+        } else {
+            "file"
+        };
+        entries.push((path, kind));
     }
     entries.sort_unstable();
     let mut output = Vec::new();

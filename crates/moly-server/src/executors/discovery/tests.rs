@@ -113,7 +113,30 @@ async fn links_are_not_advertised_or_followed() -> TestResult {
         list(&root, "").await?,
         json!({"entries":[],"truncated":false})
     );
-    assert_paths_denied(&root, &["alias/data", "file", "alias"]).await
+    assert_paths_denied(&root, &["alias/data", "file", "alias"]).await?;
+    assert_excluded_children_do_not_truncate(&root).await
+}
+
+// Exercise the logical prefix limits independently of the host's maximum
+// absolute path length. Only otherwise visible children count as omitted.
+#[cfg(any(unix, windows))]
+async fn assert_excluded_children_do_not_truncate(root: &Path) -> TestResult {
+    let limits = ["a"; MAX_COMPONENTS].join("/");
+    let bytes = "b".repeat(MAX_PATH_BYTES);
+    for boundary in [&limits, &bytes] {
+        assert_eq!(
+            list(root, boundary).await?,
+            json!({"entries":[],"truncated":false})
+        );
+    }
+    fs::write(root.join("child"), "").await?;
+    for boundary in [&limits, &bytes] {
+        assert_eq!(
+            list(root, boundary).await?,
+            json!({"entries":[],"truncated":true})
+        );
+    }
+    Ok(())
 }
 
 // APFS rejects creation of invalid UTF-8 names with EILSEQ.
@@ -177,7 +200,8 @@ async fn windows_hidden_ancestors_junctions_and_aliases_are_excluded() -> TestRe
             "PRIVATE~1",
         ],
     )
-    .await
+    .await?;
+    assert_excluded_children_do_not_truncate(&root).await
 }
 
 #[cfg(any(unix, windows))]
