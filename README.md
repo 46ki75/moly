@@ -25,7 +25,7 @@ terminology aliases Agent Server.
 - `moly --direct`: authentication and multi-turn model-only chat without an Agent
   Server; no agentic loop, tools, Agent Server sessions/replay, or multi-client authority.
 - Normal Agent Server mode: Client-supplied resolved config, memory-only credentials, and
-  a local `read_file` tool.
+  a local `read_file` tool. Opt in to [bounded discovery](#bounded-workspace-discovery) with `--discover`.
 - Independent [conversation history v1](docs/conversation-history.md) schema and
   pure JSONL snapshot validation; stable session IDs, branches, and opaque replay data.
 - No Session Store, runtime save/resume, Daemon, scheduler, or remote gateway yet.
@@ -124,7 +124,7 @@ configured Server keeps its own settings. Moly sends only the selected
 authentication header and does not retry a rejected request with another scheme.
 
 Keep credentials outside the workspace. In normal mode the CLI uses its current
-directory as the initial workspace. The bundled `read_file` tool can read even
+directory as the initial workspace. By default `read_file` can read even
 Git-ignored files such as `.env` there and send their contents to the model.
 For a model-only check with mise-loaded settings, use
 `mise exec -- ./target/debug/moly --direct` (no tools).
@@ -217,6 +217,22 @@ An attached CLI creates a new session and does not overwrite an existing Agent S
 configuration. Protocol Clients can attach to an existing session by SessionId and
 subscribe from the last observed sequence. The endpoint is not the Agent Server identity.
 
+### Bounded workspace discovery
+
+Run `moly --discover` in a **trusted, credential-free workspace** to let the
+model list one directory at a time. This option starts a new unmanaged Agent
+Server lazily. For an existing service, its operator must start it with
+`moly-server --endpoint <endpoint> --discover`; use plain `moly --connect <endpoint>`
+to attach. The option applies to **all** sessions and configured workspaces on
+that Server. It cannot be combined with `--connect` or `--direct`.
+
+In this mode, both listing and reading require relative paths. They skip
+dot-prefixed names, symbolic links and [selected other names](docs/protocol.md#workspace-discovery).
+Listings may be incomplete. Git ignore rules are **not** enforced. Filenames
+as well as contents can reach the model; exclusions do not detect secrets
+or protect against concurrent filesystem changes. Use external isolation for
+untrusted workspaces.
+
 ## REPL
 
 Run `moly --help` for usage. Messages share a conversation until `/new`:
@@ -249,7 +265,7 @@ other typed input is ignored.
 In normal Agent Server mode, known `read_file` failures (for example, a missing file)
 are returned to the model as [correlated tool results](docs/protocol.md#tool-execution-outcomes), allowing it
 to correct its request or ask for help. Runtime faults still fail the run. Tools
-are not automatically retried, and only `read_file` is bundled—no directory listing.
+are not automatically retried. Only `read_file` is enabled by default.
 
 This is a single-line REPL, not a full-screen TUI: no streaming output, multiline
 editor, persistent input history, completion, or session browser. `/new` does not
@@ -278,6 +294,7 @@ Additional Python 3 checks after building:
 python3 conformance/startup.py target/debug/moly
 # Unix-only subprocess/signal regression:
 python3 conformance/state-transitions/cli_unmanaged_unix.py
+python3 conformance/state-transitions/cli_unmanaged_unix.py --discover
 ```
 
 The startup benchmark records first-prompt latency, not an environment-independent

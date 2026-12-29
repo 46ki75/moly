@@ -1,6 +1,6 @@
 //! Shared line-oriented UI and the unchanged Agent Server-backed event loop.
 use crate::{
-    Error,
+    Error, ServerTarget,
     backend::{Backend, rpc, spawn_server},
 };
 use moly_client::{
@@ -25,6 +25,7 @@ OAuth pilot: MOLY_PROVIDER=openai-codex requires MOLY_MODEL and MOLY_AUTH_STATE_
 URLs are presented for you to open; no browser is launched.
 The Agent Server manages the agentic loop (executable: moly-server).
 Tokens stay in host memory: Agent Server by default, CLI with --direct.
+--discover spawns an Agent Server with bounded read-only discovery in a trusted workspace.
 --direct explicitly hosts MPP without an Agent Server: no tools, replay, or shared sessions.";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -110,7 +111,7 @@ pub(crate) fn input_lines() -> io::Result<mpsc::Receiver<io::Result<String>>> {
     Ok(receiver)
 }
 
-pub(crate) async fn run(mut endpoint: Option<String>, first: First) -> Result<(), Error> {
+pub(crate) async fn run(mut endpoint: ServerTarget, first: First) -> Result<(), Error> {
     let mut lines = input_lines()?;
     let mut backend: Option<Backend> = None;
     let (mut line, operation) = match first {
@@ -182,14 +183,16 @@ pub(crate) async fn run(mut endpoint: Option<String>, first: First) -> Result<()
 }
 
 async fn connect_backend<'a>(
-    endpoint: &mut Option<String>,
+    endpoint: &mut ServerTarget,
     backend: &'a mut Option<Backend>,
 ) -> Result<&'a mut Backend, Error> {
-    if endpoint.is_none() {
-        *endpoint = Some(spawn_server().await?);
+    if let ServerTarget::Spawn { discover } = endpoint {
+        *endpoint = ServerTarget::Connect(spawn_server(*discover).await?);
     }
-    if backend.is_none() {
-        *backend = Some(Backend::connect(endpoint.as_deref().expect("endpoint resolved")).await?);
+    if let ServerTarget::Connect(address) = endpoint
+        && backend.is_none()
+    {
+        *backend = Some(Backend::connect(address).await?);
     }
     // Keep the connection after configuration errors; another Client may repair it.
     // In particular, retrying setup must not spawn a second unmanaged Server.
@@ -197,7 +200,7 @@ async fn connect_backend<'a>(
 }
 
 async fn authenticate(
-    endpoint: &mut Option<String>,
+    endpoint: &mut ServerTarget,
     backend: &mut Option<Backend>,
     operation: AuthOperation,
     lines: &mut mpsc::Receiver<io::Result<String>>,
@@ -383,7 +386,7 @@ fn safe_auth_url(url: &str) -> bool {
 }
 
 async fn submit(
-    endpoint: &mut Option<String>,
+    endpoint: &mut ServerTarget,
     backend: &mut Option<Backend>,
     message: &str,
 ) -> Result<(), Error> {

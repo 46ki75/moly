@@ -12,7 +12,11 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import threading
+
+if sys.argv[1:] not in ([], ["--discover"]):
+    raise SystemExit("usage: cli_unmanaged_unix.py [--discover]")
 
 arrived = threading.Event()
 release = threading.Event()
@@ -24,6 +28,10 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        expected = {"read_file"}
+        if sys.argv[1:]:
+            expected.add("list_directory")
+        assert {tool["function"]["name"] for tool in body["tools"]} == expected
         if body["messages"][-1]["content"] == "cancel me":
             arrived.set()
             release.wait(10)
@@ -49,7 +57,7 @@ env = dict(
     RUST_LOG="off",
 )
 process = subprocess.Popen(
-    ["target/debug/moly"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    ["target/debug/moly", *sys.argv[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     stderr=subprocess.PIPE, env=env, start_new_session=True,
 )
 server_pid = None

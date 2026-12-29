@@ -76,6 +76,21 @@ async fn unmanaged_server_does_not_inherit_the_cli_api_key() -> Result<(), TestE
 }
 
 #[tokio::test]
+async fn discovery_is_a_lazy_standalone_option_only() -> Result<(), TestError> {
+    let output = script(&["--discover"], b"/help\n/quit\n").await?;
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout)?.contains("--discover"));
+    assert!(output.stderr.is_empty());
+    for args in [
+        &["--discover", "--direct"][..],
+        &["--connect", "ignored", "--discover"],
+    ] {
+        assert_eq!(script(args, b"").await?.status.code(), Some(2));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn help_and_local_commands_stay_lazy() -> Result<(), TestError> {
     let output = script(
         &["--connect", "missing-repl-server"],
