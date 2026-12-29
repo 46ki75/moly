@@ -149,12 +149,18 @@ crates and re-exports it as `protocol`. The Agent Server and direct CLI share th
 implementation; independent Providers still need no Rust linkage.
 
 Stateless `ProviderClient` provides `validate`, `authenticate`, and `step`. Each
-method takes a resolved `ProviderConfig` and launches an initialized child. The
-SDK derives request options from config and credentials from the borrowed slot;
-a `step` without a credential scope sends `credential: null`. Status can read but
-not replace; login/logout/step can commit scoped replacement immediately. Later
-failure or cancellation does not roll back that replacement. The SDK has no secret
-store: hosts must hold exclusive use of a renewable credential for the whole call.
+method takes a resolved `ProviderConfig`. The SDK derives request options from
+config and credentials from the borrowed slot; a `step` without a credential
+scope sends `credential: null`. After validating the launch command, `step`
+encodes the full `provider.step` frame, including the envelope, escaped JSON,
+tools, and replay metadata. If it exceeds 1,048,576 bytes before LF, the SDK
+returns `provider_request_too_large` without starting a child or changing the
+slot. Otherwise it sends those same bytes after initialization.
+
+Status can read but not replace; login/logout/step can commit scoped replacement
+immediately. Later failure or cancellation does not roll back that replacement.
+The SDK has no secret store: hosts must hold exclusive use of a renewable
+credential for the whole call.
 
 `Interaction::new(callback)` supplies user-facing presentation for authentication.
 The callback is permitted only for login, runs inline, returns an
