@@ -206,10 +206,9 @@ fn session_fixture() -> (Session, mpsc::Receiver<Command>) {
             seq: 0,
             events: VecDeque::new(),
             subscribers: HashMap::new(),
-            registered: HashMap::new(),
+            registry: Registry::new(Some(&Arc::new(LocalExecutor::new()))),
             messages: Vec::new(),
             active: None,
-            executor: Some(Arc::new(LocalExecutor::new())),
             provider: Arc::new(ModelProvider),
             secrets: SecretStore::default(),
             tx,
@@ -247,6 +246,8 @@ async fn closed_registration_is_not_advertised_while_disconnect_is_queued() -> R
 async fn unpolled_local_effect_is_fenced_on_cancel_or_shutdown() -> Result<(), TestError> {
     for fence in ["cancel", "shutdown", "live"] {
         let (mut session, mut rx) = session_fixture();
+        let local = session.registry.entries["read_file"].authority;
+        assert!(local.contract.is_none());
         let (admin, _out) = Connection::new();
         let run = session.handle(
             admin.clone(),
@@ -271,7 +272,8 @@ async fn unpolled_local_effect_is_fenced_on_cancel_or_shutdown() -> Result<(), T
         drop(session.tx);
         let mut entries = 0;
         while let Some(command) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await? {
-            if let Command::ToolDone(_, _, result) = command {
+            if let Command::ToolDone(_, lease, result) = command {
+                assert_eq!(lease.executor_id, local.executor_id);
                 assert_eq!(
                     result.expect_err("relative workspace").code,
                     "invalid_config"

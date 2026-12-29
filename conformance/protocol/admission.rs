@@ -381,16 +381,22 @@ async fn disconnected_or_stale_mutation_cannot_become_a_read_only_batch() -> Tes
     tokio::time::timeout(Duration::from_secs(5), async {
         for cause in ["disconnected", "closed", "replaced"] {
             let mut trial = Trial::new(1, false, ["read_only", "mutation"], [8; 2]).await?;
-            let registrations = &mut trial.session.registered;
+            let registrations = &mut trial.session.registry.entries;
             match cause {
                 "disconnected" => {
                     registrations.remove("beta");
                 }
-                "closed" => registrations["beta"].connection.close(),
+                "closed" => {
+                    let registry::Route::Client(connection) = &registrations["beta"].route else {
+                        return Err("expected Client route".into());
+                    };
+                    connection.close();
+                }
                 _ => {
                     registrations
                         .get_mut("beta")
                         .ok_or("missing beta")?
+                        .authority
                         .executor_id = ExecutorId::new()
                 }
             }

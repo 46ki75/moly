@@ -63,6 +63,7 @@ crates/
 ├── moly-server/src/
 │   ├── main.rs        Agent Server composition root
 │   ├── core.rs        authoritative live state machine
+│   ├── core/registry.rs session capabilities and execution routes
 │   ├── core/guarded.rs  registration contracts and batch admission
 │   ├── model_provider.rs  MPP SDK adapter; binds UI, Core retains leases/deadlines
 │   ├── secrets.rs     generic memory-only credential storage
@@ -190,6 +191,13 @@ operation kills its owned child with bounded cleanup; Provider errors and stderr
 are never forwarded verbatim. This is a hosting policy, not a
 requirement that every implementation have a separate package or fixed process count.
 Third-party executables are trusted code, not an OS sandbox.
+
+The session's [registry](../crates/moly-server/src/core/registry.rs) holds
+the definition, executor identity, route and optional contract for each
+name. Client replacement validates the entire set before retiring the
+previous one. Each run snapshots definitions and authority, not connections:
+local tools in executor order, then Client tools in name order. Dispatch
+requires the advertised executor's route; losing it never selects a substitute.
 
 The standalone Agent Server binary explicitly composes a local executor with
 `read_file`. Its opt-in [discovery mode](protocol.md#workspace-discovery) adds

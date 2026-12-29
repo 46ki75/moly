@@ -72,13 +72,14 @@ impl Active {
     pub(super) fn admit_batch(
         &self,
         session_id: SessionId,
-        registered: &HashMap<String, Registered>,
+        registry: &Registry,
         provider: &ModelProvider,
     ) -> Result<(), ProtocolError> {
         if !self.pending_tools.iter().any(|call| {
-            self.guards
+            self.authorities
                 .get(&call.name)
-                .is_some_and(|(_, contract)| contract.effect == ToolEffect::Mutation)
+                .and_then(|tool| tool.contract)
+                .is_some_and(|contract| contract.effect == ToolEffect::Mutation)
         }) {
             return Ok(());
         }
@@ -91,15 +92,20 @@ impl Active {
         let mut request = self.model_request(session_id);
         let mut remaining = MAX_FRAME_BYTES;
         for call in &self.pending_tools {
-            let (executor, contract) = self.guards.get(&call.name).ok_or_else(|| {
-                error(
+            let Some(Authority {
+                executor_id,
+                contract: Some(contract),
+            }) = self.authorities.get(&call.name)
+            else {
+                return Err(error(
                     "unbounded_result",
                     "guarded batch requires all output bounds",
-                )
-            })?;
-            if !registered.get(&call.name).is_some_and(|tool| {
-                tool.executor_id == *executor && !tool.connection.closed.is_cancelled()
-            }) {
+                ));
+            };
+            if registry
+                .route(&call.name, *executor_id)
+                .is_none_or(|route| route.is_closed())
+            {
                 return Err(error("executor_lost", "guarded executor unavailable"));
             }
             let size = contract.max_output_bytes;
