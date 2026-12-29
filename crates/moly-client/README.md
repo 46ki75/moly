@@ -249,6 +249,40 @@ client.register_tools(session, vec![echo]).await?;
 # }
 ```
 
+### Providing a workspace
+
+Start a dedicated Agent Server with `--tools none` to provide a Client's view
+of the workspace instead of the Server's files. Register for each session
+before starting a run. An enabled local `read_file` cannot be overwritten.
+For example, to expose one unsaved buffer:
+
+```no_run
+use moly_client::{Client, Error, Tool, protocol::{SessionId, workspace}};
+use serde_json::json;
+
+# async fn register(client: &Client, session: SessionId) -> Result<(), Error> {
+let mut read = workspace::read_file();
+read.description = "Read the unsaved notes.txt buffer".into();
+let tool = Tool::new(read, |args| async move {
+    if args == json!({"path": "notes.txt"}) {
+        Ok(json!({"content": "unsaved text"}))
+    } else {
+        Ok(json!({"error": {
+            "code": "tool_permission_denied", "message": "Only notes.txt is available"
+        }}))
+    }
+});
+client.register_tools(session, vec![tool]).await?;
+# Ok(())
+# }
+```
+
+The schema describes the request; it does not enforce access. Keep the
+Client connected and provide related tools against the same workspace.
+A missing or disconnected registration does not fall back to a local file.
+All peers must be trusted: an unoccupied name is not reserved for a particular
+Client. This ordinary read example is not a path to guarded mutation.
+
 ### Optional tool approval
 
 Both `register_tools` and `register_guarded_tools` run without prompting.

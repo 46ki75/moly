@@ -12,7 +12,9 @@ mod discovery;
 
 use std::{io, path::Path};
 
-use moly_protocol::{ExecutorId, ProtocolError, ToolDefinition, ToolExecute, ToolResult};
+use moly_protocol::{
+    ExecutorId, ProtocolError, ToolDefinition, ToolExecute, ToolResult, workspace,
+};
 use serde_json::json;
 use tokio::io::AsyncReadExt;
 
@@ -100,13 +102,13 @@ impl LocalExecutor {
     pub fn new() -> Self {
         Self {
             id: ExecutorId::new(),
-            tools: vec![Self::definition()],
+            tools: vec![workspace::read_file()],
         }
     }
 
     /// Opt in to bounded navigation and the same restricted paths for reads.
     pub fn with_discovery() -> Self {
-        let mut read = Self::definition();
+        let mut read = workspace::read_file();
         read.description = "Read one listed workspace-relative UTF-8 file (maximum 64 KiB). Hidden paths and links are excluded.".into();
         Self {
             id: ExecutorId::new(),
@@ -132,25 +134,6 @@ impl LocalExecutor {
     /// Return this instance's stable logical identity.
     pub fn id(&self) -> ExecutorId {
         self.id
-    }
-
-    /// Describe the default capability: read a UTF-8 workspace file.
-    ///
-    /// The argument object contains exactly `path: string`; files are limited to
-    /// 64 KiB. Relative paths are resolved under the supplied workspace root.
-    pub fn definition() -> ToolDefinition {
-        ToolDefinition {
-            name: "read_file".into(),
-            description:
-                "Read a UTF-8 file within the workspace (maximum 64 KiB). No command execution."
-                    .into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {"path": {"type": "string"}},
-                "required": ["path"],
-                "additionalProperties": false,
-            }),
-        }
     }
 
     /// Execute a generation-1 lease addressed to this executor.
@@ -362,7 +345,7 @@ mod tests {
         let second = LocalExecutor::default();
         assert_ne!(first.id(), second.id());
         assert_eq!(first.id(), first.id());
-        let definition = LocalExecutor::definition();
+        let definition = workspace::read_file();
         assert_eq!(definition.name, "read_file");
         assert_eq!(
             definition.input_schema["properties"]["path"]["type"],
