@@ -1,6 +1,8 @@
 //! Real-process, cross-language tests. No Provider runtime code is shared with
 //! the Python peer, and all Client traffic uses the SDK's public facade.
-use crate::{audited_server::AuditedServer, server_process::ServerProcess};
+use crate::{
+    audited_server::AuditedServer, provider_gate::child_stopped, server_process::ServerProcess,
+};
 use moly_client::{
     Client, Error, Events, Tool,
     protocol::{
@@ -580,22 +582,14 @@ async fn cancellation_kills_gated_provider_and_replacement_can_complete() -> Tes
         let seen = through_terminal(&mut events, session, run).await?;
         assert!(matches!(seen.last().map(|event| &event.kind),
             Some(EventKind::RunCancelled { run_id }) if *run_id == run));
-        assert_eq!(
-            gate.read(&mut [0]).await?,
-            0,
-            "process-owned gate must close on cancellation"
-        );
+        child_stopped(&mut gate).await?;
         assert!(server.is_running()?);
         let replacement = client.start_run(session, "replacement".into()).await?;
         let mut gate = accept_gate(&listener, session, replacement).await?;
         gate.get_mut().write_all(b"+").await?;
         let seen = through_terminal(&mut events, session, replacement).await?;
         assert_completed(&seen, replacement, "gate released");
-        assert_eq!(
-            gate.read(&mut [0]).await?,
-            0,
-            "completed invocation must also be stopped"
-        );
+        child_stopped(&mut gate).await?;
         let records = inputs.records()?;
         let steps = requests(&records, "provider.step");
         assert_eq!(steps.len(), 2);
@@ -671,7 +665,7 @@ async fn client_disconnect_does_not_cancel_gated_provider_and_replay_is_canonica
         let suffix = through_terminal(&mut replay, session, run).await?;
         assert_eq!(suffix[0].seq, head + 1);
         assert_completed(&suffix, run, "gate released");
-        assert_eq!(gate.read(&mut [0]).await?, 0);
+        child_stopped(&mut gate).await?;
         assert_eq!(
             requests(&inputs.records()?, "provider.step").len(),
             1,

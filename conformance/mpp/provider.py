@@ -66,7 +66,7 @@ def ready(phase, request):
     GATE = socket.create_connection(("127.0.0.1", int(sys.argv[3])))
     GATE.sendall((json.dumps({"pid": os.getpid(), "instance_id": INSTANCE,
                              "phase": phase, "request": request}) + "\n").encode())
-    # Never close this socket manually. EOF on the host observes process exit,
+    # Never close this socket manually. EOF or reset observes process exit,
     # including when the SDK kills a child after a successful/error response.
     while True:
         token = GATE.recv(1)

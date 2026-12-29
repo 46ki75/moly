@@ -32,7 +32,7 @@ run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
 description = "Build products and Provider, then run executable-boundary conformance (requires Python 3)"
 run = [
   "cargo build --locked --workspace --bins",
-  "cargo nextest run --locked --workspace",
+  "cargo nextest run --locked --workspace --no-fail-fast",
   "cargo test --locked --workspace --doc",
 ]
 

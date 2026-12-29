@@ -1,5 +1,5 @@
-//! Cancellation tests observe Provider-held socket EOF, not task cancellation alone.
-use super::support::*;
+//! Cancellation tests observe Provider-held socket closure, not task cancellation alone.
+use super::{provider_gate::child_stopped, support::*};
 use moly_provider_client::{
     Interaction, ProviderClient,
     protocol::{
