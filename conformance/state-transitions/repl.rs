@@ -309,6 +309,70 @@ async fn idle_server_loss_exits_even_while_stdin_is_open() -> Result<(), TestErr
 }
 
 #[tokio::test]
+async fn x_api_key_cli_sends_only_the_selected_header_and_keeps_the_key_out_of_config()
+-> Result<(), TestError> {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (directory, endpoint, mut server, listener, observer) = fixture(false).await?;
+        let provider = provider_process::provider(json!({}))?;
+        let url = format!(
+            "http://{}/gateway/v1/chat/completions",
+            listener.local_addr()?
+        );
+        let key = "Mixed-Case-Fixture-Key";
+        let mut cli = Cli::spawn_with_env(
+            &endpoint,
+            directory.path(),
+            &[
+                ("MOLY_PROVIDER", "openai-x-api-key"),
+                ("MOLY_PROVIDER_EXECUTABLE", &provider.command.executable),
+                ("MOLY_MODEL_ENDPOINT", &url),
+                ("MOLY_MODEL", "fixture-model"),
+                ("MOLY_API_KEY", key),
+            ],
+        )?;
+        assert_eq!(cli.prompt().await?, "moly> ");
+        cli.send("hello\n").await?;
+        let (headers, body, stream) = tokio::select! {
+            request = http_request(&listener) => request?,
+            prompt = cli.prompt() => {
+                prompt?;
+                return Err("gateway profile did not reach HTTP".into());
+            }
+        };
+        cli.session(&server).await?;
+        assert!(headers.starts_with("POST /gateway/v1/chat/completions HTTP/1.1\r\n"));
+        assert!(headers.contains(&format!("x-api-key: {key}\r\n")));
+        assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+        assert!(!headers.to_ascii_lowercase().contains("x-opencode-session:"));
+        assert!(!body.to_string().contains(key));
+        assert_eq!(body["model"], "fixture-model");
+        let config = observer.config().await?.config.ok_or("missing config")?;
+        assert_eq!(config.provider.options["profile"], "openai-x-api-key");
+        assert!(!serde_json::to_string(&config)?.contains(key));
+        respond(stream, 200, "done").await?;
+        assert_eq!(cli.prompt().await?, "done\nmoly> ");
+
+        cli.send("second\n").await?;
+        let (_, _, stream) = http_request(&listener).await?;
+        respond(stream, 403, key).await?;
+        tokio::select! {
+            biased;
+            _ = listener.accept() => return Err("unexpected retry after gateway rejection".into()),
+            prompt = cli.prompt() => assert_eq!(prompt?, "moly> "),
+        }
+        let diagnostic = cli.diagnostic().await?;
+        assert!(diagnostic.contains("provider_error"));
+        assert!(!diagnostic.contains(key));
+        cli.send("/quit\n").await?;
+        assert_eq!(cli.finish().await?, (String::new(), String::new()));
+        observer.close();
+        server.stop().await?;
+        Ok::<_, TestError>(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn opencode_go_cli_preserves_session_headers_across_tool_errors_turns_and_new()
 -> Result<(), TestError> {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -477,7 +541,7 @@ async fn non_unicode_settings_never_fall_back_and_configured_servers_still_win()
     use std::os::unix::ffi::OsStringExt;
 
     tokio::time::timeout(Duration::from_secs(20), async {
-        for profile in ["openai", "opencode-go"] {
+        for profile in ["openai", "opencode-go", "openai-x-api-key"] {
             for variable in [
                 "MOLY_MODEL_ENDPOINT",
                 "MOLY_MODEL",

@@ -86,9 +86,9 @@ Resolved config contains `provider: {command: {executable, args, env}, options}`
 absolute `workspace`, and optional `secret_ref`. The executable path is absolute,
 arguments are literal, and the environment is explicitly supplied rather than
 inherited. Provider options are opaque to Core. The Chat Completions Provider accepts
-`options: {model_endpoint, model, profile?}`, where `profile` is `openai` (default)
-or `opencode-go`; see the [configuration example](model-provider-protocol.md#configuration-and-process-ownership)
-and [Go profile](model-provider-protocol.md#opencode-go-profile).
+`options: {model_endpoint, model, profile?}`; see the
+[configuration example](model-provider-protocol.md#configuration-and-process-ownership)
+and [authentication profiles](model-provider-protocol.md#chat-completions-authentication-profiles).
 Validation invokes the selected implementation's `provider.validate`, without a
 model call or credentials. It is not configuration discovery or model connectivity
 validation. The first apply uses revision zero. A conflict fails without mutating

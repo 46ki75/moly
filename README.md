@@ -42,7 +42,7 @@ terminology aliases Agent Server.
 - `moly-server`: standalone Agent Server; agentic-loop Core, credential authority,
   MPP host adapter, executors, and Agent Server transport are private modules.
 - `moly-provider-openai`: replaceable STDIO Provider executable; owns Chat Completions
-  HTTP encoding and bearer authentication, with no Agent Server implementation dependency.
+  HTTP encoding and Bearer or X-API-Key authentication, with no Agent Server implementation dependency.
 - `moly-provider-openai-codex`: independent ChatGPT OAuth/Responses Provider;
   authentication interactions use generic MPP host services, never the Client terminal.
 - `moly-protocol`: shared Component/history schemas and pure validation; no transport
@@ -102,6 +102,26 @@ continuity. `/new` resets conversation/SessionId, not login. Credentials live on
 in CLI memory and vanish at exit; only nonsecret host identity/registration persists
 under the same Unix owner-only permission and conflict-protection policy.
 See [verification results and limits](docs/verification.md) for the hermetic checks.
+
+### Chat Completions gateways using X-API-Key
+
+The default `openai` profile sends `MOLY_API_KEY` as a Bearer token. If your
+gateway requires `X-API-Key` instead, select the dedicated profile:
+
+```sh
+export MOLY_PROVIDER=openai-x-api-key
+export MOLY_MODEL_ENDPOINT=https://gateway.example/v1/chat/completions
+export MOLY_MODEL="<gateway-model>"
+# Supply the raw MOLY_API_KEY securely; do not add a Bearer prefix.
+./target/debug/moly
+```
+
+Both the full endpoint and model are required. Use HTTPS for remote gateways.
+The same profile works with `--direct`. If mise loads your existing settings from
+`.env`, change just `MOLY_PROVIDER` there and run `mise exec -- ./target/debug/moly`.
+Use a fresh Agent Server: an already configured Server keeps its own settings.
+Moly sends only the selected authentication header and does not retry a rejected
+request with another scheme.
 
 ### OpenCode Go
 

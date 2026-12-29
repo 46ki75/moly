@@ -161,7 +161,8 @@ A direct CLI supplies local conversation and fresh turn/model identities instead
 these are MPP correlations, not Agent Server sessions or runs.
 Only the selected Provider encodes upstream requests and interprets authentication.
 The bundled `moly-provider-openai` implements nonstreaming OpenAI-compatible Chat Completions,
-including an explicit OpenCode Go profile, and returns `Completed` or `AwaitHostTools`.
+including explicit [X-API-Key and OpenCode Go profiles](model-provider-protocol.md#chat-completions-authentication-profiles),
+and returns `Completed` or `AwaitHostTools`.
 The Go profile derives its session header from the host-supplied SessionId, independent
 of Provider child lifetime: Agent Server-issued in normal mode, CLI-local in direct mode.
 Reasoning text stays in opaque replay metadata, not assistant output. Core never

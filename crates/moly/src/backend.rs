@@ -303,19 +303,28 @@ fn provider_options(
     endpoint: Option<String>,
     model: Option<String>,
 ) -> Result<serde_json::Value, Error> {
-    let (default_endpoint, default_model) = match profile {
-        "openai" => ("https://api.openai.com/v1/chat/completions", "gpt-4.1-mini"),
+    let (endpoint, model) = match profile {
+        "openai" => (
+            endpoint.unwrap_or_else(|| "https://api.openai.com/v1/chat/completions".into()),
+            model.unwrap_or_else(|| "gpt-4.1-mini".into()),
+        ),
+        // A gateway key must never be sent to a built-in default endpoint.
+        "openai-x-api-key" => (
+            endpoint.ok_or(Error::InvalidConfig(
+                "MOLY_MODEL_ENDPOINT is required for openai-x-api-key",
+            ))?,
+            model.ok_or(Error::InvalidConfig(
+                "MOLY_MODEL is required for openai-x-api-key",
+            ))?,
+        ),
         "opencode-go" => (
-            "https://opencode.ai/zen/go/v1/chat/completions",
-            "kimi-k2.6",
+            endpoint.unwrap_or_else(|| "https://opencode.ai/zen/go/v1/chat/completions".into()),
+            model.unwrap_or_else(|| "kimi-k2.6".into()),
         ),
         _ => return Err(Error::ProviderProfile),
     };
-    let mut options = serde_json::json!({
-        "model_endpoint": endpoint.unwrap_or_else(|| default_endpoint.into()),
-        "model": model.unwrap_or_else(|| default_model.into()),
-    });
-    if profile == "opencode-go" {
+    let mut options = serde_json::json!({"model_endpoint": endpoint, "model": model});
+    if profile != "openai" {
         options["profile"] = serde_json::json!(profile);
     }
     Ok(options)
@@ -478,6 +487,20 @@ mod tests {
                 "profile": "opencode-go", "model_endpoint": "https://opencode.ai/zen/go/v1/chat/completions", "model": "kimi-k2.6"
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn x_api_key_profile_requires_an_explicit_gateway_and_model() -> Result<(), Error> {
+        let profile = "openai-x-api-key";
+        let url = "https://example.invalid/custom/v1/chat/completions";
+        assert_eq!(
+            provider_options(profile, Some(url.into()), Some("test-model".into()))?,
+            json!({"profile":profile, "model_endpoint":url, "model":"test-model"})
+        );
+        assert!(provider_options(profile, None, Some("test-model".into())).is_err());
+        assert!(provider_options(profile, Some(url.into()), None).is_err());
+        assert_eq!(provider_binary(profile), "moly-provider-openai");
         Ok(())
     }
 

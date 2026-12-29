@@ -20,7 +20,9 @@ enum Error {
     Spawn(#[source] std::io::Error),
     #[error("Agent Server failed to report readiness")]
     Readiness,
-    #[error("invalid_config: MOLY_PROVIDER must be openai, opencode-go, or openai-codex")]
+    #[error(
+        "invalid_config: MOLY_PROVIDER must be openai, openai-x-api-key, opencode-go, or openai-codex"
+    )]
     ProviderProfile,
     #[error("invalid_config: {0}")]
     InvalidConfig(&'static str),

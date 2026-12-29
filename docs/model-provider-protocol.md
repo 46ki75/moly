@@ -234,11 +234,25 @@ replay metadata without displaying it as assistant text. This is needed for
 [thinking-model tool continuation](https://api-docs.deepseek.com/guides/thinking_mode/#tool-calls).
 Other unsupported fields and malformed reasoning values still fail explicitly.
 
+### Chat Completions authentication profiles
+
+The bundled executable accepts optional `options.profile`, a JSON string.
+Unknown profiles and non-string values are `invalid_config`, not fallback.
+
+| Profile | Authentication on each model step |
+| --- | --- |
+| `openai` (default) | Optional `Authorization: Bearer` |
+| `openai-x-api-key` | Required `X-API-Key` with the unprefixed credential; no `Authorization` |
+| `opencode-go` | Required `Authorization: Bearer` plus the Go headers below |
+
+The CLI requires an explicit endpoint and model for `openai-x-api-key`. As with
+Bearer authentication, the key comes only from the selected credential slot,
+never from Provider options. No URL-based detection or fallback between schemes
+occurs. A missing required credential fails with `invalid_secret` before HTTP.
+
 ### OpenCode Go profile
 
-The same executable accepts optional `options.profile`, a JSON string: `openai`
-(default) or `opencode-go`. Unknown profiles and non-string values are
-`invalid_config`, not fallback. For Go, supply:
+For Go, supply:
 
 ```json
 {
