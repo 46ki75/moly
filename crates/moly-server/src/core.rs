@@ -45,7 +45,6 @@ pub enum Output {
 #[derive(Clone)]
 pub struct Connection {
     id: ConnectionId,
-    executor_id: ExecutorId,
     output: mpsc::Sender<Output>,
     closed: CancellationToken,
     auth: Arc<Mutex<AuthAttempts>>,
@@ -81,7 +80,6 @@ impl Connection {
         (
             Self {
                 id: ConnectionId::new(),
-                executor_id: ExecutorId::new(),
                 output,
                 closed: CancellationToken::new(),
                 auth: Arc::default(),
@@ -471,6 +469,7 @@ enum Command {
 }
 #[derive(Clone)]
 struct Registered {
+    executor_id: ExecutorId,
     definition: ToolDefinition,
     connection: Connection,
 }
@@ -631,16 +630,20 @@ impl Session {
                 }
                 self.registered
                     .retain(|_, tool| tool.connection.id != connection.id);
+                // A delayed assignment for the previous set must not authorize a
+                // different callback that happens to reuse its name and connection.
+                let executor_id = ExecutorId::new();
                 for definition in request.tools {
                     self.registered.insert(
                         definition.name.clone(),
                         Registered {
+                            executor_id,
                             definition,
                             connection: connection.clone(),
                         },
                     );
                 }
-                Ok(json!({"executor_id": connection.executor_id}))
+                Ok(json!({"executor_id": executor_id}))
             }
             "run.start" => {
                 let request: RunStart = decode(params)?;
@@ -824,7 +827,7 @@ impl Session {
         let executor_id = if let Some(local) = &local {
             local.id()
         } else if let Some(remote) = &remote {
-            remote.connection.executor_id
+            remote.executor_id
         } else {
             self.fail(error("executor_lost", "tool executor disconnected"));
             return;

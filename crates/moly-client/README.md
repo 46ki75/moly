@@ -205,6 +205,14 @@ Use `Tool::new` with a `protocol::ToolDefinition` and an async callback returnin
 The SDK returns results with the Agent Server-issued lease automatically. Callbacks may
 make ordinary requests through the same Client without blocking correlation.
 
+While registration is pending, dispatch for that session waits for the reply.
+Rejection leaves the old callbacks in place. A successful replacement retires
+the previous executor ID; a delayed assignment for that ID cannot start the
+replacement. This does not stop a callback already dispatched. Upgrade the Agent
+Server and SDK together: earlier v3 Servers reuse a connection ID, so this SDK
+closes the connection rather than dispatching an ambiguous replacement. Earlier
+Clients do not check the ID before dispatch.
+
 Return known execution failures as `Ok(json!({"error": {"code": ..., "message": ...}}))`
 so the model receives a correlated result and can recover. Sanitize descriptions at
 source: Core keeps output opaque and does not redact it. Reserve `Err(ProtocolError)`
@@ -258,9 +266,9 @@ necessarily abort a remote callback.
   best-effort cancel RPC with a bounded cleanup deadline. Canceling connection establishment cleans up its
   tasks; canceling an ordinary request releases its correlation slot but leaves
   its Agent Server-side outcome uncertain. Never blindly retry side effects. Canceling
-  tool registration after handlers are installed closes the connection and clears
-  callbacks because the committed registry is uncertain; waiting for the registration
-  lock can be canceled without affecting the connection.
+  an in-flight tool registration or receiving a malformed acknowledgment closes
+  the connection and clears callbacks because the committed registry is uncertain.
+  Canceling while waiting for the registration lock does not affect the connection.
 - `Error` is non-exhaustive. Match `Error::Remote` by protocol code. I/O, closed
   connections, request capacity, framing, typed JSON, and incompatible handshakes
   have separate variants. The SDK does not log credentials, prompts, or tool data.

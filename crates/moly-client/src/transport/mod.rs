@@ -345,6 +345,10 @@ impl Peer {
             let _ = tx.send(Err(Error::Closed));
         }
     }
+    /// Check transport closure before granting a new callback authority.
+    pub fn is_closed(&self) -> bool {
+        self.0.closed.is_cancelled()
+    }
     /// Wait for closure without polling.
     pub async fn closed(&self) {
         self.0.closed.cancelled().await;

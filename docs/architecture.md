@@ -342,13 +342,13 @@ are recorded separately in [verification.md](verification.md).
 - Slow-consumer closure must interrupt an already-blocked writer enqueue, not
   just the outer connection loop. A regression saturates all three output layers
   while another Client continues mutating the session, then verifies closure.
-- Closing a Client and rolling back a concurrent tool registration must share
-  lifecycle state. Otherwise rollback can resurrect callbacks and ownership cycles
-  after explicit close. The close/rollback regression checks resource release.
-- Canceling an in-flight tool registration originally retained newly installed
-  handlers and any captured Client cycles. The Agent Client SDK closes that
-  connection on interrupted registration: it cannot know which registry the Agent Server committed.
-  A gated regression verifies closure and callback release after future cancellation.
+- Installing Client callbacks before registration succeeded allowed a rejected
+  replacement to run. The Agent Server now issues a fresh executor ID per set.
+  The SDK waits for the affected session's registration outcome, checks the
+  current ID at dispatch, and closes on uncertain outcomes. Disconnect retires
+  callbacks even when they capture Client clones. [Lifetime tests](../conformance/protocol/client_lifetime.rs)
+  cover delayed assignments, rejection, interruption, and closure. This fences
+  registration changes, not canceled runs within an unchanged registration.
 - Validation must agree across boundaries: the Core originally accepted a
   whitespace-only model that the provider rejected. A regression test now requires
   rejection before any configuration revision advances.

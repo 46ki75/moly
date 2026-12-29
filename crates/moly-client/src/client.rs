@@ -1,4 +1,8 @@
 //! Semantic Client implementation behind the SDK's public facade.
+#[cfg(test)]
+#[path = "../../../conformance/protocol/client_lifetime.rs"]
+mod client_lifetime;
+
 use crate::transport::{self, Incoming, Peer};
 use moly_protocol::{auth::*, *};
 use serde::{Serialize, de::DeserializeOwned};
@@ -56,10 +60,24 @@ impl From<transport::Error> for Error {
 }
 type ToolFuture = Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send>>;
 type Handler = Arc<dyn Fn(Value) -> ToolFuture + Send + Sync>;
+struct ToolSet {
+    executor_id: ExecutorId,
+    handlers: HashMap<String, Handler>,
+}
+
 #[derive(Default)]
 struct ToolRegistry {
-    handlers: HashMap<(SessionId, String), Handler>,
-    closed: bool,
+    sessions: HashMap<SessionId, ToolSet>,
+    // Registrations are serialized across clones. Only calls for the affected
+    // session wait; the dispatcher and unrelated callbacks must keep running.
+    pending: Option<(SessionId, CancellationToken)>,
+}
+impl ToolRegistry {
+    fn finish_registration(&mut self) {
+        if let Some((_, finished)) = self.pending.take() {
+            finished.cancel();
+        }
+    }
 }
 type Tools = Arc<RwLock<ToolRegistry>>;
 type InteractionFuture =
@@ -269,7 +287,7 @@ impl Client {
                                 let result = if method == "interaction.request" {
                                     interact(&interactions, params).await
                                 } else {
-                                    execute(&handlers, &method, params).await
+                                    execute(&peer, &handlers, &method, params).await
                                 };
                                 let _ = peer.respond(id, result).await;
                             });
@@ -279,6 +297,7 @@ impl Client {
             }
             dispatcher.close();
             close_auth(&interactions);
+            close_tools(&handlers);
             // Dropping JoinSet aborts callbacks on connection loss, not external side effects.
         });
         let handshake = peer
@@ -320,9 +339,7 @@ impl Client {
     pub fn close(&self) {
         self.0.peer.close();
         close_auth(&self.0.auth);
-        let mut registry = self.0.tools.write().expect("tool registry not poisoned");
-        registry.closed = true;
-        registry.handlers.clear();
+        close_tools(&self.0.tools);
     }
     /// Wait until this connection is marked closed, without polling.
     ///
@@ -514,67 +531,89 @@ impl Client {
     /// Replace this connection's tools for a session; an empty list unregisters them.
     ///
     /// The Server rejects changes during an active run. Registration is serialized
-    /// across clones; callbacks are installed before the RPC to handle immediate
-    /// reverse requests. On RPC failure the prior local registry is restored unless
-    /// closed. Canceling after local installation closes the connection and releases
-    /// callbacks: the Server's registration outcome cannot otherwise be determined.
+    /// across clones. Reverse calls for this session await the outcome: acceptance
+    /// publishes the new callbacks; rejection preserves the previous set. An
+    /// interrupted or undecodable registration closes the uncertain connection.
+    /// Replacement callbacks require a fresh ExecutorId; a peer reusing the
+    /// previous ID cannot distinguish delayed assignments, so the SDK closes.
     pub async fn register_tools(
         &self,
         session_id: SessionId,
         tools: Vec<Tool>,
     ) -> Result<ExecutorId, Error> {
         let _registration = self.0.registration.lock().await;
-        let definitions = tools.iter().map(|tool| tool.definition.clone()).collect();
         let mut registering = Registering(Some(self));
-        // Install first: the Server may issue a reverse request immediately after commit.
-        let previous = {
+        {
             let mut registry = self.0.tools.write().expect("tool registry not poisoned");
-            if registry.closed {
-                return Err(transport::Error::Closed.into());
+            if self.0.peer.is_closed() {
+                return Err(Error::Closed);
             }
-            let handlers = &mut registry.handlers;
-            let previous = handlers
-                .iter()
-                .filter(|((session, _), _)| *session == session_id)
-                .map(|(key, handler)| (key.clone(), handler.clone()))
-                .collect::<Vec<_>>();
-            handlers.retain(|(session, _), _| *session != session_id);
-            for tool in tools {
-                handlers.insert((session_id, tool.definition.name), tool.handler);
-            }
-            previous
-        };
-        #[derive(serde::Deserialize)]
-        struct Registered {
-            executor_id: ExecutorId,
+            registry.pending = Some((session_id, CancellationToken::new()));
         }
-        let result = match self
-            .request::<Registered>(
+        let result = self
+            .request::<Value>(
                 "tools.register",
                 ToolsRegister {
                     session_id,
-                    tools: definitions,
+                    tools: tools.iter().map(|tool| tool.definition.clone()).collect(),
                 },
             )
-            .await
-        {
-            Ok(registered) => Ok(registered.executor_id),
-            Err(error) => {
-                let mut registry = self.0.tools.write().expect("tool registry not poisoned");
-                // close() and rollback share this lock; rollback must never
-                // resurrect callbacks (and captured Client cycles) after close.
-                if !registry.closed {
-                    registry
-                        .handlers
-                        .retain(|(session, _), _| *session != session_id);
-                    registry.handlers.extend(previous);
-                }
-                Err(error)
-            }
+            .await;
+        let result = match result {
+            // Require a named field: Serde can also decode structs from arrays.
+            Ok(reply) => Ok(serde_json::from_value::<ExecutorId>(
+                reply
+                    .get("executor_id")
+                    .cloned()
+                    .ok_or(Error::Frame("missing executor id"))?,
+            )?),
+            // Remote rejection or a local failure before transmission: no commit.
+            Err(error @ (Error::Remote(_) | Error::Busy | Error::Frame(_))) => Err(error),
+            Err(error) => return Err(error),
         };
+        let mut retired = None;
+        let mut registry = self.0.tools.write().expect("tool registry not poisoned");
+        if self.0.peer.is_closed() {
+            return Err(Error::Closed);
+        }
+        if let Ok(executor_id) = result {
+            let reused = registry
+                .sessions
+                .get(&session_id)
+                .is_some_and(|set| set.executor_id == executor_id);
+            if reused && !tools.is_empty() {
+                return Err(Error::Frame("reused executor id"));
+            }
+            retired = registry.sessions.remove(&session_id);
+            // An older peer may reuse its connection ID on unregistration.
+            // Retain only that ID to detect an ambiguous later re-registration.
+            if !tools.is_empty() || reused {
+                registry.sessions.insert(
+                    session_id,
+                    ToolSet {
+                        executor_id,
+                        handlers: tools
+                            .into_iter()
+                            .map(|tool| (tool.definition.name, tool.handler))
+                            .collect(),
+                    },
+                );
+            }
+        }
+        registry.finish_registration();
         registering.0.take();
+        drop(registry);
+        drop(retired);
         result
     }
+}
+fn close_tools(handlers: &Tools) {
+    let mut registry = handlers.write().expect("tool registry not poisoned");
+    registry.finish_registration();
+    // A captured value's destructor can itself call Client::close.
+    let retired = std::mem::take(&mut registry.sessions);
+    drop(registry);
+    drop(retired);
 }
 fn close_auth(handlers: &AuthHandlers) {
     let mut registry = handlers.write().expect("auth registry not poisoned");
@@ -613,7 +652,12 @@ async fn interact(handlers: &AuthHandlers, params: Value) -> Result<Value, Proto
     })
     .map_err(|_| ProtocolError::new("internal", "cannot serialize interaction outcome"))
 }
-async fn execute(handlers: &Tools, method: &str, params: Value) -> Result<Value, ProtocolError> {
+async fn execute(
+    peer: &Peer,
+    handlers: &Tools,
+    method: &str,
+    params: Value,
+) -> Result<Value, ProtocolError> {
     if method != "tool.execute" {
         return Err(ProtocolError::new(
             "unknown_method",
@@ -622,13 +666,38 @@ async fn execute(handlers: &Tools, method: &str, params: Value) -> Result<Value,
     }
     let request: ToolExecute = serde_json::from_value(params)
         .map_err(|_| ProtocolError::new("invalid_params", "invalid tool request"))?;
-    let handler = handlers
-        .read()
-        .expect("tool registry not poisoned")
-        .handlers
-        .get(&(request.session_id, request.name))
-        .cloned()
-        .ok_or_else(|| ProtocolError::new("unknown_tool", "no matching Client tool"))?;
+    let unavailable = || ProtocolError::new("unknown_tool", "no matching Client tool");
+    let handler = loop {
+        let finished = {
+            let registry = handlers.read().expect("tool registry not poisoned");
+            // The transport can close before dispatcher cleanup retires the set.
+            if peer.is_closed() {
+                return Err(unavailable());
+            }
+            match &registry.pending {
+                Some((id, signal)) if *id == request.session_id => signal.clone(),
+                _ => {
+                    let set = registry
+                        .sessions
+                        .get(&request.session_id)
+                        .ok_or_else(unavailable)?;
+                    if set.executor_id != request.lease.executor_id {
+                        return Err(ProtocolError::new(
+                            "stale_lease",
+                            "obsolete Client executor",
+                        ));
+                    }
+                    break set
+                        .handlers
+                        .get(&request.name)
+                        .cloned()
+                        .ok_or_else(unavailable)?;
+                }
+            }
+        };
+        // The signal carries no authority: recheck closure, registration and lease.
+        finished.cancelled().await;
+    };
     let output = handler(request.arguments).await?;
     serde_json::to_value(ToolResult {
         lease: request.lease,
