@@ -1,10 +1,10 @@
 //! Private, stateless Responses HTTP/SSE adapter; never log its inputs or bodies.
 //!
 //! Contract sources:
-//! - https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference.md
-//! - https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations.md
-//! - https://developers.openai.com/api/reference/resources/responses/methods/create.md
-//! - https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery.md
+//! - <https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference.md>
+//! - <https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations.md>
+//! - <https://developers.openai.com/api/reference/resources/responses/methods/create.md>
+//! - <https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery.md>
 
 use crate::error::Error;
 use moly_protocol::model::{HostToolCall, ModelMessage, ModelRequest, ModelStep, ProviderMetadata};

@@ -1,9 +1,9 @@
 //! Direct SIWC public-client OAuth; no legacy Codex IDs, auth.json, or backend-api.
 //!
-//! Sources: https://developers.openai.com/siwc/token-sharing-open-source/sign-in.md
-//! https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions.md
-//! https://developers.openai.com/siwc/token-sharing-open-source/token-reference.md
-//! https://developers.openai.com/siwc/website.md
+//! Sources: <https://developers.openai.com/siwc/token-sharing-open-source/sign-in.md>
+//! <https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions.md>
+//! <https://developers.openai.com/siwc/token-sharing-open-source/token-reference.md>
+//! <https://developers.openai.com/siwc/website.md>
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
