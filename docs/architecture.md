@@ -199,8 +199,11 @@ previous one. Each run snapshots definitions and authority, not connections:
 local tools in executor order, then Client tools in name order. Dispatch
 requires the advertised executor's route; losing it never selects a substitute.
 
-The standalone Agent Server binary explicitly composes a local executor with
-`read_file`. Its opt-in [discovery mode](protocol.md#workspace-discovery) adds
+The standalone Agent Server defaults to a local executor with `read_file`.
+Its [startup profile](../README.md#standalone-tool-profiles) applies to all
+sessions. `--tools none` omits the local executor; it neither prevents Client
+registration nor promises filesystem isolation. The opt-in
+[discovery mode](protocol.md#workspace-discovery) adds
 `list_directory`, `search_text` and `read_lines` and restricts all local tools to
 the same relative paths. A listing
 examines at most 512 entries plus one lookahead and returns at most 128 entries
@@ -209,7 +212,6 @@ examines at most 16 explicit files and returns at most 64 matching line numbers.
 A window returns up to 200 complete lines. Both reuse the 64 KiB UTF-8 reader
 and cap output at 16 KiB of compact JSON; they save context, not file I/O.
 These are per-call limits, not guarantees about cumulative history or inference cost.
-The same Core can run without a local executor and accept Client-hosted tools only.
 `read_file` is intentionally not a shell tool. Canonical path checks confine ordinary
 reads to the workspace, but are **not an OS sandbox**: concurrent filesystem mutation
 can race checks. Use only trusted local workspaces. Client tools use the same logical

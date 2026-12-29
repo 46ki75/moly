@@ -268,6 +268,46 @@ fn echo_tool(effects: Arc<AtomicUsize>) -> Tool {
 }
 
 #[tokio::test]
+async fn standalone_tool_profiles_advertise_only_the_selected_tools() -> TestResult {
+    bounded(async {
+        let default = &["read_file"][..];
+        let read_only = &["list_directory", "read_file", "read_lines", "search_text"][..];
+        for (args, expected) in [
+            (&["--tools", "none"][..], &[][..]),
+            (&[], default),
+            (&["--tools", "default"], default),
+            (&["--discover"], read_only),
+            (&["--tools", "read-only"], read_only),
+        ] {
+            let inputs = Inputs::new().await?;
+            let mut server = ServerProcess::spawn_with_args(&inputs.endpoint, args).await?;
+            let (client, mut events) = Client::connect(&inputs.endpoint).await?;
+            client.apply_config(0, inputs.config("complete")).await?;
+            let session = client.create_session().await?;
+            client.subscribe(session, 0).await?;
+            let run = client.start_run(session, USER.into()).await?;
+            let seen = through_terminal(&mut events, session, run).await?;
+            assert_completed(&seen, run, "independent provider complete");
+            server.stop().await?;
+
+            let records = inputs.records()?;
+            let steps = requests(&records, "provider.step");
+            assert_eq!(steps.len(), 1);
+            let mut names = steps[0]["request"]["params"]["tools"]
+                .as_array()
+                .ok_or("tools must be an array")?
+                .iter()
+                .map(|tool| tool["name"].as_str().ok_or("missing tool name"))
+                .collect::<Result<Vec<_>, _>>()?;
+            names.sort_unstable();
+            assert_eq!(names, expected, "{args:?}");
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn independent_provider_normalizes_context_and_is_launched_by_server() -> TestResult {
     bounded(async {
         let inputs = Inputs::new().await?;

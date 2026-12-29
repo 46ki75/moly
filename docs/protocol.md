@@ -108,7 +108,10 @@ hosted model tool and creates no canonical conversation events.
 `tools.register` replaces that connection's registrations for one session. Each
 tool has `name`, `description`, `input_schema`. The names of enabled local tools
 are reserved: `read_file` with the local executor, plus `list_directory`,
-`search_text` and `read_lines` only in discovery mode. Registration during an active run
+`search_text` and `read_lines` only in discovery mode. With no local executor
+there are no local reservations. The [standalone profile](../README.md#standalone-tool-profiles)
+is a startup choice, not a wire setting or a restriction on Client tools.
+Registration during an active run
 returns `run_busy` without changing the registered set. A successful registration
 returns a fresh `executor_id` shared by that set, not a stable connection ID.
 An empty set unregisters the tools. A tool callback may issue ordinary commands
@@ -224,7 +227,7 @@ wire shapes, successful outputs, or protocol versions.
 
 ### Workspace discovery
 
-The Agent Server's opt-in `--discover` mode enables three more read-only tools
+The Agent Server's opt-in `--discover` (or `--tools read-only`) mode enables three more read-only tools
 and narrows `read_file` for all sessions. The same path policy applies throughout.
 `read_file` and `list_directory` take exactly one `path` string. Use `.` for
 the workspace root, otherwise a relative path of up to 1,024 UTF-8 bytes and
