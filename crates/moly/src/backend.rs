@@ -62,11 +62,15 @@ impl Backend {
         let config = ResolvedConfig {
             provider: resolved.config,
             workspace: std::env::current_dir()?.to_string_lossy().into_owned(),
-            secret_ref: resolved.credential_scope.then(|| "cli-provider".into()),
+            secret_ref: resolved.secret_ref,
         };
         rpc(self.client.validate_config(&config)).await?;
         if let Some(secret) = resolved.credential {
-            rpc(self.client.put_secret("cli-provider", &secret)).await?;
+            let slot = config
+                .secret_ref
+                .as_deref()
+                .ok_or(Error::InvalidConfig("missing credential scope"))?;
+            rpc(self.client.put_secret(slot, &secret)).await?;
         }
         let snapshot = rpc(self.client.apply_config(current.revision, config)).await?;
         self.auth_state = resolved.auth_state;
@@ -175,7 +179,7 @@ impl Drop for Backend {
 pub(crate) struct ResolvedProvider {
     pub(crate) config: ProviderConfig,
     pub(crate) credential: Option<String>,
-    pub(crate) credential_scope: bool,
+    pub(crate) secret_ref: Option<String>,
     pub(crate) auth_state: Option<AuthState>,
 }
 
@@ -192,9 +196,19 @@ pub(crate) fn resolve_provider() -> Result<ResolvedProvider, Error> {
     } else {
         optional_env("MOLY_API_KEY")?
     };
+    let config = provider_config(&profile, auth_state.as_ref())?;
+    // A configured Server ignores later CLI settings. Reject unusable gateway
+    // input before publishing a binding that another CLI cannot repair.
+    if profile == "openai-x-api-key"
+        && credential
+            .as_deref()
+            .is_none_or(|key| key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_graphic()))
+    {
+        return Err(Error::InvalidGatewayKey);
+    }
     Ok(ResolvedProvider {
-        config: provider_config(&profile, auth_state.as_ref())?,
-        credential_scope: secret_reference(&profile, credential.is_some()).is_some(),
+        config,
+        secret_ref: secret_reference(&profile, credential.is_some()),
         credential,
         auth_state,
     })
@@ -211,7 +225,13 @@ fn optional_env(name: &'static str) -> Result<Option<String>, Error> {
 }
 
 fn secret_reference(profile: &str, api_key: bool) -> Option<String> {
-    (profile == "openai-codex" || api_key).then(|| "cli-provider".into())
+    if profile == "openai-codex" {
+        // Login starts with an empty slot; reattachment recognizes this name.
+        return Some("cli-provider".into());
+    }
+    // secret.put precedes config.apply. A losing CAS must not overwrite the
+    // winner's key, even if both Clients selected the same gateway profile.
+    api_key.then(|| format!("cli-api-key-{}", protocol::ConnectionId::new()))
 }
 fn matches_profile(config: &ResolvedConfig, intended: &ProviderConfig) -> bool {
     if let (Some(current), Some(saved)) = (
@@ -303,19 +323,28 @@ fn provider_options(
     endpoint: Option<String>,
     model: Option<String>,
 ) -> Result<serde_json::Value, Error> {
-    let (default_endpoint, default_model) = match profile {
-        "openai" => ("https://api.openai.com/v1/chat/completions", "gpt-4.1-mini"),
+    let (endpoint, model) = match profile {
+        "openai" => (
+            endpoint.unwrap_or_else(|| "https://api.openai.com/v1/chat/completions".into()),
+            model.unwrap_or_else(|| "gpt-4.1-mini".into()),
+        ),
+        // A gateway key must never be sent to a built-in default endpoint.
+        "openai-x-api-key" => (
+            endpoint.ok_or(Error::InvalidConfig(
+                "MOLY_MODEL_ENDPOINT is required for openai-x-api-key",
+            ))?,
+            model.ok_or(Error::InvalidConfig(
+                "MOLY_MODEL is required for openai-x-api-key",
+            ))?,
+        ),
         "opencode-go" => (
-            "https://opencode.ai/zen/go/v1/chat/completions",
-            "kimi-k2.6",
+            endpoint.unwrap_or_else(|| "https://opencode.ai/zen/go/v1/chat/completions".into()),
+            model.unwrap_or_else(|| "kimi-k2.6".into()),
         ),
         _ => return Err(Error::ProviderProfile),
     };
-    let mut options = serde_json::json!({
-        "model_endpoint": endpoint.unwrap_or_else(|| default_endpoint.into()),
-        "model": model.unwrap_or_else(|| default_model.into()),
-    });
-    if profile == "opencode-go" {
+    let mut options = serde_json::json!({"model_endpoint": endpoint, "model": model});
+    if profile != "openai" {
         options["profile"] = serde_json::json!(profile);
     }
     Ok(options)
@@ -337,6 +366,8 @@ pub(crate) async fn spawn_server() -> Result<String, Error> {
     let mut command = tokio::process::Command::new(binary);
     command
         .args(["--endpoint", &endpoint])
+        // The unmanaged Server outlives this CLI. Supply keys only by secret.put.
+        .env_remove("MOLY_API_KEY")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
@@ -478,6 +509,20 @@ mod tests {
                 "profile": "opencode-go", "model_endpoint": "https://opencode.ai/zen/go/v1/chat/completions", "model": "kimi-k2.6"
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn x_api_key_profile_requires_an_explicit_gateway_and_model() -> Result<(), Error> {
+        let profile = "openai-x-api-key";
+        let url = "https://example.invalid/custom/v1/chat/completions";
+        assert_eq!(
+            provider_options(profile, Some(url.into()), Some("test-model".into()))?,
+            json!({"profile":profile, "model_endpoint":url, "model":"test-model"})
+        );
+        assert!(provider_options(profile, None, Some("test-model".into())).is_err());
+        assert!(provider_options(profile, Some(url.into()), None).is_err());
+        assert_eq!(provider_binary(profile), "moly-provider-openai");
         Ok(())
     }
 

@@ -416,6 +416,15 @@ def run_scenario(binary, scenario):
                         assert "MOLY_API_KEY" not in record["environment"]
                         assert record["environment"]["RUST_LOG"] == "off"
                 assert not any(Path(directory).glob("server*"))
+            elif scenario == "gateway":
+                cli = start(profile="openai-x-api-key")
+                step = turn(cli, fixture, "first")
+                assert step["options"]["profile"] == "openai-x-api-key"
+                assert step["options"]["model_endpoint"] == fixture.endpoint
+                assert step["credential"] == "fixture-api-key"
+                assert "fixture-api-key" not in json.dumps(step["options"])
+                assert not step["tools"]
+                cli.finish()
             elif scenario == "history":
                 cli = start(profile="opencode-go")
                 first = turn(cli, fixture, "//help")

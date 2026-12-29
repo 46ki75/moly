@@ -1,4 +1,6 @@
 use super::*;
+#[path = "../../../../conformance/support/chat_headers.rs"]
+mod chat_headers;
 use moly_protocol::model::{CallKind, InferenceContext};
 use moly_protocol::{ModelCallId, RunId, SessionId, ToolDefinition};
 use std::error::Error;
@@ -245,13 +247,18 @@ async fn opencode_go_headers_use_conversation_identity_not_run_or_process() -> T
             env!("CARGO_PKG_VERSION")
         )));
         assert!(headers.contains("authorization: bearer go-test-key\r\n"));
+        assert!(!headers.contains("x-api-key:"));
     }
     Ok(())
 }
 
 #[test]
-fn opencode_go_profile_is_explicit_and_unknown_profiles_are_rejected() -> TestResult {
-    for profile in [json!("openai"), json!("opencode-go")] {
+fn profiles_are_explicit_and_unknown_profiles_are_rejected() -> TestResult {
+    for profile in [
+        json!("openai"),
+        json!("opencode-go"),
+        json!("openai-x-api-key"),
+    ] {
         validate(
             json!({"profile": profile, "model_endpoint": "https://example.invalid/chat/completions", "model": "test"}),
         )?;
@@ -275,6 +282,7 @@ async fn non_string_profiles_are_rejected_by_validation_and_inference() -> TestR
         json!([]),
         json!({"openai": null}),
         json!({"opencode-go": null}),
+        json!({"openai-x-api-key": null}),
     ] {
         let mut input = request("http://127.0.0.1:1/".into());
         input.options["profile"] = profile;
@@ -295,6 +303,50 @@ async fn opencode_go_requires_a_credential_before_http() -> TestResult {
         error_code(HttpProvider::new()?.step(input).await)?,
         "invalid_secret"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn x_api_key_profile_rejects_missing_or_invalid_credentials_before_http() -> TestResult {
+    let provider = HttpProvider::new()?;
+    for secret in [
+        None,
+        Some(""),
+        Some("bad key"),
+        Some("injected\r\nheader: value"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut input = request(format!("http://{}/", listener.local_addr()?));
+        input.options["profile"] = json!("openai-x-api-key");
+        input.credential = secret.map(str::to_owned);
+        tokio::select! {
+            biased;
+            _ = listener.accept() => return Err("HTTP attempted with invalid credential".into()),
+            result = provider.step(input) => assert_eq!(error_code(result)?, "invalid_secret"),
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn x_api_key_rejection_does_not_send_bearer_or_echo_the_key() -> TestResult {
+    let sentinel = "Gateway-Key-Fixture";
+    let (endpoint, captured) =
+        mock_http("403 Forbidden", sentinel.as_bytes().to_vec(), false, "").await?;
+    let mut input = request(endpoint);
+    input.options["profile"] = json!("openai-x-api-key");
+    input.credential = Some(sentinel.into());
+    let error = HttpProvider::new()?
+        .step(input)
+        .await
+        .err()
+        .ok_or("expected rejection")?;
+    assert_eq!(error.code, "provider_error");
+    assert!(!serde_json::to_string(&error)?.contains(sentinel));
+    let request = captured.await??;
+    assert_eq!(request.headers.matches(sentinel).count(), 1);
+    chat_headers::assert_gateway_auth(&request.headers, sentinel);
+    assert!(!request.body.to_string().contains(sentinel));
     Ok(())
 }
 
@@ -435,6 +487,7 @@ async fn host_tools_and_bearer_auth_are_explicit() -> TestResult {
             .to_ascii_lowercase()
             .contains("authorization: bearer test-credential\r\n")
     );
+    assert!(!request.headers.to_ascii_lowercase().contains("x-api-key:"));
     assert_eq!(
         request.body["tools"],
         json!([{
@@ -469,7 +522,7 @@ async fn errors_do_not_echo_provider_body_or_endpoint() -> TestResult {
 
 #[tokio::test]
 async fn redirects_are_not_followed() -> TestResult {
-    for profile in ["openai", "opencode-go"] {
+    for profile in ["openai", "opencode-go", "openai-x-api-key"] {
         let target = TcpListener::bind("127.0.0.1:0").await?;
         let location = format!("Location: http://{}/other\r\n", target.local_addr()?);
         let (endpoint, task) =

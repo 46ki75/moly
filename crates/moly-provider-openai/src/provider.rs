@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use moly_protocol::ProtocolError;
 use moly_protocol::model::{HostToolCall, ModelMessage, ModelRequest, ModelStep, ProviderMetadata};
-use reqwest::header::{AUTHORIZATION, HeaderValue, USER_AGENT};
+use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue, USER_AGENT};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -18,6 +18,7 @@ const MESSAGE_FORMAT: &str = "openai.chat_completion.message.v1";
 enum Profile {
     #[default]
     Openai,
+    OpenaiXApiKey,
     OpencodeGo,
 }
 
@@ -60,7 +61,7 @@ impl Options {
 fn invalid_config() -> ProtocolError {
     ProtocolError::new(
         "invalid_config",
-        "Expected an HTTP(S) endpoint without credentials or fragments, a model name of at most 256 bytes, and profile openai or opencode-go",
+        "Expected an HTTP(S) endpoint without credentials or fragments, a model name of at most 256 bytes, and profile openai, openai-x-api-key, or opencode-go",
     )
 }
 
@@ -142,13 +143,13 @@ impl HttpProvider {
             );
         }
         let mut request = self.client.post(endpoint).json(&body);
+        if options.profile != Profile::Openai && input.credential.is_none() {
+            return Err(ProtocolError::new(
+                "invalid_secret",
+                "Selected profile requires a model credential",
+            ));
+        }
         if options.profile == Profile::OpencodeGo {
-            if input.credential.is_none() {
-                return Err(ProtocolError::new(
-                    "invalid_secret",
-                    "OpenCode Go requires a model credential",
-                ));
-            }
             // Go routes/caches by conversation, not run, HTTP client, or process.
             // https://opencode.ai/docs/go#where-can-i-use-it
             request = request
@@ -159,13 +160,19 @@ impl HttpProvider {
             if secret.is_empty() || secret.bytes().any(|byte| !matches!(byte, 0x21..=0x7e)) {
                 return Err(ProtocolError::new(
                     "invalid_secret",
-                    "Model credential cannot be used for bearer authentication",
+                    "Model credential cannot be used for HTTP authentication",
                 ));
             }
-            let mut authorization = HeaderValue::from_str(&format!("Bearer {secret}"))
+            let (name, value) = match options.profile {
+                Profile::OpenaiXApiKey => (HeaderName::from_static("x-api-key"), secret),
+                Profile::Openai | Profile::OpencodeGo => {
+                    (AUTHORIZATION, format!("Bearer {secret}"))
+                }
+            };
+            let mut credential = HeaderValue::from_str(&value)
                 .map_err(|_| ProtocolError::new("invalid_secret", "Invalid model credential"))?;
-            authorization.set_sensitive(true);
-            request = request.header(AUTHORIZATION, authorization);
+            credential.set_sensitive(true);
+            request = request.header(name, credential);
         }
 
         let mut response = request.send().await.map_err(redact_http_error)?;

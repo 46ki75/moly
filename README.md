@@ -42,7 +42,7 @@ terminology aliases Agent Server.
 - `moly-server`: standalone Agent Server; agentic-loop Core, credential authority,
   MPP host adapter, executors, and Agent Server transport are private modules.
 - `moly-provider-openai`: replaceable STDIO Provider executable; owns Chat Completions
-  HTTP encoding and bearer authentication, with no Agent Server implementation dependency.
+  HTTP encoding and Bearer or X-API-Key authentication, with no Agent Server implementation dependency.
 - `moly-provider-openai-codex`: independent ChatGPT OAuth/Responses Provider;
   authentication interactions use generic MPP host services, never the Client terminal.
 - `moly-protocol`: shared Component/history schemas and pure validation; no transport
@@ -102,6 +102,32 @@ continuity. `/new` resets conversation/SessionId, not login. Credentials live on
 in CLI memory and vanish at exit; only nonsecret host identity/registration persists
 under the same Unix owner-only permission and conflict-protection policy.
 See [verification results and limits](docs/verification.md) for the hermetic checks.
+
+### Chat Completions gateways using X-API-Key
+
+The default `openai` profile sends `MOLY_API_KEY` as a Bearer token. If your
+gateway requires `X-API-Key` instead, select the dedicated profile:
+
+```sh
+export MOLY_PROVIDER=openai-x-api-key
+export MOLY_MODEL_ENDPOINT=https://gateway.example/v1/chat/completions
+export MOLY_MODEL="<gateway-model>"
+# Supply the raw MOLY_API_KEY securely; do not add a Bearer prefix.
+./target/debug/moly
+```
+
+Supply the full endpoint, model and a nonempty key of visible ASCII characters
+without spaces. The CLI checks the key's format before configuring a fresh
+Agent Server; it cannot verify gateway acceptance until inference. Use HTTPS
+for remote gateways. The same profile works with `--direct`. An already
+configured Server keeps its own settings. Moly sends only the selected
+authentication header and does not retry a rejected request with another scheme.
+
+Keep credentials outside the workspace. In normal mode the CLI uses its current
+directory as the initial workspace. The bundled `read_file` tool can read even
+Git-ignored files such as `.env` there and send their contents to the model.
+For a model-only check with mise-loaded settings, use
+`mise exec -- ./target/debug/moly --direct` (no tools).
 
 ### OpenCode Go
 
