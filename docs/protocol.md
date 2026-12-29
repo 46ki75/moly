@@ -106,8 +106,8 @@ hosted model tool and creates no canonical conversation events.
 
 `tools.register` replaces that connection's registrations for one session. Each
 tool has `name`, `description`, `input_schema`. The names of enabled local tools
-are reserved: `read_file` with the local executor and `list_directory` only
-in discovery mode. Registration during an active run
+are reserved: `read_file` with the local executor, plus `list_directory`,
+`search_text` and `read_lines` only in discovery mode. Registration during an active run
 returns `run_busy` without changing the registered set. A successful registration
 returns a fresh `executor_id` shared by that set, not a stable connection ID.
 An empty set unregisters the tools. A tool callback may issue ordinary commands
@@ -170,8 +170,9 @@ wire shapes, successful outputs, or protocol versions.
 
 ### Workspace discovery
 
-The Agent Server's opt-in `--discover` mode adds `list_directory` and narrows
-`read_file` for all sessions. Both take exactly one `path` string. Use `.` for
+The Agent Server's opt-in `--discover` mode enables three more read-only tools
+and narrows `read_file` for all sessions. The same path policy applies throughout.
+`read_file` and `list_directory` take exactly one `path` string. Use `.` for
 the workspace root, otherwise a relative path of up to 1,024 UTF-8 bytes and
 32 nonempty components separated by `/`. No absolute paths or dot segments.
 `read_file` retains its 64 KiB content limit. Listing a file returns
@@ -191,7 +192,7 @@ that omits entries, a non-UTF-8 name or unavailable entry metadata sets
 `truncated: true`. Such results cannot establish absence. Directory I/O errors
 may instead produce a sanitized tool failure. There is no pagination.
 
-Only regular files and directories are visible. Both tools exclude symbolic
+Only regular files and directories are visible. All local tools exclude symbolic
 links and components beginning with a dot, containing a control character,
 backslash or colon, matching `target`, `node_modules`, `credentials`,
 `credentials.json`, `id_rsa`, `id_ed25519`, or ending in `.pem`, `.key`,
@@ -200,6 +201,40 @@ reparse points, tildes and trailing dots/spaces. Exclusions do not count as
 truncation. This is a name filter, not Git ignore processing, a secret scanner
 or a sandbox. Use a trusted, stable workspace: hard links, mounts, filesystem
 aliases and concurrent mutation can defeat name-based assumptions.
+
+#### Locating and reading lines
+
+`search_text` takes exactly `paths` (1–16 distinct path strings, in order)
+and `query` (a case-sensitive literal of 1–256 UTF-8 bytes without CR, LF or
+NUL). It does not expand directories, normalize text or use regular expressions.
+It returns groups in input order, omitting files without hits. Each matching
+line appears once, even for repeated hits:
+
+```json
+{"matches":[{"path":"src/lib.rs","lines":[17,26]}],"truncated":false}
+```
+
+At most 64 line numbers and 16 KiB of compact JSON are returned. If a hit
+is omitted, `truncated` is true and further files need not be examined.
+A read failure during the scan returns an error instead of partial matches.
+Only a complete search can establish absence, and only within the named files.
+
+`read_lines` takes exactly `path`, `start_line` (positive integer) and
+`count` (1–200). Line numbers in both tools start at 1. LF separates lines;
+a window preserves original terminators, including CRLF, without adding a
+line after a final LF. For example:
+
+```json
+{"content":"fn main() {}\n","start_line":17,"next_line":18}
+```
+
+`next_line` is the first unread line, or null at EOF. Starting after the
+last line returns empty content and null. Only whole lines fit in the
+16 KiB compact JSON budget (96 bytes reserved for the envelope). If even
+the first requested line cannot fit, the result is `tool_result_too_large`.
+
+Both tools validate the **whole file** as UTF-8 within 64 KiB, even for a
+single hit or line. They do not bind a file version between calls.
 
 ## Canonical events and ordering
 
