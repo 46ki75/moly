@@ -9,6 +9,9 @@ use std::{
 };
 use tokio::io::{AsyncWrite, DuplexStream, WriteHalf};
 
+#[path = "admission.rs"]
+mod admission;
+
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 
 // Keep the first reverse frame pending without accepting a single byte.

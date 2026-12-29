@@ -118,6 +118,22 @@ impl ProviderClient {
         .await
     }
 
+    /// Check launch-command syntax and the exact outgoing MPP frame without I/O.
+    ///
+    /// As in [`Self::step`], config options and the supplied credential (or
+    /// null) replace the request's duplicate fields. Does not inspect a stored
+    /// credential, launch a child, validate Provider-specific options, or reserve
+    /// capacity. Changed inputs, including a rotated credential, can change the
+    /// outcome. Oversized frames return `provider_request_too_large`.
+    pub fn check_step(
+        &self,
+        config: &ProviderConfig,
+        request: ModelRequest,
+        credential: Option<&str>,
+    ) -> Result<(), ProtocolError> {
+        encode_step(config, request, credential).map(|_| ())
+    }
+
     /// One model step with a 65-second total deadline, including startup.
     ///
     /// `config.options` and the selected slot replace duplicate request values.
@@ -133,17 +149,12 @@ impl ProviderClient {
     pub async fn step(
         &self,
         config: &ProviderConfig,
-        mut request: ModelRequest,
+        request: ModelRequest,
         credential: Option<&mut Option<String>>,
     ) -> Result<ModelStep, ProtocolError> {
         bounded(STEP_TIMEOUT, async {
-            validate_command(&config.command)?;
-            request.options = config.options.clone();
-            request.credential = credential.as_deref().cloned().flatten();
-            let params = serde_json::to_value(&request).map_err(|_| protocol_error())?;
-            let tools = std::mem::take(&mut request.tools);
-            drop(request);
-            let frame = EncodedRequest::new(2, "provider.step", params)?;
+            let selected = credential.as_deref().and_then(Option::as_deref);
+            let (frame, tools) = encode_step(config, request, selected)?;
             let mut process = Process::spawn(&config.command).await?;
             let result = process
                 .send(
@@ -161,6 +172,20 @@ impl ProviderClient {
         })
         .await
     }
+}
+
+fn encode_step(
+    config: &ProviderConfig,
+    mut request: ModelRequest,
+    credential: Option<&str>,
+) -> Result<(EncodedRequest, Vec<ToolDefinition>), ProtocolError> {
+    validate_command(&config.command)?;
+    request.options = config.options.clone();
+    request.credential = credential.map(str::to_owned);
+    let params = serde_json::to_value(&request).map_err(|_| protocol_error())?;
+    let tools = std::mem::take(&mut request.tools);
+    drop(request);
+    Ok((EncodedRequest::new(2, "provider.step", params)?, tools))
 }
 
 async fn bounded<T>(
@@ -418,7 +443,7 @@ impl Host<'_> {
                 if replace
                     .credential
                     .as_ref()
-                    .is_some_and(|value| value.len() > 64 * 1024)
+                    .is_some_and(|value| value.len() > moly_protocol::MAX_CREDENTIAL_BYTES)
                 {
                     return Err(ProtocolError::new(
                         "invalid_params",

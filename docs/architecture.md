@@ -212,6 +212,21 @@ request queue and skips work observed canceled before the first write. It
 or revoke an already dispatched callback. Connection closure aborts callbacks;
 run cancellation rejects their late results.
 
+**Mutation admission is not deployed.** The
+[Server admission experiment](../conformance/protocol/admission.rs) assigns
+synthetic result bounds and effect classes to confirmed registrations. It
+refuses an entire batch containing a simulated mutation unless it can reserve
+a model step and fit all maximum-size correlated outputs in the next MPP
+frame. It uses the SDK's offline `check_step` and reserves up to six escaped
+JSON bytes per credential byte plus quotes when a slot is selected. This
+permits rotation without holding a slot across callbacks. It guarantees
+neither successful inference nor the behavior of an untrusted executor.
+
+Agent Server v3 does not carry those contracts. Existing callbacks can still
+execute before a continuation fails, including on the final step. Do not
+infer effect class, output size or approval from a tool name, schema or model
+argument. The experiment does not enable edits or command execution.
+
 Known local tool execution failures are typed in the executor and returned as
 sanitized `output.error` data with the original lease. Core commits the result,
 retains the Provider call ID, finishes the accepted tool batch, and resumes inference

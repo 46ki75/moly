@@ -269,7 +269,10 @@ impl Server {
                     value: String,
                 }
                 let put: Put = decode(params)?;
-                if put.key.is_empty() || put.key.len() > 128 || put.value.len() > 64 * 1024 {
+                if put.key.is_empty()
+                    || put.key.len() > 128
+                    || put.value.len() > MAX_CREDENTIAL_BYTES
+                {
                     return Err(error("invalid_params", "invalid secret size or key"));
                 }
                 self.0.secrets.insert(put.key, put.value).await;

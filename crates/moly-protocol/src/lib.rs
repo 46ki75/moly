@@ -15,6 +15,8 @@ pub const VERSION: u16 = 1;
 pub const SERVER_VERSION: u16 = 3;
 /// Maximum JSON payload bytes, excluding its terminating LF.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// Maximum UTF-8 bytes accepted by Agent Server secret.put and MPP host.credential.replace.
+pub const MAX_CREDENTIAL_BYTES: usize = 64 * 1024;
 
 macro_rules! identity {
     ($name:ident, $doc:literal) => {
