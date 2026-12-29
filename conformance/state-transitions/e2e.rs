@@ -1071,3 +1071,6 @@ async fn initialization_gates_commands_and_unknown_methods_are_correlated_errors
     })
     .await
 }
+
+#[path = "proposal.rs"]
+mod proposal;
