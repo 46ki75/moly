@@ -17,6 +17,8 @@ mod guarded;
 mod pressure;
 #[path = "../support/provider_process.rs"]
 mod provider_process;
+#[path = "routing.rs"]
+mod routing;
 use std::{error::Error, future::Future, io, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use tokio::{
