@@ -64,9 +64,11 @@ impl From<transport::Error> for Error {
 }
 type ToolFuture<T> = Pin<Box<dyn Future<Output = Result<T, ProtocolError>> + Send>>;
 type Handler = Arc<Callback>;
+type PrepareHandler =
+    dyn Fn(ToolExecute, bool) -> ToolFuture<Preparation<PreparedCall>> + Send + Sync;
 enum Callback {
     Direct(Box<dyn Fn(Value) -> ToolFuture<Value> + Send + Sync>),
-    Prepared(Box<dyn Fn(ToolExecute, bool) -> ToolFuture<PreparedCall> + Send + Sync>),
+    Prepared(Box<PrepareHandler>),
 }
 
 // Only the dispatch future owns this continuation. The hook gets data, never
@@ -253,6 +255,14 @@ impl Tool {
         }
     }
 }
+/// Outcome of effect-free preparation for [`GuardedTool::try_prepared`].
+pub enum Preparation<P> {
+    /// An operation ready for review and possible execution.
+    Ready(P),
+    /// Recoverable tool output. Supply sanitized JSON within the registered bound.
+    Rejected(Value),
+}
+
 /// A Client-owned tool with an effect declaration and an output byte bound.
 /// Register through [guarded registration](Client::register_guarded_tools)
 /// or its [approval variant](Client::register_guarded_tools_with_approval).
@@ -291,6 +301,7 @@ impl GuardedTool {
     /// before acting. The SDK checks registration, not that state. Denial, faults
     /// or abandonment drop unconsumed state; do not execute on drop. As with
     /// [`Tool::new`], a `ProtocolError` fails the RPC and there is no retry.
+    /// Use [`Self::try_prepared`] for recoverable preparation failures.
     pub fn prepared<P, F, Fut, V, E, Run>(
         registration: ToolRegistration,
         prepare: F,
@@ -305,17 +316,51 @@ impl GuardedTool {
         E: Fn(P, ToolLease) -> Run + Send + Sync + 'static,
         Run: Future<Output = Result<Value, ProtocolError>> + Send + 'static,
     {
+        Self::try_prepared(
+            registration,
+            move |request| {
+                let pending = prepare(request);
+                async move { pending.await.map(Preparation::Ready) }
+            },
+            preview,
+            execute,
+        )
+    }
+
+    /// Like [`Self::prepared`], but preparation can reject a correctable request.
+    ///
+    /// After rechecking registration, the SDK returns [`Preparation::Rejected`]
+    /// as ordinary tool output with the original lease, without calling `preview`,
+    /// approval, or `execute`. The Server enforces the same output bound.
+    /// `Err(ProtocolError)` still fails the RPC and terminates the run.
+    pub fn try_prepared<P, F, Fut, V, E, Run>(
+        registration: ToolRegistration,
+        prepare: F,
+        preview: V,
+        execute: E,
+    ) -> Self
+    where
+        P: Send + 'static,
+        F: Fn(ToolExecute) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Preparation<P>, ProtocolError>> + Send + 'static,
+        V: Fn(&P) -> Value + Send + Sync + 'static,
+        E: Fn(P, ToolLease) -> Run + Send + Sync + 'static,
+        Run: Future<Output = Result<Value, ProtocolError>> + Send + 'static,
+    {
         let callbacks = Arc::new((preview, execute));
-        let prepare = move |request, review: bool| -> ToolFuture<PreparedCall> {
+        let prepare = move |request, review: bool| -> ToolFuture<Preparation<PreparedCall>> {
             let pending = prepare(request);
             let callbacks = callbacks.clone();
             Box::pin(async move {
-                let state = pending.await?;
+                let state = match pending.await? {
+                    Preparation::Ready(state) => state,
+                    Preparation::Rejected(output) => return Ok(Preparation::Rejected(output)),
+                };
                 let (preview, _) = &*callbacks;
-                Ok(PreparedCall {
+                Ok(Preparation::Ready(PreparedCall {
                     preview: review.then(|| preview(&state)),
                     execute: Box::new(move |lease| Box::pin((callbacks.1)(state, lease))),
-                })
+                }))
             })
         };
         Self {
@@ -741,9 +786,10 @@ impl Client {
     /// Like [`Client::register_guarded_tools`], with the same per-call policy as
     /// [`Client::register_tools_with_approval`]. Never falls back to ordinary tools.
     ///
-    /// The hook receives the assignment and an isolated preview for
-    /// [`GuardedTool::prepared`], or `None` for [`GuardedTool::new`]. Treat both
-    /// as sensitive and untrusted. Only [`ToolApproval::Allow`] permits execution.
+    /// The hook receives the assignment and an isolated preview for prepared
+    /// operations, or `None` for [`GuardedTool::new`]. Rejected preparations skip
+    /// the hook. Treat inputs as sensitive and untrusted. Only [`ToolApproval::Allow`]
+    /// permits execution.
     /// Every output bound must fit the denial result, otherwise registration
     /// fails locally with [`Error::DenialTooLarge`] and the old set stays active.
     pub async fn register_guarded_tools_with_approval<F, Fut>(
@@ -961,11 +1007,14 @@ async fn execute(
             // from the same confirmed registration only when ready to review.
             let review = approval.is_some();
             drop(approval);
-            let call = prepare(request.clone(), review).await?;
+            let preparation = prepare(request.clone(), review).await?;
             let policy = recheck().await?;
-            match decide(policy, call.preview).await? {
-                ToolApproval::Allow => (call.execute)(request.lease.clone()).await?,
-                ToolApproval::Deny => denial(),
+            match preparation {
+                Preparation::Rejected(output) => output,
+                Preparation::Ready(call) => match decide(policy, call.preview).await? {
+                    ToolApproval::Allow => (call.execute)(request.lease.clone()).await?,
+                    ToolApproval::Deny => denial(),
+                },
             }
         }
     };

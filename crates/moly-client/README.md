@@ -9,8 +9,9 @@ Rust API yet. Wire compatibility is a separate contract.
 
 Contributors must read [CONTRIBUTING.md](../../CONTRIBUTING.md) before making changes.
 
-The public surface is `Client`, `Events`, `Tool`, `GuardedTool`, `ToolApproval`, `Interaction`, `Error`, and the
-`protocol` schema re-export. JSONL framing, correlation, IPC types, and dispatch tasks stay private.
+The public surface is `Client`, `Events`, `Tool`, `GuardedTool`, `Preparation`,
+`ToolApproval`, `Interaction`, `Error`, and the `protocol` schema re-export.
+JSONL framing, correlation, IPC types, and dispatch tasks stay private.
 The SDK never imports Agent Server code, launches processes, discovers configuration,
 connects directly to Providers, installs tracing subscribers, or owns authoritative
 state or an agentic loop. The Agent Server owns that loop. Session Store access
@@ -383,6 +384,12 @@ a hook, derive a local preview from a shared borrow. The hook can return
 a decision, not a replacement. The SDK waits for pending registration
 changes and rechecks the session, executor and callback after preparation
 and again after review. Only then can execution consume the original value.
+
+Use `GuardedTool::try_prepared` when the model can correct a request. Return
+`Ok(Preparation::Ready(operation))` to proceed as above. For a known failure,
+return `Ok(Preparation::Rejected(output))` with sanitized JSON within the tool's
+bound. After the registration check, the SDK returns that output with the original
+lease without preview, approval, or execution. `Err(ProtocolError)` remains fatal.
 
 ```no_run
 use moly_client::{

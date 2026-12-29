@@ -42,7 +42,8 @@ These use harmless callbacks, not file mutation or live inference.
 [Approval lifetime tests](../conformance/protocol/prepared.rs) check denial
 capacity, pending replacements and abandonment. [Prepared invocation tests](../conformance/state-transitions/approval.rs)
 overlap identical snapshots across cancellation and check the origin of the
-consumed preparation, not just the number of markers. The Executor rechecks
+consumed preparation, not just the number of markers. They also exercise
+recoverable rejection, model correction and oversized rejection output. The Executor rechecks
 synthetic path, version and bytes. These are not filesystem race tests.
 
 [Interrupted-run tests](../conformance/state-transitions/interrupted.rs)
