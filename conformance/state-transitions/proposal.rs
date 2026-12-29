@@ -3,6 +3,8 @@
 use super::*;
 use serde::Deserialize;
 
+#[path = "approval.rs"]
+mod approval;
 #[path = "verification.rs"]
 mod verification;
 
