@@ -9,7 +9,7 @@ Rust API yet. Wire compatibility is a separate contract.
 
 Contributors must read [CONTRIBUTING.md](../../CONTRIBUTING.md) before making changes.
 
-The public surface is `Client`, `Events`, `Tool`, `Interaction`, `Error`, and the
+The public surface is `Client`, `Events`, `Tool`, `ToolApproval`, `Interaction`, `Error`, and the
 `protocol` schema re-export. JSONL framing, correlation, IPC types, and dispatch tasks stay private.
 The SDK never imports Agent Server code, launches processes, discovers configuration,
 connects directly to Providers, installs tracing subscribers, or owns authoritative
@@ -242,11 +242,44 @@ client.register_tools(session, vec![echo]).await?;
 # }
 ```
 
-Callbacks should not block the Tokio runtime. Prefer weak captures when a callback
-references its own Client; strong captures form an ownership cycle that requires
-explicit `Client::close`. Connection closure aborts callback futures but cannot
-undo side effects. Agent Server run cancellation fences late results and does not
-necessarily abort a remote callback.
+### Optional tool approval
+
+By default, tools registered with `register_tools` run without prompting.
+Use `register_tools_with_approval` instead to check every call in a registration.
+The application can ask the user asynchronously or apply a policy. For example:
+
+```no_run
+use moly_client::{Client, Error, Tool, ToolApproval, protocol::SessionId};
+
+# async fn register(client: &Client, session: SessionId, tools: Vec<Tool>) -> Result<(), Error> {
+client.register_tools_with_approval(session, tools, |call| async move {
+    if call.name == "echo" && call.arguments == serde_json::json!({"text":"hello"}) {
+        Ok(ToolApproval::Allow)
+    } else {
+        Ok(ToolApproval::Deny)
+    }
+}).await?;
+# Ok(())
+# }
+```
+
+The hook receives a copy of `protocol::ToolExecute`. Treat arguments as sensitive
+and untrusted. Only `Allow` runs the callback, with the original arguments.
+`Deny` skips it and returns a sanitized `tool_permission_denied` result with
+the original lease. A hook `Err(ProtocolError)` skips execution and fails the run.
+Replacing the tools replaces the hook; it never gates Agent Server-local tools
+or another Client's tools.
+
+The Agent Server's 60-second reverse request timeout includes approval. A timeout
+or run cancellation does **not** withdraw a pending prompt: a late approval may
+still start the tool. Bound the wait in your application and decline if approval
+is unavailable. Tools must still validate their own inputs and any external
+state, such as the version of a file.
+
+Neither hooks nor tool callbacks should block the Tokio runtime. Prefer weak
+captures when referencing their own Client; strong captures form an ownership
+cycle that requires explicit `Client::close`. Closing the connection aborts
+callback futures but cannot undo side effects.
 
 ## Lifetime, replay, and errors
 

@@ -286,8 +286,8 @@ After the [tooling setup](CONTRIBUTING.md#tooling):
 mise run --silent check
 ```
 
-The current gate passes **298 tests and 6 SDK doctests**, including history-contract,
-MPP, and direct-mode fixtures. These checks do not validate live OAuth or model services.
+The gate includes workspace tests and SDK doctests, with fixtures for hosted tools,
+history, MPP, and direct mode. These checks do not validate live OAuth or model services.
 
 Tests require Python 3 for the independent Provider implementation, in addition to
 the pinned Rust tooling. They use temporary workspaces and local mock HTTP, never

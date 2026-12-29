@@ -1,7 +1,7 @@
 //! Hermetic end-to-end checks through a Server process, local IPC, and gated HTTP inference.
 
 use crate::{
-    client::{Client, Events, Tool},
+    client::{Client, Events, Tool, ToolApproval},
     tests::server_process::ServerProcess,
     transport::{self, Incoming, Peer},
 };
@@ -669,6 +669,97 @@ async fn recoverable_file_errors_remain_bounded_by_the_model_step_limit() -> Tes
         client.close();
         fixture.stop().await
     }).await
+}
+
+#[tokio::test]
+async fn hosted_tool_approval_is_per_call_and_denial_is_a_correlated_result() -> TestResult {
+    bounded(async {
+        let mut fixture = Fixture::new().await?;
+        let (client, mut events) = fixture.client().await?;
+        fixture.configure(&client).await?;
+        let session = client.create_session().await?;
+        client.subscribe(session, 0).await?;
+        let (executed, mut observed) = mpsc::unbounded_channel();
+        let tool = Tool::new(tool_definition(), move |arguments| {
+            executed.send(arguments.clone()).expect("observer open");
+            async move { Ok(arguments) }
+        });
+        let (review, mut reviews) = mpsc::unbounded_channel();
+        let executor = client
+            .register_tools_with_approval(session, vec![tool], move |call| {
+                let (tx, rx) = oneshot::channel();
+                review.send((call, tx)).expect("reviewer open");
+                async move {
+                    rx.await.map_err(|_| {
+                        moly_protocol::ProtocolError::new("unavailable", "Review failed")
+                    })
+                }
+            })
+            .await?;
+
+        let run = client.start_run(session, "Use client_echo".into()).await?;
+        fixture
+            .next_request()
+            .await?
+            .respond(tool_batch_response(&[
+                ("first", "client_echo", json!({"text":"private"})),
+                ("second", "client_echo", json!({"text":"public"})),
+            ]))
+            .await?;
+        for (text, decision) in [
+            ("private", ToolApproval::Deny),
+            ("public", ToolApproval::Allow),
+        ] {
+            let (mut call, reply) = reviews.recv().await.ok_or("missing approval request")?;
+            assert_eq!(call.session_id, session);
+            assert_eq!(call.lease.executor_id, executor);
+            assert_eq!(call.name, "client_echo");
+            assert_eq!(call.arguments, json!({"text":text}));
+            assert!(observed.try_recv().is_err());
+            call.arguments["text"] = json!("changed copy");
+            reply.send(decision).map_err(|_| "approval dropped")?;
+        }
+        let request = fixture.next_request().await?;
+        assert_eq!(observed.try_recv()?, json!({"text":"public"}));
+        assert!(observed.try_recv().is_err());
+        assert_tool_output(
+            &request.body["messages"][2],
+            "first",
+            json!({"error":{
+                "code":"tool_permission_denied", "message":"Tool execution denied"
+            }}),
+        )?;
+        assert_tool_output(
+            &request.body["messages"][3],
+            "second",
+            json!({"text":"public"}),
+        )?;
+        request.respond(final_response("done")).await?;
+        let committed = until_terminal(&mut events, run).await?;
+        assert_tool_leases(&committed, 2);
+        assert!(matches!(
+            committed.last().map(|e| &e.kind),
+            Some(EventKind::RunCompleted { .. })
+        ));
+
+        let run = client
+            .start_run(session, "Reviewer unavailable".into())
+            .await?;
+        fixture
+            .next_request()
+            .await?
+            .respond(tool_response("client_echo", json!({"text":"never"})))
+            .await?;
+        let (_, reply) = reviews.recv().await.ok_or("missing approval request")?;
+        drop(reply);
+        let terminal = until_terminal(&mut events, run).await?;
+        assert!(matches!(&terminal.last().ok_or("missing terminal")?.kind,
+            EventKind::RunFailed { error, .. } if error.code == "executor_lost"));
+        assert!(observed.try_recv().is_err());
+        client.close();
+        fixture.stop().await
+    })
+    .await
 }
 
 #[tokio::test]
