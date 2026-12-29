@@ -788,7 +788,17 @@ async fn hosted_tool_can_make_a_nested_ordinary_request_on_the_same_client() -> 
                 Ok(output)
             }
         });
+        let previous = client
+            .register_tools(
+                session,
+                vec![Tool::new(tool_definition(), |_| async { Ok(Value::Null) })],
+            )
+            .await?;
         let executor = client.register_tools(session, vec![tool]).await?;
+        assert_ne!(
+            previous, executor,
+            "replacing callbacks must retire prior execution authority"
+        );
         let run = client.start_run(session, "Use client_echo".into()).await?;
         let request = fixture.next_request().await?;
         assert_eq!(request.body["tools"][1]["function"]["name"], "client_echo");

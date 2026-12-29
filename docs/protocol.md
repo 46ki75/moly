@@ -100,10 +100,17 @@ hosted model tool and creates no canonical conversation events.
 `tools.register` replaces that connection's registrations for one session. Each
 tool has `name`, `description`, `input_schema`. `read_file` is reserved only when
 the local executor is composed into the Agent Server. Registration during an active run
-returns `run_busy`. A tool callback may issue ordinary commands using the same
-Client; it does not block reverse-response correlation. Leases bind
-ToolRunId, ExecutorId, and generation; the outstanding Agent Server assignment also binds
-arguments/name. Responses with mismatched authority cannot commit tool completion.
+returns `run_busy` without changing the registered set. A successful registration
+returns a fresh `executor_id` shared by that set, not a stable connection ID.
+An empty set unregisters the tools. A tool callback may issue ordinary commands
+using the same Client; it does not block reverse-response correlation.
+
+Leases bind ToolRunId, ExecutorId, and generation; the outstanding Agent Server
+assignment also binds arguments/name. A Client dispatches only against the
+confirmed registration for the session and matching executor. A reverse request
+can arrive before the registration reply: the Agent Server must not wait for
+that callback before replying to registration. Responses with mismatched
+authority cannot commit tool completion.
 
 The bundled Providers support hosted function calls and final text. The separate
 Codex/ChatGPT Provider consumes upstream Responses SSE internally; this does not
