@@ -393,6 +393,9 @@ async fn submit(
     let backend = connect_backend(endpoint, backend).await?;
     let session = backend.session().await?;
     let run = rpc(backend.client.start_run(session, message.into())).await?;
+    // A lease proves assignment, not execution. Even a completed tool can
+    // leave effects behind if a later model step fails.
+    let mut caution = "";
     let mut cancel_requested = false;
     loop {
         tokio::select! {
@@ -414,19 +417,23 @@ async fn submit(
                 let event = event.ok_or(Error::Disconnected)?;
                 if event.session_id != session { continue; }
                 match &event.kind {
+                    EventKind::ToolStarted { run_id, .. } if *run_id == run => {
+                        caution = " Check for tool effects before repeating the action; a tool may still be running.";
+                    }
                     EventKind::AssistantMessage { run_id, text } if *run_id == run => println!("{text}"),
                     EventKind::RunFailed { run_id, error } if *run_id == run => {
                         if error.code == "provider_request_too_large" {
                             eprintln!(
                                 "run failed: {}: Request too large. Your message was accepted. \
-                                 Earlier actions may already have taken effect. Use /new to start a fresh session.",
+                                 Earlier actions may already have taken effect.{caution} \
+                                 Use /new to start a fresh session.",
                                 error.code
                             );
                         } else {
-                            eprintln!("run failed: {error}");
+                            eprintln!("run failed: {error}{caution}");
                         }
                     }
-                    EventKind::RunCancelled { run_id } if *run_id == run => eprintln!("run cancelled"),
+                    EventKind::RunCancelled { run_id } if *run_id == run => eprintln!("run cancelled{caution}"),
                     _ => {},
                 }
                 if event.kind.terminal_run() == Some(run) { return Ok(()); }

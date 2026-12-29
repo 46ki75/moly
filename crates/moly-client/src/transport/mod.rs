@@ -56,7 +56,7 @@ pub async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Optio
         frame.extend_from_slice(&available[..count]);
         reader.consume(count + usize::from(newline.is_some()));
         if newline.is_some() {
-            let value: Value = serde_json::from_slice(&frame)
+            let value = moly_protocol::decode_agent_json(&frame)
                 .map_err(|_| Error::Frame("invalid UTF-8 or JSON"))?;
             if !value.is_object() {
                 return Err(Error::Frame("expected JSON object"));

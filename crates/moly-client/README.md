@@ -9,7 +9,7 @@ Rust API yet. Wire compatibility is a separate contract.
 
 Contributors must read [CONTRIBUTING.md](../../CONTRIBUTING.md) before making changes.
 
-The public surface is `Client`, `Events`, `Tool`, `ToolApproval`, `Interaction`, `Error`, and the
+The public surface is `Client`, `Events`, `Tool`, `GuardedTool`, `ToolApproval`, `Interaction`, `Error`, and the
 `protocol` schema re-export. JSONL framing, correlation, IPC types, and dispatch tasks stay private.
 The SDK never imports Agent Server code, launches processes, discovers configuration,
 connects directly to Providers, installs tracing subscribers, or owns authoritative
@@ -64,6 +64,10 @@ options are opaque to Core. `apply_config` uses the observed revision for CAS.
 change the revision, send credentials, or invoke a model.
 Use `cancel_run(session, run)` for semantic cancellation, not a dropped RPC future.
 `request::<T>` is a typed escape hatch for protocol extensions.
+Sending either registration method through it still requires a session ID
+and uses the same acknowledgment and replacement rules. A successful raw
+registration retires previous callbacks but installs none. Use the typed
+[hosted tool methods](#hosted-tools) to supply callbacks.
 
 ```no_run
 use moly_client::{Client, Error, protocol::ResolvedConfig};
@@ -208,9 +212,12 @@ make ordinary requests through the same Client without blocking correlation.
 While registration is pending, dispatch for that session waits for the reply.
 Rejection leaves the old callbacks in place. A successful replacement retires
 the previous executor ID; a delayed assignment for that ID cannot start the
-replacement. This does not stop a callback already dispatched. Upgrade the Agent
-Server and SDK together: earlier v3 Servers reuse a connection ID, so this SDK
-closes the connection rather than dispatching an ambiguous replacement. Earlier
+replacement. This does not stop a callback already dispatched. The SDK remembers
+one session/executor ID pair per distinct registration until disconnect, including
+unregistrations. Upgrade the Agent Server and SDK together: earlier v3 Servers
+reuse a connection ID. The SDK tolerates that for ordinary unregistration
+and the first ordinary callback set after empty ordinary sets. It closes the
+connection rather than dispatching an ambiguous replacement. Earlier
 Clients do not check the ID before dispatch.
 
 Return known execution failures as `Ok(json!({"error": {"code": ..., "message": ...}}))`
@@ -245,7 +252,9 @@ client.register_tools(session, vec![echo]).await?;
 ### Optional tool approval
 
 By default, tools registered with `register_tools` run without prompting.
-Use `register_tools_with_approval` instead to check every call in a registration.
+Use `register_tools_with_approval` instead to check every call in an ordinary
+registration. This is not guarded registration and provides no continuation
+guarantee. Registering guarded tools replaces the hook; it does not carry over.
 The application can ask the user asynchronously or apply a policy. For example:
 
 ```no_run
@@ -280,6 +289,56 @@ Neither hooks nor tool callbacks should block the Tokio runtime. Prefer weak
 captures when referencing their own Client; strong captures form an ownership
 cycle that requires explicit `Client::close`. Closing the connection aborts
 callback futures but cannot undo side effects.
+
+### Guarded registration
+
+Use `GuardedTool::new` to declare an effect and a result bound. The callback and
+lease contract is the same as for `Tool::new`. This example returns a constant:
+
+```no_run
+use moly_client::{
+    Client, Error, GuardedTool,
+    protocol::{SessionId, ToolDefinition, ToolEffect, ToolRegistration},
+};
+use serde_json::json;
+
+# async fn register(client: &Client, session: SessionId) -> Result<(), Error> {
+let ping = GuardedTool::new(
+    ToolRegistration {
+        definition: ToolDefinition {
+            name: "ping".into(),
+            description: "Return a fixed status".into(),
+            input_schema: json!({"type":"object", "additionalProperties":false}),
+        },
+        effect: ToolEffect::ReadOnly,
+        max_output_bytes: 32,
+    },
+    |_| async { Ok(json!({"status":"ok"})) },
+);
+client.register_guarded_tools(session, vec![ping]).await?;
+# Ok(())
+# }
+```
+
+All registration methods replace the **entire** set for this connection and
+session, not separate namespaces. `tools.register_guarded` requires a correlated
+response object with `guarded: true` and a fresh `executor_id`, even for an empty
+set. An ambiguous success closes the connection. Older v3 Servers can return
+`Error::Remote` with code `unknown_method`; the previous set remains active and
+there is no automatic fallback. **Never offer the same mutation through ordinary
+registration**, including as a compatibility fallback.
+
+`max_output_bytes` is 1 through 1,048,576 bytes of `output` as compact JSON
+**re-encoded by the Agent Server**, including recoverable error outputs. It excludes
+the lease and envelope; the entire frame must still fit the transport limit. The
+Agent Server fails the run with `result_contract` if the output exceeds its bound.
+
+If any call declares `ToolEffect::Mutation`, the Agent Server rejects the whole
+batch before execution if no model step remains, any call lacks a bound (including
+ordinary or local tools), or the next MPP request cannot be sized to fit. Read-only
+batches keep their existing admission behavior. This relies on a trusted Server
+and honest executor declarations. It does not authorize tools, enable an editor,
+guarantee a subsequent model response, or roll back effects on failure.
 
 ## Lifetime, replay, and errors
 

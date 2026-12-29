@@ -15,6 +15,8 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+mod guarded;
+
 #[cfg(test)]
 #[path = "auth_tests.rs"]
 mod auth_tests;
@@ -269,7 +271,10 @@ impl Server {
                     value: String,
                 }
                 let put: Put = decode(params)?;
-                if put.key.is_empty() || put.key.len() > 128 || put.value.len() > 64 * 1024 {
+                if put.key.is_empty()
+                    || put.key.len() > 128
+                    || put.value.len() > MAX_CREDENTIAL_BYTES
+                {
                     return Err(error("invalid_params", "invalid secret size or key"));
                 }
                 self.0.secrets.insert(put.key, put.value).await;
@@ -342,7 +347,12 @@ impl Server {
         }
         if !matches!(
             method,
-            "run.start" | "run.cancel" | "subscribe" | "unsubscribe" | "tools.register"
+            "run.start"
+                | "run.cancel"
+                | "subscribe"
+                | "unsubscribe"
+                | "tools.register"
+                | "tools.register_guarded"
         ) {
             return Err(error("unknown_method", "unknown method"));
         }
@@ -481,15 +491,23 @@ enum Command {
 struct Registered {
     executor_id: ExecutorId,
     definition: ToolDefinition,
+    contract: Option<guarded::Contract>,
     connection: Connection,
+}
+struct Assignment {
+    lease: ToolLease,
+    call_id: String,
+    max_output_bytes: Option<usize>,
 }
 struct Active {
     id: RunId,
     config: ResolvedConfig,
     messages: Vec<ModelMessage>,
     tools: Vec<ToolDefinition>,
+    // Keep the effect of an advertised tool even if it disconnects during inference.
+    guards: HashMap<String, (ExecutorId, guarded::Contract)>,
     pending_tools: VecDeque<HostToolCall>,
-    expected: Option<(ToolLease, String)>,
+    expected: Option<Assignment>,
     steps: usize,
     cancel: CancellationToken,
 }
@@ -603,7 +621,7 @@ impl Session {
                 self.subscribers.remove(&connection.id);
                 Ok(Value::Null)
             }
-            "tools.register" => {
+            "tools.register" | "tools.register_guarded" => {
                 if self.active.is_some() {
                     return Err(error(
                         "run_busy",
@@ -611,12 +629,13 @@ impl Session {
                     ));
                 }
                 self.prune_disconnected_tools();
-                let request: ToolsRegister = decode(params)?;
-                if request.tools.len() > 32 {
+                let guarded = method == "tools.register_guarded";
+                let tools = guarded::registrations(params, guarded)?;
+                if tools.len() > 32 {
                     return Err(error("limit", "too many tools"));
                 }
-                let mut names = std::collections::HashSet::new();
-                for tool in &request.tools {
+                let mut names = HashSet::new();
+                for (tool, _) in &tools {
                     if tool.name.is_empty()
                         || tool.name.len() > 64
                         || !tool
@@ -645,17 +664,22 @@ impl Session {
                 // A delayed assignment for the previous set must not authorize a
                 // different callback that happens to reuse its name and connection.
                 let executor_id = ExecutorId::new();
-                for definition in request.tools {
+                for (definition, contract) in tools {
                     self.registered.insert(
                         definition.name.clone(),
                         Registered {
                             executor_id,
                             definition,
+                            contract,
                             connection: connection.clone(),
                         },
                     );
                 }
-                Ok(json!({"executor_id": executor_id}))
+                if guarded {
+                    Ok(json!({"executor_id": executor_id, "guarded":true}))
+                } else {
+                    Ok(json!({"executor_id": executor_id}))
+                }
             }
             "run.start" => {
                 let request: RunStart = decode(params)?;
@@ -695,11 +719,19 @@ impl Session {
                     .collect();
                 registered.sort_by(|a, b| a.name.cmp(&b.name));
                 tools.extend(registered);
+                let guards = self
+                    .registered
+                    .iter()
+                    .filter_map(|(name, tool)| {
+                        Some((name.clone(), (tool.executor_id, tool.contract?)))
+                    })
+                    .collect();
                 self.active = Some(Active {
                     id,
                     config,
                     messages: self.messages.clone(),
                     tools,
+                    guards,
                     pending_tools: VecDeque::new(),
                     expected: None,
                     steps: 0,
@@ -737,20 +769,13 @@ impl Session {
             return;
         }
         active.steps += 1;
-        let context = InferenceContext {
-            session_id: self.id,
-            run_id: active.id,
-            model_call_id: ModelCallId::new(),
-            call_kind: CallKind::Primary,
-        };
+        let request = active.model_request(self.id);
         let run = active.id;
         let config = active.config.clone();
-        let messages = active.messages.clone();
-        let tools = active.tools.clone();
         let cancel = active.cancel.clone();
         self.commit(EventKind::ModelCallStarted {
             run_id: run,
-            model_call_id: context.model_call_id,
+            model_call_id: request.context.model_call_id,
         });
         let provider = self.provider.clone();
         let secrets = self.secrets.clone();
@@ -765,13 +790,10 @@ impl Session {
                             Some(key) => Some(secrets.acquire(key).await),
                             None => None,
                         };
-                        let credential = match slot.as_ref() {
-                            Some(slot) => Some(slot.as_ref().ok_or_else(|| error("secret_not_found", "Model credential is unavailable"))?.clone()),
-                            None => None,
-                        };
-                        provider.step(&config.provider, ModelRequest {
-                            options: config.provider.options.clone(), credential, context, messages, tools,
-                        }, slot.as_deref_mut()).await
+                        if slot.as_deref().is_some_and(Option::is_none) {
+                            return Err(error("secret_not_found", "Model credential is unavailable"));
+                        }
+                        provider.step(&config.provider, request, slot.as_deref_mut()).await
                     };
                     // Include credential-lease contention in the deadline; a login
                     // on another connection must not leave this model call unbounded.
@@ -820,6 +842,10 @@ impl Session {
                     metadata,
                 });
                 active.pending_tools = calls.into();
+                if let Err(error) = active.admit_batch(self.id, &self.registered, &self.provider) {
+                    self.fail(error);
+                    return;
+                }
                 self.start_tool();
             }
         }
@@ -864,7 +890,14 @@ impl Session {
             name: call.name.clone(),
             arguments: call.arguments,
         };
-        active.expected = Some((lease.clone(), call.id));
+        active.expected = Some(Assignment {
+            lease: lease.clone(),
+            call_id: call.id,
+            max_output_bytes: remote
+                .as_ref()
+                .and_then(|tool| tool.contract)
+                .map(|contract| contract.max_output_bytes),
+        });
         let run = active.id;
         let workspace = active.config.workspace.clone();
         let cancel = active.cancel.clone();
@@ -910,7 +943,12 @@ impl Session {
             .active
             .as_mut()
             .expect("tool completion requires active run");
-        let Some((expected, call_id)) = active.expected.take() else {
+        let Some(Assignment {
+            lease: expected,
+            call_id,
+            max_output_bytes,
+        }) = active.expected.take()
+        else {
             return;
         };
         if lease != expected {
@@ -925,6 +963,15 @@ impl Session {
                 "stale_tool_result",
                 "executor returned mismatched lease",
             )),
+            Ok(result)
+                if max_output_bytes
+                    .is_some_and(|bound| result.output.to_string().len() > bound) =>
+            {
+                self.fail(error(
+                    "result_contract",
+                    "guarded tool exceeded its output bound; outcome uncertain",
+                ))
+            }
             Ok(result) => {
                 let run_id = active.id;
                 active.messages.push(ModelMessage::ToolResult {

@@ -30,7 +30,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         expected = {"read_file"}
         if sys.argv[1:]:
-            expected.add("list_directory")
+            expected.update(("list_directory", "search_text", "read_lines"))
         assert {tool["function"]["name"] for tool in body["tools"]} == expected
         if body["messages"][-1]["content"] == "cancel me":
             arrived.set()

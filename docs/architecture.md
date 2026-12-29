@@ -63,6 +63,7 @@ crates/
 ├── moly-server/src/
 │   ├── main.rs        Agent Server composition root
 │   ├── core.rs        authoritative live state machine
+│   ├── core/guarded.rs  registration contracts and batch admission
 │   ├── model_provider.rs  MPP SDK adapter; binds UI, Core retains leases/deadlines
 │   ├── secrets.rs     generic memory-only credential storage
 │   ├── executors.rs   physical local side effects
@@ -87,9 +88,10 @@ Agent Server-client example use this library.
 
 The [MPP host SDK](../crates/moly-provider-client/README.md), `moly-provider-client`,
 exposes stateless `ProviderClient`
-(`Default`/`Clone`/`Copy`) operations `validate`, `authenticate`, and `step`, plus
-an `Interaction` callback for explicit authentication. It re-exports `moly-protocol`
-as `protocol`. Each operation launches one initialized child from a resolved
+(`Default`/`Clone`/`Copy`) operations `validate`, `authenticate`, `check_step`, and
+`step`, plus an `Interaction` callback for explicit authentication. It re-exports
+`moly-protocol` as `protocol`. The offline `check_step` does not launch a child.
+Each Provider operation launches one initialized child from a resolved
 `ProviderConfig`; options and credentials come from that config and the borrowed
 credential slot, not stale copies in request fields. A step without a credential
 scope sends no credential. Status may read but not replace; login/logout/model
@@ -191,10 +193,14 @@ Third-party executables are trusted code, not an OS sandbox.
 
 The standalone Agent Server binary explicitly composes a local executor with
 `read_file`. Its opt-in [discovery mode](protocol.md#workspace-discovery) adds
-`list_directory` and restricts both tools to the same relative paths. A listing
+`list_directory`, `search_text` and `read_lines` and restricts all local tools to
+the same relative paths. A listing
 examines at most 512 entries plus one lookahead and returns at most 128 entries
-and 16 KiB of JSON. It does not recurse or read file contents. These are
-per-call limits, not guarantees about cumulative history or inference cost.
+and 16 KiB of JSON. It does not recurse or read file contents. Literal search
+examines at most 16 explicit files and returns at most 64 matching line numbers.
+A window returns up to 200 complete lines. Both reuse the 64 KiB UTF-8 reader
+and cap output at 16 KiB of compact JSON; they save context, not file I/O.
+These are per-call limits, not guarantees about cumulative history or inference cost.
 The same Core can run without a local executor and accept Client-hosted tools only.
 `read_file` is intentionally not a shell tool. Canonical path checks confine ordinary
 reads to the workspace, but are **not an OS sandbox**: concurrent filesystem mutation
@@ -210,10 +216,27 @@ run cancellation rejects their late results.
 
 Client-hosted tools run without approval by default. A Client can attach an
 [async approval hook](../crates/moly-client/README.md#optional-tool-approval)
-to one session's tool registration. The SDK checks that the same callback is
+to one session's ordinary tool registration. The SDK checks that the same callback is
 still registered after approval. This is local application policy, not a global
 permission system: it cannot gate other executors or detect a canceled run
 from the lease. The Agent Server's 60-second timeout includes the hook.
+
+[Guarded registration](protocol.md#guarded-registration-and-batch-admission)
+binds an Executor's effect and output bound to a confirmed capability. Core
+snapshots that contract with the executor ID for the run, so losing a
+registration cannot turn a mutating batch into an ordinary one. It checks the
+bound on the matching assignment before committing a result. Only a declared
+mutation triggers whole-batch admission; ordinary callbacks can still run
+before a failed continuation or on the last step.
+
+The session actor serializes dispatch, so no other step can consume the
+reserved capacity. Core checks the next model request with maximum-size
+JSON values in every result slot and the SDK's offline `check_step`. A
+selected slot reserves 64 KiB at six escaped bytes per byte plus quotes.
+This allows rotation without holding a credential lease across callbacks.
+The SDK still checks the actual frame. This is not an inference guarantee,
+approval policy, or defense against an untrusted Executor. It adds no editor
+or command execution.
 
 Known local tool execution failures are typed in the executor and returned as
 sanitized `output.error` data with the original lease. Core commits the result,
@@ -364,8 +387,9 @@ are recorded separately in [verification.md](verification.md).
 - Installing Client callbacks before registration succeeded allowed a rejected
   replacement to run. The Agent Server now issues a fresh executor ID per set.
   The SDK waits for the affected session's registration outcome, checks the
-  current ID at dispatch, and closes on uncertain outcomes. Disconnect retires
-  callbacks even when they capture Client clones. [Lifetime tests](../conformance/protocol/client_lifetime.rs)
+  current ID at dispatch, and closes on uncertain outcomes. It retains one
+  identity per distinct session/executor pair until disconnect to reject reuse
+  across replacements and unregistrations. Disconnect retires callbacks even when they capture Client clones. [Lifetime tests](../conformance/protocol/client_lifetime.rs)
   cover delayed assignments, rejection, interruption, and closure. This fences
   registration changes, not canceled runs within an unchanged registration.
 - Validation must agree across boundaries: the Core originally accepted a

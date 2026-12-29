@@ -17,6 +17,10 @@ terminology aliases Agent Server.
 
 - Lazy, multi-turn REPL CLI and a standalone, multi-client local-IPC Agent Server.
 - Bounded JSONL and duplex correlated RPC, including Client-hosted tools.
+  [Guarded registration](crates/moly-client/README.md#guarded-registration)
+  lets a trusted Executor declare effects and output bounds so the Agent
+  Server can check continuation capacity before a mutating batch. It does
+  not enable file writes or shell execution.
 - Agent Server-owned agentic loops, session actors, runs, model calls, cancellation,
   and event replay.
 - Cross-language [Moly Provider Protocol (MPP)](docs/model-provider-protocol.md),
@@ -220,16 +224,18 @@ subscribe from the last observed sequence. The endpoint is not the Agent Server 
 ### Bounded workspace discovery
 
 Run `moly --discover` in a **trusted, credential-free workspace** to let the
-model list one directory at a time. This option starts a new unmanaged Agent
-Server lazily. For an existing service, its operator must start it with
+model list one directory at a time, find literal text in selected files and
+read a window of complete lines. All file tools retain the 64 KiB input limit.
+This option starts a new unmanaged Agent Server lazily. For an existing service,
+its operator must start it with
 `moly-server --endpoint <endpoint> --discover`; use plain `moly --connect <endpoint>`
 to attach. The option applies to **all** sessions and configured workspaces on
 that Server. It cannot be combined with `--connect` or `--direct`.
 
-In this mode, both listing and reading require relative paths. They skip
+In this mode, all tools in the local executor require relative paths. They skip
 dot-prefixed names, symbolic links and [selected other names](docs/protocol.md#workspace-discovery).
-Listings may be incomplete. Git ignore rules are **not** enforced. Filenames
-as well as contents can reach the model; exclusions do not detect secrets
+Listings and search results may be incomplete. Git ignore rules are **not**
+enforced. Filenames as well as contents can reach the model; exclusions do not detect secrets
 or protect against concurrent filesystem changes. Use external isolation for
 untrusted workspaces.
 
@@ -267,6 +273,11 @@ are returned to the model as [correlated tool results](docs/protocol.md#tool-exe
 to correct its request or ask for help. Runtime faults still fail the run. Tools
 are not automatically retried. Only `read_file` is enabled by default.
 
+When the CLI sees a tool assignment followed by failure or cancellation of
+that run, it warns you to check for effects before repeating the action.
+Assignment does not prove the tool ran. A dispatched tool can still act
+after cancellation, and a lost reply does not mean nothing happened.
+
 If a normal run fails with `provider_request_too_large`, the Agent Server has
 already accepted your message. Earlier actions may have taken effect. Check
 before repeating them. Use `/new` to start a fresh session on your next message.
@@ -286,8 +297,9 @@ After the [tooling setup](CONTRIBUTING.md#tooling):
 mise run --silent check
 ```
 
-The gate includes workspace tests and SDK doctests, with fixtures for hosted tools,
-history, MPP, and direct mode. These checks do not validate live OAuth or model services.
+The gate runs formatting, Clippy, binary builds, workspace tests and SDK
+doctests. Test counts vary by platform. See the [native CI checkpoint and
+verification limits](docs/verification.md#read-only-agent-checkpoint).
 
 Tests require Python 3 for the independent Provider implementation, in addition to
 the pinned Rust tooling. They use temporary workspaces and local mock HTTP, never
@@ -298,6 +310,8 @@ Additional Python 3 checks after building:
 
 ```sh
 python3 conformance/startup.py target/debug/moly
+# Offline discovery fixture and grader, not a model benchmark:
+python3 conformance/discovery.py
 # Unix-only subprocess/signal regression:
 python3 conformance/state-transitions/cli_unmanaged_unix.py
 python3 conformance/state-transitions/cli_unmanaged_unix.py --discover

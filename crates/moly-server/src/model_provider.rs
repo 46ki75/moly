@@ -41,6 +41,16 @@ impl ModelProvider {
             .await
     }
 
+    /// Check the host frame without launching a Provider or accessing a slot.
+    pub fn check_step(
+        &self,
+        config: &ProviderConfig,
+        request: ModelRequest,
+        credential: Option<&str>,
+    ) -> Result<(), ProtocolError> {
+        ProviderClient.check_step(config, request, credential)
+    }
+
     /// Execute one step; tool authority and full-lease deadlines remain in Core.
     pub async fn step(
         &self,

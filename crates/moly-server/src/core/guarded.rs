@@ -1,0 +1,134 @@
+//! Trusted registration contracts. Nothing here is inferred from model input.
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct Contract {
+    effect: ToolEffect,
+    pub(super) max_output_bytes: usize,
+}
+
+type Capability = (ToolDefinition, Option<Contract>);
+
+pub(super) fn registrations(
+    params: Value,
+    guarded: bool,
+) -> Result<Vec<Capability>, ProtocolError> {
+    if !guarded {
+        let request: ToolsRegister = decode(params)?;
+        return Ok(request.tools.into_iter().map(|tool| (tool, None)).collect());
+    }
+    // Serde can also decode positional structs and map-shaped unit variants.
+    // Require the named wire contract before treating a registration as guarded.
+    if !params
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            tools
+                .iter()
+                .all(|tool| tool["definition"].is_object() && tool["effect"].is_string())
+        })
+    {
+        return Err(error("invalid_params", "expected guarded tool records"));
+    }
+    let request: ToolsRegisterGuarded = decode(params)?;
+    request
+        .tools
+        .into_iter()
+        .map(|tool| {
+            if !(1..=MAX_FRAME_BYTES as u64).contains(&tool.max_output_bytes) {
+                return Err(error("invalid_tool", "invalid guarded tool output limit"));
+            }
+            Ok((
+                tool.definition,
+                Some(Contract {
+                    effect: tool.effect,
+                    max_output_bytes: tool.max_output_bytes as usize,
+                }),
+            ))
+        })
+        .collect()
+}
+
+impl Active {
+    // Use the same context and history construction for preflight and dispatch.
+    // The SDK supplies authoritative options and credentials in both cases.
+    pub(super) fn model_request(&self, session_id: SessionId) -> ModelRequest {
+        ModelRequest {
+            context: InferenceContext {
+                session_id,
+                run_id: self.id,
+                model_call_id: ModelCallId::new(),
+                call_kind: CallKind::Primary,
+            },
+            messages: self.messages.clone(),
+            tools: self.tools.clone(),
+            options: Value::Null,
+            credential: None,
+        }
+    }
+
+    /// Before the first assignment, size every result of a mutating batch.
+    /// Registration cannot change during a run, but its connection can close.
+    pub(super) fn admit_batch(
+        &self,
+        session_id: SessionId,
+        registered: &HashMap<String, Registered>,
+        provider: &ModelProvider,
+    ) -> Result<(), ProtocolError> {
+        if !self.pending_tools.iter().any(|call| {
+            self.guards
+                .get(&call.name)
+                .is_some_and(|(_, contract)| contract.effect == ToolEffect::Mutation)
+        }) {
+            return Ok(());
+        }
+        if self.steps >= MAX_MODEL_STEPS {
+            return Err(error(
+                "step_limit",
+                "no continuation step for guarded batch",
+            ));
+        }
+        let mut request = self.model_request(session_id);
+        let mut remaining = MAX_FRAME_BYTES;
+        for call in &self.pending_tools {
+            let (executor, contract) = self.guards.get(&call.name).ok_or_else(|| {
+                error(
+                    "unbounded_result",
+                    "guarded batch requires all output bounds",
+                )
+            })?;
+            if !registered.get(&call.name).is_some_and(|tool| {
+                tool.executor_id == *executor && !tool.connection.closed.is_cancelled()
+            }) {
+                return Err(error("executor_lost", "guarded executor unavailable"));
+            }
+            let size = contract.max_output_bytes;
+            // Bound placeholder allocation even if every call claims a full frame.
+            remaining = remaining.checked_sub(size).ok_or_else(|| {
+                error(
+                    "provider_request_too_large",
+                    "guarded results exceed the continuation frame",
+                )
+            })?;
+            // Output is embedded as JSON (not a quoted string of JSON). Account
+            // for the two quotes of a string, or use a single digit for one byte.
+            let output = if size == 1 {
+                json!(0)
+            } else {
+                Value::String("x".repeat(size - 2))
+            };
+            request.messages.push(ModelMessage::ToolResult {
+                call_id: call.id.clone(),
+                output,
+            });
+        }
+        // A callback can rotate the selected credential via nested RPC. Holding
+        // the slot here would deadlock. NUL costs six JSON bytes per input byte.
+        let worst = self
+            .config
+            .secret_ref
+            .as_ref()
+            .map(|_| "\0".repeat(MAX_CREDENTIAL_BYTES));
+        provider.check_step(&self.config.provider, request, worst.as_deref())
+    }
+}

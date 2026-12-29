@@ -13,7 +13,7 @@ terminology aliases Agent Server. The executable/crate `moly-server`, Rust symbo
 (including `ServerId` and `SERVER_VERSION`), wire role `server`, method strings,
 schema IDs/filenames, and protocol versions remain unchanged for compatibility.
 
-This document governs the normal Agent Server path, which remains unchanged. Opt-in
+This document governs the normal Agent Server path. Opt-in
 `moly --direct` uses MPP without an Agent Server; it provides model-only chat/authentication,
 not an agentic loop, and does not implement this protocol or gain Agent Server
 sessions, replay, tool execution, or multi-client authority. It is incompatible with
@@ -80,6 +80,7 @@ have equivalent authority. There is no daemon-specific code path.
 | `run.start` | `session_id`, `message` | `run_id` |
 | `run.cancel` | `session_id`, `run_id` | null |
 | `tools.register` | `session_id`, `tools` | `executor_id` |
+| `tools.register_guarded` (additive) | `session_id`, `tools` (guarded records) | `executor_id`, `guarded: true` |
 | `tool.execute` (reverse) | `session_id`, `lease`, `name`, `arguments` | matching `lease`, `output` |
 
 Resolved config contains `provider: {command: {executable, args, env}, options}`,
@@ -106,8 +107,8 @@ hosted model tool and creates no canonical conversation events.
 
 `tools.register` replaces that connection's registrations for one session. Each
 tool has `name`, `description`, `input_schema`. The names of enabled local tools
-are reserved: `read_file` with the local executor and `list_directory` only
-in discovery mode. Registration during an active run
+are reserved: `read_file` with the local executor, plus `list_directory`,
+`search_text` and `read_lines` only in discovery mode. Registration during an active run
 returns `run_busy` without changing the registered set. A successful registration
 returns a fresh `executor_id` shared by that set, not a stable connection ID.
 An empty set unregisters the tools. A tool callback may issue ordinary commands
@@ -125,6 +126,59 @@ Codex/ChatGPT Provider consumes upstream Responses SSE internally; this does not
 add Client-visible streaming. Native provider features are a different execution
 class and currently unsupported. A run may make up to 16 model steps; a provider
 step may request up to 32 sequential hosted tools.
+
+### Guarded registration and batch admission
+
+Use the distinct v3 `tools.register_guarded` operation for capabilities that
+require continuation capacity. For example, a synthetic in-memory counter:
+
+```json
+{"version":1,"type":"request","id":7,"method":"tools.register_guarded","params":{"session_id":"00000000-0000-4000-8000-000000000002","tools":[{"definition":{"name":"count","description":"Increment a test counter","input_schema":{"type":"object"}},"effect":"mutation","max_output_bytes":64}]}}
+{"version":1,"type":"response","id":7,"result":{"executor_id":"00000000-0000-4000-8000-000000000003","guarded":true}}
+```
+
+- Both methods atomically replace the **same** set for this connection and
+  session (at most 32 distinct tools), including replacement by an empty set.
+  The same namespace, active-run and lease rules apply. A rejected replacement
+  leaves the previous set in place, **which may be unguarded**.
+- Each guarded record must be an object with a normal `definition` object,
+  `effect` string (`read_only` or `mutation`), and integer `max_output_bytes`
+  from 1 through 1,048,576. Only the definition goes to the model. Neither
+  the name, schema nor call arguments can supply or override the contract.
+- Publish callbacks only after a correlated success object explicitly accepts
+  the whole set with boolean `guarded: true` and a fresh executor ID, even
+  when unregistering. Close on ambiguous success, including an ID alone.
+  Duplicate object keys anywhere in a guarded request or acknowledgment
+  (including escaped variants of the same key) are invalid frames. Check
+  the original JSON before accepting a parser's last value for a key.
+  Older v3 Servers return `unknown_method`: report it, **never** fall back to
+  `tools.register`. Extra fields on ordinary registration do not request
+  enforcement. Never expose the same mutation through an ordinary alias.
+
+If **any** requested call is a guarded mutation, the Agent Server must admit
+the whole batch **before the first** `tool_started`. It requires another model
+step (`step_limit`), a bound for every call (`unbounded_result` for ordinary
+or bundled siblings), and available matching registrations (`executor_lost`).
+The next MPP request must fit (`provider_request_too_large`), including
+history, assistant calls and replay, all maximum-size results with their
+individual correlations, tools, options, context, envelope and possible
+credential rotation. Count repeated calls separately. Without a declared
+mutation, dispatch is unchanged: a tool can run even on step 16 or before an
+oversized continuation fails.
+
+For **every** guarded tool, including reads, the bound covers the UTF-8 bytes
+of `output` alone as compact JSON **re-encoded by the Agent Server**. Include
+quotes, escaping and recoverable errors; the original wire length can differ
+(e.g. `1e15` can expand). The complete reverse response must independently fit
+its frame. An over-bound result fails the run with `result_contract` instead
+of committing that result, dispatching later calls or resuming inference.
+The tool may already have acted. Check effects before repeating the action.
+
+This is a cooperative contract, not authorization or enforcement against a
+dishonest Executor. Use shallow, fixed result shapes: byte capacity does not
+guarantee decoder depth in a different envelope, token limits, Provider
+availability or a successful response. Cancellation and disconnection still
+apply. There is no rollback, automatic retry, bundled editor or shell.
 
 ### Tool execution outcomes
 
@@ -170,8 +224,9 @@ wire shapes, successful outputs, or protocol versions.
 
 ### Workspace discovery
 
-The Agent Server's opt-in `--discover` mode adds `list_directory` and narrows
-`read_file` for all sessions. Both take exactly one `path` string. Use `.` for
+The Agent Server's opt-in `--discover` mode enables three more read-only tools
+and narrows `read_file` for all sessions. The same path policy applies throughout.
+`read_file` and `list_directory` take exactly one `path` string. Use `.` for
 the workspace root, otherwise a relative path of up to 1,024 UTF-8 bytes and
 32 nonempty components separated by `/`. No absolute paths or dot segments.
 `read_file` retains its 64 KiB content limit. Listing a file returns
@@ -191,7 +246,7 @@ that omits entries, a non-UTF-8 name or unavailable entry metadata sets
 `truncated: true`. Such results cannot establish absence. Directory I/O errors
 may instead produce a sanitized tool failure. There is no pagination.
 
-Only regular files and directories are visible. Both tools exclude symbolic
+Only regular files and directories are visible. All local tools exclude symbolic
 links and components beginning with a dot, containing a control character,
 backslash or colon, matching `target`, `node_modules`, `credentials`,
 `credentials.json`, `id_rsa`, `id_ed25519`, or ending in `.pem`, `.key`,
@@ -200,6 +255,40 @@ reparse points, tildes and trailing dots/spaces. Exclusions do not count as
 truncation. This is a name filter, not Git ignore processing, a secret scanner
 or a sandbox. Use a trusted, stable workspace: hard links, mounts, filesystem
 aliases and concurrent mutation can defeat name-based assumptions.
+
+#### Locating and reading lines
+
+`search_text` takes exactly `paths` (1–16 distinct path strings, in order)
+and `query` (a case-sensitive literal of 1–256 UTF-8 bytes without CR, LF or
+NUL). It does not expand directories, normalize text or use regular expressions.
+It returns groups in input order, omitting files without hits. Each matching
+line appears once, even for repeated hits:
+
+```json
+{"matches":[{"path":"src/lib.rs","lines":[17,26]}],"truncated":false}
+```
+
+At most 64 line numbers and 16 KiB of compact JSON are returned. If a hit
+is omitted, `truncated` is true and further files need not be examined.
+A read failure during the scan returns an error instead of partial matches.
+Only a complete search can establish absence, and only within the named files.
+
+`read_lines` takes exactly `path`, `start_line` (positive integer) and
+`count` (1–200). Line numbers in both tools start at 1. LF separates lines;
+a window preserves original terminators, including CRLF, without adding a
+line after a final LF. For example:
+
+```json
+{"content":"fn main() {}\n","start_line":17,"next_line":18}
+```
+
+`next_line` is the first unread line, or null at EOF. Starting after the
+last line returns empty content and null. Only whole lines fit in the
+16 KiB compact JSON budget (96 bytes reserved for the envelope). If even
+the first requested line cannot fit, the result is `tool_result_too_large`.
+
+Both tools validate the **whole file** as UTF-8 within 64 KiB, even for a
+single hit or line. They do not bind a file version between calls.
 
 ## Canonical events and ordering
 
@@ -251,6 +340,7 @@ Common error codes: `not_initialized`, `incompatible_version`, `unknown_method`,
 `invalid_params`, `invalid_config`, `revision_conflict`, `not_found`, `run_busy`,
 `not_active`, `not_configured`, `invalid_seq`, `replay_unavailable`, `invalid_tool`,
 `unknown_tool`, `executor_lost`, `stale_tool_result`, `tool_timeout`, `step_limit`,
+`unbounded_result`, `provider_request_too_large`, `result_contract`,
 `slow_consumer`, and provider/executor-specific failures. Consumers must tolerate
 new codes and must not parse human-readable messages.
 
