@@ -1,4 +1,4 @@
-//! Shared line-oriented UI and the unchanged Agent Server-backed event loop.
+//! Shared line-oriented UI and the Agent Server-backed event loop.
 use crate::{
     Error, ServerTarget,
     backend::{Backend, rpc, spawn_server},
@@ -415,7 +415,17 @@ async fn submit(
                 if event.session_id != session { continue; }
                 match &event.kind {
                     EventKind::AssistantMessage { run_id, text } if *run_id == run => println!("{text}"),
-                    EventKind::RunFailed { run_id, error } if *run_id == run => eprintln!("run failed: {error}"),
+                    EventKind::RunFailed { run_id, error } if *run_id == run => {
+                        if error.code == "provider_request_too_large" {
+                            eprintln!(
+                                "run failed: {}: Request too large. Your message was accepted. \
+                                 Earlier actions may already have taken effect. Use /new to start a fresh session.",
+                                error.code
+                            );
+                        } else {
+                            eprintln!("run failed: {error}");
+                        }
+                    }
                     EventKind::RunCancelled { run_id } if *run_id == run => eprintln!("run cancelled"),
                     _ => {},
                 }
