@@ -3,7 +3,9 @@ use crate::{
     Interaction,
     transport::{encode_frame, read_frame},
 };
-use moly_protocol::{AuthAttemptId, Body, Message, ProtocolError, auth::*, model::*};
+use moly_protocol::{
+    AuthAttemptId, Body, Message, ProtocolError, ToolDefinition, auth::*, model::*,
+};
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path, process::Stdio, time::Duration};
 use tokio::{
@@ -22,7 +24,7 @@ struct Host<'a> {
     interaction: Option<(Interaction, AuthAttemptId)>,
 }
 
-/// Stateless host-side MPP client. Each call explicitly launches a fresh child.
+/// Stateless host-side MPP client. Each call launches at most one fresh child.
 ///
 /// No environment/config discovery, retries, agent state, or global credential
 /// storage. Hosts must serialize access to each renewable credential for the full
@@ -119,6 +121,7 @@ impl ProviderClient {
     /// One model step with a 65-second total deadline, including startup.
     ///
     /// `config.options` and the selected slot replace duplicate request values.
+    /// An oversized frame fails with `provider_request_too_large` before launch.
     /// `None` grants no credential read/write authority. No interaction or tool
     /// execution is performed; requested tools are validated against `request.tools`.
     /// Dropping this future kills its child, without retrying.
@@ -138,12 +141,13 @@ impl ProviderClient {
             request.options = config.options.clone();
             request.credential = credential.as_deref().cloned().flatten();
             let params = serde_json::to_value(&request).map_err(|_| protocol_error())?;
+            let tools = std::mem::take(&mut request.tools);
+            drop(request);
+            let frame = EncodedRequest::new(2, "provider.step", params)?;
             let mut process = Process::spawn(&config.command).await?;
             let result = process
-                .request(
-                    2,
-                    "provider.step",
-                    params,
+                .send(
+                    frame,
                     STEP_TIMEOUT,
                     Host {
                         credential,
@@ -151,7 +155,7 @@ impl ProviderClient {
                     },
                 )
                 .await
-                .and_then(|value| decode_step(value, &request));
+                .and_then(|value| decode_step(value, &tools));
             process.stop().await;
             result
         })
@@ -197,7 +201,7 @@ fn validate_command(command: &ComponentCommand) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-fn decode_step(value: Value, request: &ModelRequest) -> Result<ModelStep, ProtocolError> {
+fn decode_step(value: Value, tools: &[ToolDefinition]) -> Result<ModelStep, ProtocolError> {
     // Serde structs also accept positional sequences; those are not part of this
     // JSON contract and must not authorize tool execution through incidental Rust decoding.
     if !value.is_object()
@@ -212,10 +216,10 @@ fn decode_step(value: Value, request: &ModelRequest) -> Result<ModelStep, Protoc
         return Err(protocol_error());
     }
     let step = serde_json::from_value(value).map_err(|_| protocol_error())?;
-    validate_step(step, request)
+    validate_step(step, tools)
 }
 
-fn validate_step(step: ModelStep, request: &ModelRequest) -> Result<ModelStep, ProtocolError> {
+fn validate_step(step: ModelStep, tools: &[ToolDefinition]) -> Result<ModelStep, ProtocolError> {
     if let ModelStep::AwaitHostTools { calls, .. } = &step {
         let mut ids = HashSet::new();
         if calls.is_empty()
@@ -224,13 +228,35 @@ fn validate_step(step: ModelStep, request: &ModelRequest) -> Result<ModelStep, P
                 call.id.is_empty()
                     || !ids.insert(&call.id)
                     || !call.arguments.is_object()
-                    || !request.tools.iter().any(|tool| tool.name == call.name)
+                    || !tools.iter().any(|tool| tool.name == call.name)
             })
         {
             return Err(protocol_error());
         }
     }
     Ok(step)
+}
+
+struct EncodedRequest {
+    id: u64,
+    bytes: Vec<u8>,
+}
+
+impl EncodedRequest {
+    fn new(id: u64, method: &str, params: Value) -> Result<Self, ProtocolError> {
+        let bytes = encode_frame(&Message::new(Body::Request {
+            id,
+            method: method.into(),
+            params,
+        }))
+        .map_err(|_| {
+            ProtocolError::new(
+                "provider_request_too_large",
+                "Provider request exceeds the protocol limit",
+            )
+        })?;
+        Ok(Self { id, bytes })
+    }
 }
 
 struct Process {
@@ -297,24 +323,24 @@ impl Process {
         method: &str,
         params: Value,
         deadline: Duration,
+        host: Host<'_>,
+    ) -> Result<Value, ProtocolError> {
+        self.send(EncodedRequest::new(id, method, params)?, deadline, host)
+            .await
+    }
+
+    async fn send(
+        &mut self,
+        EncodedRequest { id, bytes }: EncodedRequest,
+        deadline: Duration,
         mut host: Host<'_>,
     ) -> Result<Value, ProtocolError> {
-        let bytes = encode_frame(&Message::new(Body::Request {
-            id,
-            method: method.into(),
-            params,
-        }))
-        .map_err(|_| {
-            ProtocolError::new(
-                "provider_request_too_large",
-                "Provider request exceeds the protocol limit",
-            )
-        })?;
         tokio::time::timeout(deadline, async {
             self.input
                 .write_all(&bytes)
                 .await
                 .map_err(|_| unavailable())?;
+            drop(bytes);
             self.input.flush().await.map_err(|_| unavailable())?;
             let mut last_host_id = 0;
             let mut host_calls = 0;
@@ -632,29 +658,17 @@ mod tests {
     }
     #[test]
     fn provider_results_require_schema_objects_not_positional_arrays() {
-        use moly_protocol::{ModelCallId, RunId, SessionId, ToolDefinition};
-        let request = ModelRequest {
-            options: Value::Null,
-            credential: None,
-            context: InferenceContext {
-                session_id: SessionId::new(),
-                run_id: RunId::new(),
-                model_call_id: ModelCallId::new(),
-                call_kind: CallKind::Primary,
-            },
-            messages: vec![],
-            tools: vec![ToolDefinition {
-                name: "echo".into(),
-                description: String::new(),
-                input_schema: json!({}),
-            }],
-        };
+        let tools = [ToolDefinition {
+            name: "echo".into(),
+            description: String::new(),
+            input_schema: json!({}),
+        }];
         for value in [
             json!({"outcome":"await_host_tools", "calls":[["call", "echo", {}]]}),
             json!({"outcome":"completed", "text":"done", "metadata":["format", {}]}),
         ] {
             assert!(
-                decode_step(value, &request).is_err(),
+                decode_step(value, &tools).is_err(),
                 "protocol structures must be JSON objects"
             );
         }

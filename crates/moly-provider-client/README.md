@@ -125,8 +125,8 @@ presentation, not successful authentication.
 
 ## Lifetime, limits, and errors
 
-- One fresh child per call, including validation. It is terminated after a result;
-  there are no detached workers or transparent retries.
+- Each call launches at most one fresh child, including validation. The SDK
+  terminates it after a result; there are no detached workers or transparent retries.
 - Dropping the operation future kills its child and drops any pending callback
   future. Tokio provides best-effort reaping on cancellation; normal cleanup is
   bounded to one second. External OAuth/model effects cannot be rolled back.
@@ -134,10 +134,12 @@ presentation, not successful authentication.
   a total 300-second login / 30-second status/logout deadline; a model step has
   65 seconds. These include child startup and callbacks, but not time spent by
   the application waiting to acquire its credential lease.
-- Protocol frames allow 1 MiB before LF. At most 64 sequential, strictly increasing
-  reverse request IDs are accepted per operation; none during handshake. A model
-  outcome can request at most 32 advertised hosted tools. Registration is limited
-  to a 16-KiB object. Hosts still bound history and their own queues.
+- Protocol frames allow 1 MiB before LF. After launch-command validation, `step`
+  rejects oversized frames with `provider_request_too_large` before spawning a child.
+  At most 64 sequential, strictly increasing reverse request IDs are accepted per
+  operation; none during handshake. A model outcome can request at most 32
+  advertised hosted tools. Registration is limited to a 16-KiB object. Hosts
+  still bound history and their own queues.
 - `ProtocolError` supplies a stable category code and sanitized description. Match
   codes, not human-readable messages. Unknown Provider codes and messages are never
   reflected. Interaction callback errors are sanitized too: `provider_protocol`

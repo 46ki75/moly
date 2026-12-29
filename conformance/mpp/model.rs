@@ -3,8 +3,8 @@ use super::support::*;
 use moly_provider_client::{
     ProviderClient,
     protocol::{
-        MAX_FRAME_BYTES, ModelCallId, RunId,
-        model::{ModelMessage, ModelStep, ProviderMetadata},
+        MAX_FRAME_BYTES, ModelCallId, RunId, VERSION,
+        model::{HostToolCall, ModelMessage, ModelStep, ProviderMetadata},
     },
 };
 use serde_json::json;
@@ -239,6 +239,81 @@ async fn malformed_model_wire_and_tool_batches_fail_before_returning_tool_intent
 }
 
 #[tokio::test]
+async fn step_limit_counts_escaped_replay_and_the_selected_slot_before_launch() -> TestResult {
+    bounded(async {
+        let inputs = Inputs::new().await?;
+        let config = inputs.model("valid")?;
+        let mut step = request();
+        let assistant = |padding: &str| ModelMessage::Assistant {
+            text: None,
+            tool_calls: vec![HostToolCall {
+                id: "call".into(),
+                name: step.tools[0].name.clone(),
+                arguments: json!({}),
+            }],
+            metadata: Some(ProviderMetadata {
+                format: "opaque.v1".into(),
+                value: json!({"replay": padding}),
+            }),
+        };
+        step.messages.push(assistant(""));
+        step.messages.push(ModelMessage::ToolResult {
+            call_id: "call".into(),
+            output: json!({"text": "α\n\"\\"}),
+        });
+
+        // Size the expected wire object independently of the SDK's private encoder.
+        let mut expected = json!({
+            "version": VERSION, "type": "request", "id": 2,
+            "method": "provider.step", "params": step,
+        });
+        expected["params"]["options"] = config.options.clone();
+        expected["params"]["credential"] = json!(OLD);
+        let space = MAX_FRAME_BYTES - serde_json::to_vec(&expected)?.len();
+        let padding = "\\".repeat(space / 2) + &"x".repeat(space % 2);
+        step.messages[1] = assistant(&padding);
+        expected["params"]["messages"] = json!(step.messages);
+        assert_eq!(serde_json::to_vec(&expected)?.len(), MAX_FRAME_BYTES);
+
+        let mut more_replay = step.clone();
+        more_replay.messages[1] = assistant(&(padding + "x"));
+        for (attempt, slot) in [
+            (step.clone(), format!("{OLD}x")),
+            (more_replay, OLD.to_owned()),
+        ] {
+            let mut selected = Some(slot.clone());
+            error_code(
+                ProviderClient
+                    .step(&config, attempt, Some(&mut selected))
+                    .await
+                    .expect_err("one additional credential or replay byte must not fit"),
+                "provider_request_too_large",
+            );
+            assert!(selected == Some(slot));
+        }
+        assert!(
+            inputs.records()?.is_empty(),
+            "no handshake for oversized replay"
+        );
+
+        let mut selected = Some(OLD.into());
+        ProviderClient
+            .step(&config, step, Some(&mut selected))
+            .await?;
+        let records = inputs.records()?;
+        assert_eq!(model_requests(&records, "initialize").len(), 1);
+        let steps = model_requests(&records, "provider.step");
+        assert_eq!(steps.len(), 1);
+        assert!(
+            steps[0]["request"] == expected,
+            "no truncation or substitution"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn resolved_command_and_outgoing_frame_limits_are_enforced() -> TestResult {
     bounded(async {
         let inputs = Inputs::new().await?;
@@ -283,19 +358,29 @@ async fn resolved_command_and_outgoing_frame_limits_are_enforced() -> TestResult
             "provider_unavailable",
         );
         let mut oversized = request();
+        oversized.tools.clear();
         oversized.messages = vec![ModelMessage::User {
             text: "x".repeat(MAX_FRAME_BYTES),
         }];
-        error_code(
-            ProviderClient
-                .step(&config, oversized, None)
-                .await
-                .expect_err("oversized context must not be truncated"),
-            "provider_request_too_large",
+        let mut invalid = config.clone();
+        invalid.command.executable = "relative".into();
+        for (provider, code) in [
+            (&invalid, "invalid_config"),
+            (&missing, "provider_request_too_large"),
+            (&config, "provider_request_too_large"),
+        ] {
+            error_code(
+                ProviderClient
+                    .step(provider, oversized.clone(), None)
+                    .await
+                    .expect_err("oversized context must not be truncated"),
+                code,
+            );
+        }
+        assert!(
+            inputs.records()?.is_empty(),
+            "no handshake for rejected steps"
         );
-        let records = inputs.records()?;
-        assert_eq!(model_requests(&records, "initialize").len(), 1);
-        assert!(model_requests(&records, "provider.step").is_empty());
         // The same host remains usable after rejecting an operation.
         ProviderClient.validate(&config).await?;
         assert_eq!(
