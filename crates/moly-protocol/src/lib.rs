@@ -7,6 +7,7 @@ mod json;
 pub use json::decode_agent_json;
 /// Moly Provider Protocol (MPP) and provider-neutral model context.
 pub mod model;
+pub mod workspace;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
