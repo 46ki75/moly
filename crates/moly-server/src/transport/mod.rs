@@ -89,6 +89,7 @@ const QUEUE: usize = 128;
 type Pending = HashMap<u64, oneshot::Sender<Result<Value, Error>>>;
 struct Write {
     bytes: Vec<u8>,
+    unsent: Option<CancellationToken>,
     flushed: Option<oneshot::Sender<()>>,
 }
 struct Inner {
@@ -178,9 +179,25 @@ impl Peer {
                     _ = writer_peer.closed() => break,
                     value = rx.recv() => match value { Some(value) => value, None => break },
                 };
+                // A pending write has accepted no bytes. After any progress we
+                // must finish the JSONL frame or close the entire connection.
+                let mut remaining = write.bytes.as_slice();
+                if let Some(cancel) = write.unsent {
+                    let written = tokio::select! {
+                        biased;
+                        _ = writer_peer.closed() => break,
+                        _ = cancel.cancelled() => continue,
+                        result = writer.write(remaining) => match result {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        },
+                    };
+                    remaining = &remaining[written..];
+                }
                 let result = tokio::select! {
+                    biased;
                     _ = writer_peer.closed() => break,
-                    result = async { writer.write_all(&write.bytes).await?; writer.flush().await } => result,
+                    result = async { writer.write_all(remaining).await?; writer.flush().await } => result,
                 };
                 if result.is_err() {
                     break;
@@ -263,12 +280,12 @@ impl Peer {
         }
         // Late replies to cancelled requests are harmless, never new requests.
     }
-    async fn send(&self, body: Body) -> Result<(), Error> {
+    async fn send(&self, body: Body, unsent: Option<CancellationToken>) -> Result<(), Error> {
         let bytes = encode_frame(&Message::new(body))?;
         tokio::select! {
             biased;
             _ = self.closed() => Err(Error::Closed),
-            result = self.0.writer.send(Write { bytes, flushed: None }) => result.map_err(|_| Error::Closed),
+            result = self.0.writer.send(Write { bytes, unsent, flushed: None }) => result.map_err(|_| Error::Closed),
         }
     }
     async fn fatal(&self, code: &str, description: &str) {
@@ -283,6 +300,7 @@ impl Peer {
                     .writer
                     .send(Write {
                         bytes,
+                        unsent: None,
                         flushed: Some(tx),
                     })
                     .await
@@ -294,6 +312,25 @@ impl Peer {
     }
     /// Send without waiting for any other request to complete.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, Error> {
+        self.request_with_fence(method, params, CancellationToken::new())
+            .await
+    }
+    /// Discard an unsent assignment if its run ends, even before the RPC task wakes.
+    pub(crate) async fn tool_request(
+        &self,
+        params: Value,
+        run: &CancellationToken,
+    ) -> Result<Value, Error> {
+        self.request_with_fence("tool.execute", params, run.child_token())
+            .await
+    }
+
+    async fn request_with_fence(
+        &self,
+        method: &str,
+        params: Value,
+        unsent: CancellationToken,
+    ) -> Result<Value, Error> {
         let id = self
             .0
             .next_id
@@ -311,11 +348,17 @@ impl Peer {
             peer: self.clone(),
             id,
         };
-        self.send(Body::Request {
-            id,
-            method: method.into(),
-            params,
-        })
+        // The writer can run before a cancelled caller is polled again. Its
+        // token also expires when the RPC is dropped (including a timeout).
+        let _discard = unsent.clone().drop_guard();
+        self.send(
+            Body::Request {
+                id,
+                method: method.into(),
+                params,
+            },
+            Some(unsent),
+        )
         .await?;
         rx.await.map_err(|_| Error::Closed)?
     }
@@ -325,21 +368,27 @@ impl Peer {
         id: u64,
         result: Result<Value, ProtocolError>,
     ) -> Result<(), Error> {
-        self.send(match result {
-            Ok(result) => Body::Response { id, result },
-            Err(error) => Body::Error {
-                id: Some(id),
-                error,
+        self.send(
+            match result {
+                Ok(result) => Body::Response { id, result },
+                Err(error) => Body::Error {
+                    id: Some(id),
+                    error,
+                },
             },
-        })
+            None,
+        )
         .await
     }
     /// Send an unsolicited event through the same serialized writer.
     pub async fn event(&self, event: &str, params: Value) -> Result<(), Error> {
-        self.send(Body::Event {
-            event: event.into(),
-            params,
-        })
+        self.send(
+            Body::Event {
+                event: event.into(),
+                params,
+            },
+            None,
+        )
         .await
     }
     /// End this connection only, failing outstanding requests promptly.

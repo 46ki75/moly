@@ -8,40 +8,27 @@ use tokio::{
     task::JoinSet,
 };
 
-struct CloseOnDrop(Connection);
-impl Drop for CloseOnDrop {
-    fn drop(&mut self) {
-        self.0.close();
-    }
-}
 /// Serve one connection. Dropping it never cancels its sessions or runs.
 pub async fn serve_connection<S>(server: Server, stream: S)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (peer, mut inbox) = Peer::spawn(stream);
-    let (connection, mut output) = Connection::new();
-    let _guard = CloseOnDrop(connection.clone());
+    // Dropping the inbox also closes Core authority, even if this task is aborted.
+    let (connection, mut output) = Connection::with_close(peer.0.closed.clone());
     tracing::debug!(server_id = %server.id(), connection_id = %connection.id(), "connection attached");
     let mut initialized = false;
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
             biased;
-            _ = connection.closed() => break,
             _ = peer.closed() => break,
             Some(result) = tasks.join_next(), if !tasks.is_empty() => { if result.is_err() { break; } },
             effect = output.recv() => match effect {
                 None => break,
                 Some(Output::Event(event)) => {
                     let Ok(params) = serde_json::to_value(event) else { break; };
-                    // Runtime backpressure can close this connection while its
-                    // writer is already full. Do not trap closure behind the send.
-                    tokio::select! {
-                        biased;
-                        _ = connection.closed() => break,
-                        result = peer.event("session.event", params) => { if result.is_err() { break; } },
-                    }
+                    if peer.event("session.event", params).await.is_err() { break; }
                 }
                 Some(Output::Interaction { request, mut reply }) => {
                     let peer = peer.clone();
@@ -62,16 +49,22 @@ where
                         let _ = reply.send(result);
                     });
                 }
-                Some(Output::Tool { request, reply }) => {
+                Some(Output::Tool { request, cancel, mut reply }) => {
                     let peer = peer.clone();
                     tasks.spawn(async move {
                         let result = async {
                             let params = serde_json::to_value(request).map_err(|_| ProtocolError::new("internal", "invalid tool request"))?;
-                            let value = peer.request("tool.execute", params).await.map_err(|_| ProtocolError::new("executor_lost", "executor request failed"))?;
+                            let value = peer.tool_request(params, &cancel).await
+                                .map_err(|_| ProtocolError::new("executor_lost", "executor request failed"))?;
                             serde_json::from_value(value).map_err(|_| ProtocolError::new("invalid_tool_result", "invalid executor result"))
                         };
-                        let result = tokio::time::timeout(std::time::Duration::from_secs(60), result).await
-                            .unwrap_or_else(|_| Err(ProtocolError::new("tool_timeout", "executor did not respond")));
+                        let result = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return,
+                            _ = reply.closed() => return,
+                            result = tokio::time::timeout(std::time::Duration::from_secs(60), result) =>
+                                result.unwrap_or_else(|_| Err(ProtocolError::new("tool_timeout", "executor did not respond"))),
+                        };
                         let _ = reply.send(result);
                     });
                 }
