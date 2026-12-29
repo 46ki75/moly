@@ -11,6 +11,8 @@ use moly_protocol::{
     ToolResult, ToolsRegister,
 };
 use serde_json::{Value, json};
+#[path = "guarded.rs"]
+mod guarded;
 #[path = "pressure.rs"]
 mod pressure;
 #[path = "../support/provider_process.rs"]

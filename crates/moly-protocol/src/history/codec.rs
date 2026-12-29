@@ -1,5 +1,5 @@
 use super::*;
-use serde::de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeOwned};
 use std::io;
 
 pub(super) fn canonical_uuid<'de, D: serde::Deserializer<'de>>(
@@ -83,9 +83,8 @@ pub(super) fn decode(input: &str) -> Result<ConversationHistory, HistoryError> {
             return Err(HistoryError::LimitExceeded);
         }
         check_integer_tokens(line)?;
-        let value = serde_json::from_str::<UniqueValue>(line)
-            .map_err(|_| HistoryError::InvalidRecord)?
-            .0;
+        let value =
+            crate::json::decode_unique_json(line).map_err(|_| HistoryError::InvalidRecord)?;
         if value.get("type").and_then(Value::as_str) == Some("session")
             && let Some(version) = value.get("format_version").and_then(Value::as_u64)
             && version != u64::from(FORMAT_VERSION)
@@ -215,60 +214,4 @@ pub(super) fn encode(history: &ConversationHistory) -> Result<String, HistoryErr
         output.push('\n');
     }
     Ok(output)
-}
-
-// Value's ordinary deserializer silently keeps one of duplicate object fields.
-// Reject ambiguity before typed decoding, even inside opaque replay data.
-struct UniqueValue(Value);
-impl<'de> Deserialize<'de> for UniqueValue {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct UniqueVisitor;
-        impl<'de> Visitor<'de> for UniqueVisitor {
-            type Value = UniqueValue;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("unambiguous JSON")
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Null))
-            }
-            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Bool(value)))
-            }
-            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(UniqueValue(value.into()))
-            }
-            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(UniqueValue(value.into()))
-            }
-            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                serde_json::Number::from_f64(value)
-                    .map(|value| UniqueValue(Value::Number(value)))
-                    .ok_or_else(|| E::custom("Invalid history number"))
-            }
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::String(value.into())))
-            }
-            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::String(value)))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut values = Vec::new();
-                while let Some(value) = seq.next_element::<UniqueValue>()? {
-                    values.push(value.0);
-                }
-                Ok(UniqueValue(Value::Array(values)))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut values = serde_json::Map::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    if values.contains_key(&key) {
-                        return Err(de::Error::custom("Duplicate history field"));
-                    }
-                    values.insert(key, map.next_value::<UniqueValue>()?.0);
-                }
-                Ok(UniqueValue(Value::Object(values)))
-            }
-        }
-        deserializer.deserialize_any(UniqueVisitor)
-    }
 }

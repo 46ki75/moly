@@ -1,123 +1,164 @@
-//! Server-side policy experiment, not a v3 registration feature. Only this fixture
-//! knows which synthetic capabilities simulate mutations and their result bounds.
+//! Production guarded admission, exercised with harmless callbacks and a
+//! deliberately missing Provider to distinguish frame refusal from launch.
 use super::*;
-type TestResult = Result<(), TestError>;
 use moly_protocol::model::ProviderMetadata;
-use moly_provider_client::ProviderClient;
+type TestResult = Result<(), TestError>;
 
-struct Contract {
-    executor: ExecutorId,
-    capability: &'static str,
-    mutation: bool,
-    // Entire compact ToolResult.output, including JSON escaping and errors.
-    bound: Option<usize>,
+fn guarded(name: &str, effect: &str, bound: u64) -> Value {
+    json!({
+        "definition":{"name":name,"description":"fixture","input_schema":{"type":"object"}},
+        "effect":effect,"max_output_bytes":bound
+    })
 }
 
-// Explore whole-batch refusal. Unlike a prediction about model tokens, this
-// checks the actual host frame format including correlation, tools and replay.
-fn admit(session: &Session, step: &ModelStep, contracts: &[Contract]) -> Result<(), ProtocolError> {
-    let active = session.active.as_ref().expect("fixture has an active run");
-    let ModelStep::AwaitHostTools {
-        text,
-        calls,
-        metadata,
-    } = step
-    else {
-        return Ok(());
-    };
-    let specs = calls
-        .iter()
-        .map(|call| {
-            let tool = session.registered.get(&call.name)?;
-            contracts
-                .iter()
-                .find(|s| s.executor == tool.executor_id && s.capability == call.name)
-        })
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| error("unclassified", "No fixture contract"))?;
-    if !specs.iter().any(|s| s.mutation) {
-        return Ok(());
+#[tokio::test]
+async fn duplicate_guarded_contract_fields_are_not_normalized() -> TestResult {
+    use crate::transport::read_frame;
+    for duplicate in [
+        r#""effect":"mutation","eff\u0065ct":"read_only","max_output_bytes":1"#,
+        r#""effect":"mutation","max_output_bytes":100,"max_output_bytes":1"#,
+    ] {
+        let id = SessionId::new();
+        let frame = format!(
+            r#"{{"version":1,"type":"request","id":1,"method":"tools.register_guarded","params":{{"session_id":"{id}","tools":[{{"definition":{{"name":"alpha","description":"fixture","input_schema":{{}}}},{duplicate}}}]}}}}"#
+        );
+        let line = format!("{frame}\n");
+        assert!(serde_json::from_str::<Value>(&line).is_ok());
+        assert!(
+            read_frame(&mut line.as_bytes()).await.is_err(),
+            "normalized an ambiguous registration"
+        );
     }
-    if active.steps >= MAX_MODEL_STEPS {
-        return Err(error("step_limit", "No continuation step"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn duplicate_method_cannot_downgrade_guarded_registration() -> TestResult {
+    use crate::transport::read_frame;
+    let id = SessionId::new();
+    let guarded = "tools.register_guarded";
+    let ordinary = "tools.register";
+    for (first, last) in [(guarded, ordinary), (ordinary, guarded)] {
+        let frame = format!(
+            r#"{{"version":1,"type":"request","id":1,"method":"{first}","metho\u0064":"{last}","params":{{"session_id":"{id}","tools":[]}}}}"#
+        );
+        let line = format!("{frame}\n");
+        let normalized: Value = serde_json::from_str(&line)?;
+        assert_eq!(normalized["method"], last);
+        assert!(
+            read_frame(&mut line.as_bytes()).await.is_err(),
+            "accepted ambiguous method"
+        );
     }
-    let mut messages = active.messages.clone();
-    messages.push(ModelMessage::Assistant {
-        text: text.clone(),
-        tool_calls: calls.clone(),
-        metadata: metadata.clone(),
-    });
-    let mut remaining = MAX_FRAME_BYTES;
-    for (call, spec) in calls.iter().zip(specs) {
-        let max = spec
-            .bound
-            .filter(|cap| *cap > 0 && *cap <= remaining)
-            .ok_or_else(|| error("unbounded_result", "Cannot reserve remaining results"))?;
-        remaining -= max;
-        // A JSON string includes two quotes. A single digit fills a one-byte bound.
-        let output = if max == 1 {
-            json!(0)
-        } else {
-            Value::String("x".repeat(max - 2))
-        };
-        messages.push(ModelMessage::ToolResult {
-            call_id: call.id.clone(),
-            output,
-        });
+    // Ordinary registrations do not acquire semantics from extra constraint fields.
+    let legacy = format!(
+        r#"{{"version":1,"type":"request","id":1,"method":"tools.register","params":{{"session_id":"{id}","tools":[],"guarded":false,"guarded":true}}}}"#
+    );
+    assert!(
+        read_frame(&mut format!("{legacy}\n").as_bytes())
+            .await?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_registration_is_atomic_and_requires_named_contracts() -> TestResult {
+    let server = Server::new()?;
+    let (client, _effects) = Connection::new();
+    let session = server
+        .request(&client, "session.create", Value::Null)
+        .await?["session_id"]
+        .clone();
+    let first = guarded("alpha", "mutation", 1);
+    let valid = json!({"session_id":session,"tools":[first]});
+    let register = |params| server.request(&client, "tools.register_guarded", params);
+    let accepted = register(valid.clone()).await?;
+    assert_eq!(accepted["guarded"], true);
+    let _: ExecutorId = decode(accepted["executor_id"].clone())?;
+    let mut positional = first.clone();
+    positional["definition"] = json!(["beta", "fixture", {}]);
+    let mut object_effect = first.clone();
+    object_effect["effect"] = json!({"mutation":null});
+    for bad in [
+        json!([first["definition"], "mutation", 8]),
+        positional,
+        object_effect,
+        json!({"definition":first["definition"],"effect":"mutation"}),
+        json!({"definition":first["definition"],"max_output_bytes":8}),
+        guarded("beta", "unknown", 1),
+        guarded("beta", "mutation", 0),
+        guarded("beta", "mutation", MAX_FRAME_BYTES as u64 + 1),
+        guarded("beta", "mutation", u64::MAX),
+        guarded("gamma", "mutation", 1),
+        guarded("read_file", "mutation", 1),
+    ] {
+        let params = json!({"session_id":session,"tools":[guarded("gamma","read_only",4),bad]});
+        let err = register(params).await.expect_err("invalid replacement");
+        assert!(matches!(
+            err.code.as_str(),
+            "invalid_tool" | "invalid_params"
+        ));
     }
-    let request = ModelRequest {
-        context: InferenceContext {
-            session_id: session.id,
-            run_id: active.id,
-            model_call_id: ModelCallId::new(),
-            call_kind: CallKind::Primary,
-        },
-        options: Value::Null,
-        credential: None,
-        messages,
-        tools: active.tools.clone(),
-    };
-    // A nested callback can rotate the slot. Never hold it across a dispatch.
-    // Each UTF-8 byte can cost up to six JSON bytes (e.g. NUL -> \u0000).
-    let worst = active
-        .config
-        .secret_ref
-        .as_ref()
-        .map(|_| "\0".repeat(MAX_CREDENTIAL_BYTES));
-    ProviderClient.check_step(&active.config.provider, request, worst.as_deref())
+    // Failed replacements must not vacate alpha or publish gamma.
+    let (other, _out) = Connection::new();
+    assert_eq!(
+        server
+            .request(&other, "tools.register_guarded", valid.clone())
+            .await
+            .expect_err("occupied")
+            .code,
+        "invalid_tool"
+    );
+    server
+        .request(
+            &other,
+            "tools.register_guarded",
+            json!({"session_id":session,"tools":[guarded("gamma","read_only",4)]}),
+        )
+        .await?;
+    let again = register(valid).await?;
+    assert_ne!(accepted["executor_id"], again["executor_id"]);
+    let empty = register(json!({"session_id":session,"tools":[]})).await?;
+    assert_eq!(empty["guarded"], true);
+    assert_ne!(again["executor_id"], empty["executor_id"]);
+    server.shutdown();
+    Ok(())
 }
 
 struct Trial {
     session: Session,
     commands: mpsc::Receiver<Command>,
     effects: mpsc::Receiver<Output>,
-    contracts: [Contract; 2],
     step: ModelStep,
     _dir: tempfile::TempDir,
 }
 
 impl Trial {
-    fn new(steps: usize, scoped: bool) -> Result<Self, TestError> {
-        let (mut session, commands) = session_fixture();
+    async fn new(
+        steps: usize,
+        scoped: bool,
+        effects_by_name: [&str; 2],
+        bounds: [u64; 2],
+    ) -> Result<Self, TestError> {
+        let (mut session, mut commands) = session_fixture();
         let (client, effects) = Connection::new();
         let names = ["alpha", "beta"];
-        let tools: Vec<_> = names
+        let tools = names
             .iter()
-            .map(|name| ToolDefinition {
-                name: (*name).into(),
-                description: "fixture".into(),
-                input_schema: json!({"type":"object"}),
-            })
-            .collect();
-        let outcome = session.handle(
-            client,
-            "tools.register",
+            .zip(effects_by_name)
+            .zip(bounds)
+            .map(|((name, effect), bound)| guarded(name, effect, bound))
+            .collect::<Vec<_>>();
+        session.handle(
+            client.clone(),
+            "tools.register_guarded",
             json!({"session_id":session.id,"tools":tools}),
             config()?,
         )?;
-        let executor = decode(outcome["executor_id"].clone())?;
         let dir = tempfile::tempdir()?;
-        let mut config = config()?.config.ok_or("fixture config")?;
+        let mut snapshot = config()?;
+        let config = snapshot.config.as_mut().ok_or("fixture config")?;
         config.provider.command.executable = dir
             .path()
             .join("intentionally-missing")
@@ -125,28 +166,26 @@ impl Trial {
             .ok_or("test directory")?
             .into();
         config.provider.options = json!({"model":"test\\\""});
-        if !scoped {
+        if scoped {
+            session
+                .secrets
+                .insert("gate".into(), "initial".into())
+                .await;
+        } else {
             config.secret_ref = None;
         }
-        let active = Active {
-            id: RunId::new(),
-            config,
-            messages: vec![ModelMessage::User {
-                text: "fixture".into(),
-            }],
-            tools,
-            pending_tools: VecDeque::new(),
-            expected: None,
-            steps,
-            cancel: CancellationToken::new(),
-        };
-        session.active = Some(active);
-        let contracts = names.map(|capability| Contract {
-            executor,
-            capability,
-            mutation: capability == "alpha",
-            bound: Some(8),
-        });
+        session.handle(
+            client,
+            "run.start",
+            json!({"session_id":session.id,"message":"fixture"}),
+            snapshot,
+        )?;
+        // Substitute a scripted first model reply, retaining the real run snapshot.
+        assert!(matches!(
+            commands.recv().await,
+            Some(Command::ModelDone(_, Err(err))) if err.code == "provider_unavailable"
+        ));
+        session.active.as_mut().ok_or("missing active run")?.steps = steps;
         let step = ModelStep::AwaitHostTools {
             text: Some("call".into()),
             metadata: Some(ProviderMetadata {
@@ -157,7 +196,7 @@ impl Trial {
                 .map(|name| HostToolCall {
                     id: format!("{name}\"\\"),
                     name: name.into(),
-                    arguments: json!({"mutation":false}),
+                    arguments: json!({"effect":"read_only","max_output_bytes":1}),
                 })
                 .into(),
         };
@@ -165,14 +204,13 @@ impl Trial {
             session,
             commands,
             effects,
-            contracts,
             step,
             _dir: dir,
         })
     }
 
     // Independently size the real message using actual outputs (not the placeholders).
-    fn fill_frame(&mut self, extra: usize) -> TestResult {
+    fn fill_frame(&mut self, extra: usize, output: fn(&str) -> Value) -> TestResult {
         let active = self.session.active.as_ref().ok_or("no run")?;
         let ModelStep::AwaitHostTools {
             text,
@@ -191,7 +229,7 @@ impl Trial {
         for call in calls {
             messages.push(ModelMessage::ToolResult {
                 call_id: call.id.clone(),
-                output: json!("\0"),
+                output: output(&call.name),
             });
         }
         let expected = json!({"version":VERSION,"type":"request","method":"provider.step","id":2,"params":{
@@ -212,22 +250,16 @@ impl Trial {
         Ok(())
     }
 
-    async fn run(mut self, output: Value) -> Result<(usize, String), TestError> {
-        let decision = admit(&self.session, &self.step, &self.contracts);
-        // Feed the decision through the actual actor transition. The test-only
-        // adapter is intentionally not active for existing v3 registrations.
-        self.session.model_done(decision.map(|()| self.step));
+    async fn run(mut self, output: impl Fn(&str) -> Value) -> Result<(usize, String), TestError> {
+        self.session.model_done(Ok(self.step));
         let mut callbacks = 0;
         while self.session.active.is_some() {
             tokio::select! {
                 Some(Output::Tool {request,reply,..})=self.effects.recv() => {
-                    callbacks+=1;
-                    let spec=self.contracts.iter().find(|s|s.executor==request.lease.executor_id && s.capability==request.name).ok_or("unbound callback")?;
-                    self.session.secrets.insert("gate".into(),"\0".repeat(MAX_CREDENTIAL_BYTES)).await;
-                    let result=if spec.bound.is_some_and(|cap|output.to_string().len()>cap) {
-                        Err(error("result_contract","Uncertain outcome; no retry"))
-                    } else {Ok(ToolResult {lease:request.lease,output:output.clone()})};
-                    reply.send(result).map_err(|_|"dropped reply")?;
+                    callbacks += 1;
+                    self.session.secrets.insert("gate".into(), "\0".repeat(MAX_CREDENTIAL_BYTES)).await;
+                    let result = ToolResult { lease: request.lease, output: output(&request.name) };
+                    reply.send(Ok(result)).map_err(|_| "dropped reply")?;
                 }
                 Some(command)=self.commands.recv()=>match command {
                     Command::ToolDone(_,lease,result)=>self.session.tool_done(lease,result),
@@ -236,6 +268,7 @@ impl Trial {
                 }
             }
         }
+        assert!(self.effects.is_empty());
         let started = self
             .session
             .events
@@ -255,46 +288,116 @@ impl Trial {
 #[tokio::test]
 async fn only_bounded_mutations_with_a_step_and_frame_reach_the_executor() -> TestResult {
     tokio::time::timeout(Duration::from_secs(12), async {
-        let mut read = Trial::new(MAX_MODEL_STEPS, false)?;
-        read.contracts[0].mutation = false;
-        read.contracts[1].bound = None;
-        assert_eq!(read.run(Value::Null).await?, (2, "step_limit".into()));
-        let last = Trial::new(MAX_MODEL_STEPS, false)?;
-        assert_eq!(last.run(Value::Null).await?, (0, "step_limit".into()));
-        let mut late_mutation = Trial::new(MAX_MODEL_STEPS, false)?;
-        late_mutation.contracts[0].mutation = false;
-        late_mutation.contracts[1].mutation = true;
-        assert_eq!(
-            late_mutation.run(Value::Null).await?,
-            (0, "step_limit".into())
-        );
-        let mut unknown = Trial::new(1, false)?;
-        unknown.contracts[1].bound = None;
-        assert_eq!(
-            unknown.run(Value::Null).await?,
-            (0, "unbounded_result".into())
-        );
-        let mut stale = Trial::new(1, false)?;
-        stale.contracts[0].executor = ExecutorId::new();
-        assert_eq!(stale.run(Value::Null).await?, (0, "unclassified".into()));
-        let too_big = Trial::new(1, false)?;
-        assert_eq!(
-            too_big.run(json!("1234567")).await?,
-            (1, "result_contract".into())
-        );
+        let mixed = ["mutation", "read_only"];
+        for effects in [mixed, ["read_only", "mutation"], ["read_only", "read_only"]] {
+            let trial = Trial::new(MAX_MODEL_STEPS, false, effects, [8; 2]).await?;
+            let allowed = if effects.contains(&"mutation") { 0 } else { 2 };
+            assert_eq!(
+                trial.run(|_| Value::Null).await?,
+                (allowed, "step_limit".into())
+            );
+        }
+        // A small mutation cannot supply the bound of a larger read sibling.
+        fn at_limit(name: &str) -> Value {
+            if name == "alpha" {
+                json!(0)
+            } else {
+                json!("\0")
+            }
+        }
         for scoped in [false, true] {
             for extra in [0, 1] {
-                let mut trial = Trial::new(MAX_MODEL_STEPS - 1, scoped)?;
-                trial.fill_frame(extra)?;
-                // A missing executable establishes that the real step fit and
-                // reached launch, not that inference would have succeeded.
+                let mut trial = Trial::new(MAX_MODEL_STEPS - 1, scoped, mixed, [1, 8]).await?;
+                // Repeated calls require independent result slots and correlations.
+                let ModelStep::AwaitHostTools { calls, .. } = &mut trial.step else {
+                    return Err("no batch".into());
+                };
+                calls.push(HostToolCall {
+                    id: "again".into(),
+                    ..calls[0].clone()
+                });
+                trial.fill_frame(extra, at_limit)?;
+                // A missing executable proves the real step fit and reached launch.
                 let expected = if extra == 0 {
-                    (2, "provider_unavailable".into())
+                    (3, "provider_unavailable".into())
                 } else {
                     (0, "provider_request_too_large".into())
                 };
-                assert_eq!(trial.run(json!("\0")).await?, expected);
+                assert_eq!(trial.run(at_limit).await?, expected);
             }
+        }
+        let tiny = Trial::new(1, false, mixed, [1; 2]).await?;
+        assert_eq!(
+            tiny.run(|_| json!(0)).await?,
+            (2, "provider_unavailable".into())
+        );
+        let huge = Trial::new(1, false, mixed, [MAX_FRAME_BYTES as u64; 2]).await?;
+        assert_eq!(
+            huge.run(|_| json!(0)).await?,
+            (0, "provider_request_too_large".into())
+        );
+        // The four-byte wire number expands when re-encoded by the Server.
+        let too_big = Trial::new(1, false, mixed, [4; 2]).await?;
+        let number: Value = serde_json::from_str("1e15")?;
+        assert_eq!(
+            too_big.run(|_| number.clone()).await?,
+            (1, "result_contract".into())
+        );
+        Ok::<_, TestError>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn advertising_an_unused_mutation_does_not_gate_reads() -> TestResult {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for steps in [1, MAX_MODEL_STEPS] {
+            let mut trial = Trial::new(
+                steps,
+                false,
+                ["read_only", "mutation"],
+                [MAX_FRAME_BYTES as u64, 1],
+            )
+            .await?;
+            let ModelStep::AwaitHostTools { calls, .. } = &mut trial.step else {
+                return Err("no batch".into());
+            };
+            calls.truncate(1);
+            // The declared bound alone cannot fit, but this read returns only one byte.
+            let expected = if steps == MAX_MODEL_STEPS {
+                "step_limit"
+            } else {
+                "provider_unavailable"
+            };
+            assert_eq!(trial.run(|_| json!(0)).await?, (1, expected.into()));
+        }
+        Ok::<_, TestError>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn disconnected_or_stale_mutation_cannot_become_a_read_only_batch() -> TestResult {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for cause in ["disconnected", "closed", "replaced"] {
+            let mut trial = Trial::new(1, false, ["read_only", "mutation"], [8; 2]).await?;
+            let registrations = &mut trial.session.registered;
+            match cause {
+                "disconnected" => {
+                    registrations.remove("beta");
+                }
+                "closed" => registrations["beta"].connection.close(),
+                _ => {
+                    registrations
+                        .get_mut("beta")
+                        .ok_or("missing beta")?
+                        .executor_id = ExecutorId::new()
+                }
+            }
+            assert_eq!(
+                trial.run(|_| Value::Null).await?,
+                (0, "executor_lost".into())
+            );
         }
         Ok::<_, TestError>(())
     })

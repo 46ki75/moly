@@ -3,6 +3,8 @@
 pub mod auth;
 /// Independently versioned conversation-history records and pure validation.
 pub mod history;
+mod json;
+pub use json::decode_agent_json;
 /// Moly Provider Protocol (MPP) and provider-neutral model context.
 pub mod model;
 use serde::{Deserialize, Serialize};
@@ -227,6 +229,36 @@ pub struct ToolsRegister {
     pub session_id: SessionId,
     /// Capabilities implemented by the registering Client.
     pub tools: Vec<ToolDefinition>,
+}
+/// Trusted classification for a capability registered via `tools.register_guarded`.
+/// It is not an authorization from the model or an approval decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolEffect {
+    /// Observation only; alone this does not require a continuation.
+    ReadOnly,
+    /// Requires admission of the entire batch before the first assignment.
+    Mutation,
+}
+/// One guarded capability. Only the definition is sent to the Provider.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolRegistration {
+    /// Model-facing capability.
+    pub definition: ToolDefinition,
+    /// Effect class promised by the registering executor.
+    pub effect: ToolEffect,
+    /// Maximum compact JSON bytes of `ToolResult.output` as encoded by the
+    /// Agent Server, including error outcomes. Must be in 1..=[`MAX_FRAME_BYTES`].
+    pub max_output_bytes: u64,
+}
+/// Replace a connection's session tools with a fully guarded set.
+/// Requires explicit guarded acknowledgment; never fall back to `tools.register`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolsRegisterGuarded {
+    /// Target conversation.
+    pub session_id: SessionId,
+    /// Complete set of capabilities and their execution contracts.
+    pub tools: Vec<ToolRegistration>,
 }
 /// Server-issued authority for one hosted tool attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
