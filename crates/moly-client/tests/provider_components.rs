@@ -4,6 +4,8 @@ use moly_client::protocol;
 mod audited_server;
 #[path = "../../../conformance/auth/suite.rs"]
 mod auth;
+#[path = "../../../conformance/support/provider_gate.rs"]
+mod provider_gate;
 #[path = "../../../conformance/support/server_process.rs"]
 mod server_process;
 #[path = "../../../conformance/model-provider/suite.rs"]

@@ -75,7 +75,7 @@ def ready(options, request, phase):
 
 def release():
     # Keep the socket alive until the host kills this invocation, even after a
-    # reply. EOF is therefore evidence of child cleanup, not voluntary gate close.
+    # reply. EOF or reset signals child cleanup, not voluntary gate close.
     while True:
         token = GATE.recv(1)
         if token == b"?":

@@ -3,7 +3,7 @@
 #[path = "stream_client.rs"]
 mod stream_client;
 
-use crate::audited_server::AuditedServer;
+use crate::{audited_server::AuditedServer, provider_gate::child_stopped};
 use moly_client::{
     Client, Error, Events, Interaction,
     protocol::{
@@ -27,7 +27,7 @@ use std::{
 use stream_client::StreamClient;
 use tempfile::TempDir;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     process::Command,
     sync::{Notify, oneshot},
@@ -200,13 +200,28 @@ async fn gate(listener: &TcpListener) -> Result<(BufReader<TcpStream>, Value), T
     Ok((stream, serde_json::from_str(&line)?))
 }
 
-async fn child_stopped(stream: &mut BufReader<TcpStream>) -> TestResult {
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(3), stream.read(&mut [0])).await??,
-        0,
-        "Provider-owned gate must close when the operation ends"
-    );
-    Ok(())
+#[tokio::test]
+async fn provider_gate_accepts_abrupt_close_but_not_extra_data() -> TestResult {
+    bounded(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let peer = TcpStream::connect(listener.local_addr()?).await?;
+        let mut gate = BufReader::new(listener.accept().await?.0);
+        peer.set_zero_linger()?;
+        drop(peer);
+        child_stopped(&mut gate).await?;
+
+        let mut peer = TcpStream::connect(listener.local_addr()?).await?;
+        let mut gate = BufReader::new(listener.accept().await?.0);
+        peer.write_all(b"!").await?;
+        peer.shutdown().await?;
+        let error = child_stopped(&mut gate)
+            .await
+            .expect_err("extra byte is not closure");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        child_stopped(&mut gate).await?;
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

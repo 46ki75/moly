@@ -66,8 +66,8 @@ def tools(calls):
 
 def step(request):
     # Keep this socket alive until process exit, including after a successful
-    # response. EOF on the test side therefore observes process cleanup, not an
-    # intentional close of the gate by a still-running fixture.
+    # response. Gate closure (EOF or reset) therefore observes process cleanup,
+    # not an intentional close by a still-running fixture.
     gate = None
     if SCENARIO == "gate":
         gate = socket.create_connection(("127.0.0.1", int(sys.argv[3])))

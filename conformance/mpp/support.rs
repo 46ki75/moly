@@ -251,12 +251,3 @@ pub(crate) async fn child_alive(stream: &mut BufReader<TcpStream>) -> TestResult
     assert_eq!(reply, *b"!", "child must still be gated");
     Ok(())
 }
-
-pub(crate) async fn child_stopped(stream: &mut BufReader<TcpStream>) -> TestResult {
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(3), stream.read(&mut [0])).await??,
-        0,
-        "Provider-owned socket must close when the child is cleaned up"
-    );
-    Ok(())
-}
