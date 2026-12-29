@@ -22,7 +22,11 @@ struct Cli {
 }
 impl Cli {
     fn spawn(endpoint: &str, directory: &std::path::Path) -> Result<Self, TestError> {
-        Self::spawn_with_env::<&str>(endpoint, directory, &[])
+        Self::spawn_with_env(
+            endpoint,
+            directory,
+            &[("MOLY_API_KEY", "must-not-be-used\n")],
+        )
     }
 
     fn spawn_with_env<V: AsRef<std::ffi::OsStr>>(
@@ -37,7 +41,6 @@ impl Cli {
             // A configured Server wins over all of these invalid ambient settings.
             .env("MOLY_MODEL_ENDPOINT", "not a URL")
             .env("MOLY_MODEL", "")
-            .env("MOLY_API_KEY", "must-not-be-used\n")
             .env("RUST_LOG", "off")
             .envs(environment.iter().map(|(key, value)| (*key, value)))
             .current_dir(directory)
@@ -195,7 +198,10 @@ async fn repl_keeps_context_recovers_rejections_and_resets_without_stopping_serv
         let mut cli = Cli::spawn_with_env(
             &endpoint,
             directory.path(),
-            &[("MOLY_PROVIDER", "unknown-private-profile")],
+            &[
+                ("MOLY_PROVIDER", "unknown-private-profile"),
+                ("MOLY_API_KEY", "must-not-be-used\n"),
+            ],
         )?;
         assert_eq!(cli.prompt().await?, "moly> ");
         cli.send("hello\n").await?;
@@ -308,28 +314,87 @@ async fn idle_server_loss_exits_even_while_stdin_is_open() -> Result<(), TestErr
     .await?
 }
 
+#[path = "../support/chat_headers.rs"]
+mod chat_headers;
+
+fn gateway_cli(
+    endpoint: &str,
+    directory: &std::path::Path,
+    listener: &TcpListener,
+    key: Option<&str>,
+) -> Result<Cli, TestError> {
+    let provider = provider_process::provider(json!({}))?;
+    let url = format!(
+        "http://{}/gateway/v1/chat/completions",
+        listener.local_addr()?
+    );
+    let mut settings = vec![
+        ("MOLY_PROVIDER", "openai-x-api-key"),
+        (
+            "MOLY_PROVIDER_EXECUTABLE",
+            provider.command.executable.as_str(),
+        ),
+        ("MOLY_MODEL_ENDPOINT", url.as_str()),
+        ("MOLY_MODEL", "fixture-model"),
+    ];
+    if let Some(key) = key {
+        settings.push(("MOLY_API_KEY", key));
+    }
+    Cli::spawn_with_env(endpoint, directory, &settings)
+}
+
+#[tokio::test]
+async fn invalid_x_api_key_leaves_setup_available_to_another_cli() -> Result<(), TestError> {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (directory, endpoint, mut server, listener, observer) = fixture(false).await?;
+        for key in [
+            None,
+            Some(""),
+            Some("private sentinel"),
+            Some("private\nsentinel"),
+            Some("private-λ"),
+        ] {
+            let mut cli = gateway_cli(&endpoint, directory.path(), &listener, key)?;
+            cli.prompt().await?;
+            cli.send("not submitted\n").await?;
+            tokio::select! {
+                biased;
+                _ = listener.accept() => return Err("HTTP during invalid setup".into()),
+                prompt = cli.prompt() => assert_eq!(prompt?, "moly> "),
+            }
+            assert_eq!(observer.config().await?.revision, 0);
+            let error = cli.diagnostic().await?;
+            assert!(error.contains("invalid_secret") && error.contains("MOLY_API_KEY"));
+            assert!(!error.contains("private"));
+            cli.send("/quit\n").await?;
+            assert_eq!(cli.finish().await?, (String::new(), String::new()));
+        }
+        let key = "corrected-fixture-key";
+        let mut cli = gateway_cli(&endpoint, directory.path(), &listener, Some(key))?;
+        cli.prompt().await?;
+        cli.send("ready\n").await?;
+        let (headers, _, stream) = http_request(&listener).await?;
+        chat_headers::assert_gateway_auth(&headers, key);
+        cli.session(&server).await?;
+        respond(stream, 200, "done").await?;
+        assert_eq!(cli.prompt().await?, "done\nmoly> ");
+        assert_eq!(observer.config().await?.revision, 1);
+        cli.send("/quit\n").await?;
+        cli.finish().await?;
+        observer.close();
+        server.stop().await?;
+        Ok::<_, TestError>(())
+    })
+    .await?
+}
+
 #[tokio::test]
 async fn x_api_key_cli_sends_only_the_selected_header_and_keeps_the_key_out_of_config()
 -> Result<(), TestError> {
     tokio::time::timeout(Duration::from_secs(15), async {
         let (directory, endpoint, mut server, listener, observer) = fixture(false).await?;
-        let provider = provider_process::provider(json!({}))?;
-        let url = format!(
-            "http://{}/gateway/v1/chat/completions",
-            listener.local_addr()?
-        );
         let key = "Mixed-Case-Fixture-Key";
-        let mut cli = Cli::spawn_with_env(
-            &endpoint,
-            directory.path(),
-            &[
-                ("MOLY_PROVIDER", "openai-x-api-key"),
-                ("MOLY_PROVIDER_EXECUTABLE", &provider.command.executable),
-                ("MOLY_MODEL_ENDPOINT", &url),
-                ("MOLY_MODEL", "fixture-model"),
-                ("MOLY_API_KEY", key),
-            ],
-        )?;
+        let mut cli = gateway_cli(&endpoint, directory.path(), &listener, Some(key))?;
         assert_eq!(cli.prompt().await?, "moly> ");
         cli.send("hello\n").await?;
         let (headers, body, stream) = tokio::select! {
@@ -341,9 +406,7 @@ async fn x_api_key_cli_sends_only_the_selected_header_and_keeps_the_key_out_of_c
         };
         cli.session(&server).await?;
         assert!(headers.starts_with("POST /gateway/v1/chat/completions HTTP/1.1\r\n"));
-        assert!(headers.contains(&format!("x-api-key: {key}\r\n")));
-        assert!(!headers.to_ascii_lowercase().contains("authorization:"));
-        assert!(!headers.to_ascii_lowercase().contains("x-opencode-session:"));
+        chat_headers::assert_gateway_auth(&headers, key);
         assert!(!body.to_string().contains(key));
         assert_eq!(body["model"], "fixture-model");
         let config = observer.config().await?.config.ok_or("missing config")?;
@@ -353,7 +416,9 @@ async fn x_api_key_cli_sends_only_the_selected_header_and_keeps_the_key_out_of_c
         assert_eq!(cli.prompt().await?, "done\nmoly> ");
 
         cli.send("second\n").await?;
-        let (_, _, stream) = http_request(&listener).await?;
+        let (headers, body, stream) = http_request(&listener).await?;
+        chat_headers::assert_gateway_auth(&headers, key);
+        assert!(!body.to_string().contains(key));
         respond(stream, 403, key).await?;
         tokio::select! {
             biased;

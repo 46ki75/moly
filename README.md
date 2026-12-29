@@ -116,8 +116,10 @@ export MOLY_MODEL="<gateway-model>"
 ./target/debug/moly
 ```
 
-Both the full endpoint and model are required. Use HTTPS for remote gateways.
-The same profile works with `--direct`. Use a fresh Agent Server: an already
+Supply the full endpoint, model and a nonempty key of visible ASCII characters
+without spaces. The CLI checks the key's format before configuring a fresh
+Agent Server; it cannot verify gateway acceptance until inference. Use HTTPS
+for remote gateways. The same profile works with `--direct`. An already
 configured Server keeps its own settings. Moly sends only the selected
 authentication header and does not retry a rejected request with another scheme.
 

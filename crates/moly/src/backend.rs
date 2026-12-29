@@ -196,8 +196,18 @@ pub(crate) fn resolve_provider() -> Result<ResolvedProvider, Error> {
     } else {
         optional_env("MOLY_API_KEY")?
     };
+    let config = provider_config(&profile, auth_state.as_ref())?;
+    // A configured Server ignores later CLI settings. Reject unusable gateway
+    // input before publishing a binding that another CLI cannot repair.
+    if profile == "openai-x-api-key"
+        && credential
+            .as_deref()
+            .is_none_or(|key| key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_graphic()))
+    {
+        return Err(Error::InvalidGatewayKey);
+    }
     Ok(ResolvedProvider {
-        config: provider_config(&profile, auth_state.as_ref())?,
+        config,
         secret_ref: secret_reference(&profile, credential.is_some()),
         credential,
         auth_state,
@@ -356,6 +366,8 @@ pub(crate) async fn spawn_server() -> Result<String, Error> {
     let mut command = tokio::process::Command::new(binary);
     command
         .args(["--endpoint", &endpoint])
+        // The unmanaged Server outlives this CLI. Supply keys only by secret.put.
+        .env_remove("MOLY_API_KEY")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())

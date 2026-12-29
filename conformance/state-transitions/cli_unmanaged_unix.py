@@ -41,13 +41,13 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
 provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
 threading.Thread(target=provider.serve_forever, daemon=True).start()
+# Do not inherit real profiles, credentials or executable overrides.
 env = dict(
-    os.environ,
+    MOLY_PROVIDER="openai",
     MOLY_MODEL_ENDPOINT=f"http://127.0.0.1:{provider.server_port}/chat/completions",
     MOLY_MODEL="mock",
     RUST_LOG="off",
 )
-env.pop("MOLY_API_KEY", None)
 process = subprocess.Popen(
     ["target/debug/moly"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     stderr=subprocess.PIPE, env=env, start_new_session=True,

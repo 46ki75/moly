@@ -245,10 +245,13 @@ Unknown profiles and non-string values are `invalid_config`, not fallback.
 | `openai-x-api-key` | Required `X-API-Key` with the unprefixed credential; no `Authorization` |
 | `opencode-go` | Required `Authorization: Bearer` plus the Go headers below |
 
-The CLI requires an explicit endpoint and model for `openai-x-api-key`. As with
-Bearer authentication, the key comes only from the selected credential slot,
-never from Provider options. No URL-based detection or fallback between schemes
-occurs. A missing required credential fails with `invalid_secret` before HTTP.
+For `openai-x-api-key` the CLI requires an explicit endpoint, model and
+nonempty key (ASCII 0x21–0x7e) before initial setup. This checks local input,
+not entitlement. Provider validation remains credential-free. On each model
+step the Provider checks the selected credential independently and returns
+`invalid_secret` before HTTP for a missing required or malformed key. Keys
+never belong in Provider options. There is no URL-based detection or fallback
+between schemes.
 
 ### OpenCode Go profile
 

@@ -24,6 +24,10 @@ enum Error {
         "invalid_config: MOLY_PROVIDER must be openai, openai-x-api-key, opencode-go, or openai-codex"
     )]
     ProviderProfile,
+    #[error(
+        "invalid_secret: openai-x-api-key requires a nonempty MOLY_API_KEY of visible ASCII characters without spaces"
+    )]
+    InvalidGatewayKey,
     #[error("invalid_config: {0}")]
     InvalidConfig(&'static str),
     #[error("auth_state: {0}")]

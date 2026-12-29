@@ -1,4 +1,6 @@
 use super::*;
+#[path = "../../../../conformance/support/chat_headers.rs"]
+mod chat_headers;
 use moly_protocol::model::{CallKind, InferenceContext};
 use moly_protocol::{ModelCallId, RunId, SessionId, ToolDefinition};
 use std::error::Error;
@@ -313,10 +315,15 @@ async fn x_api_key_profile_rejects_missing_or_invalid_credentials_before_http() 
         Some("bad key"),
         Some("injected\r\nheader: value"),
     ] {
-        let mut input = request("http://127.0.0.1:1/".into());
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut input = request(format!("http://{}/", listener.local_addr()?));
         input.options["profile"] = json!("openai-x-api-key");
         input.credential = secret.map(str::to_owned);
-        assert_eq!(error_code(provider.step(input).await)?, "invalid_secret");
+        tokio::select! {
+            biased;
+            _ = listener.accept() => return Err("HTTP attempted with invalid credential".into()),
+            result = provider.step(input) => assert_eq!(error_code(result)?, "invalid_secret"),
+        }
     }
     Ok(())
 }
@@ -338,17 +345,7 @@ async fn x_api_key_rejection_does_not_send_bearer_or_echo_the_key() -> TestResul
     assert!(!serde_json::to_string(&error)?.contains(sentinel));
     let request = captured.await??;
     assert_eq!(request.headers.matches(sentinel).count(), 1);
-    assert!(
-        request
-            .headers
-            .contains(&format!("x-api-key: {sentinel}\r\n"))
-    );
-    assert!(
-        !request
-            .headers
-            .to_ascii_lowercase()
-            .contains("authorization:")
-    );
+    chat_headers::assert_gateway_auth(&request.headers, sentinel);
     assert!(!request.body.to_string().contains(sentinel));
     Ok(())
 }

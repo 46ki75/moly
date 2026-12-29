@@ -34,6 +34,47 @@ async fn script(args: &[&str], input: &[u8]) -> Result<std::process::Output, Tes
     .await?
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn unmanaged_server_does_not_inherit_the_cli_api_key() -> Result<(), TestError> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let directory = tempfile::tempdir()?;
+    let binary = directory.path().join("moly");
+    fs::copy(env!("CARGO_BIN_EXE_moly"), &binary)?;
+    let server = directory.path().join("moly-server");
+    // Report presence only and exit before readiness; the CLI should recover.
+    fs::write(
+        &server,
+        "#!/bin/sh\nif [ \"${MOLY_API_KEY+x}\" ]; then echo inherited; else echo clean; fi > marker\n",
+    )?;
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o700))?;
+    let mut child = tokio::process::Command::new(binary)
+        .env_clear()
+        .env("TMPDIR", directory.path())
+        .env("MOLY_PROVIDER", "openai-x-api-key")
+        .env("MOLY_API_KEY", "synthetic-key")
+        .current_dir(directory.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("missing CLI stdin")?;
+    stdin.write_all(b"hello\n/quit\n").await?;
+    drop(stdin);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(12), child.wait())
+            .await??
+            .success()
+    );
+    assert_eq!(
+        fs::read_to_string(directory.path().join("marker"))?,
+        "clean\n"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn help_and_local_commands_stay_lazy() -> Result<(), TestError> {
     let output = script(
