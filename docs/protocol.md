@@ -195,7 +195,15 @@ not carry the result or a success flag. Known failures are conveyed in model con
 `run_failed` and `run_cancelled` are alternative terminal transitions. Outstanding
 ToolRuns become unsuccessful when their owning run terminates; the current implementation does not emit a
 separate terminal event for each abandoned tool. Late completions are fenced by
-both RunId and lease. Cancel does not undo external effects.
+both RunId and lease.
+
+The bundled Agent Server checks run cancellation before starting local work and
+while a reverse `tool.execute` frame is queued or waiting for its first write.
+Cancellation observed there discards the unsent request. The first write can
+race cancellation. Once any bytes have been accepted the writer must finish the
+frame or close the connection, not splice in another message. There is no v3
+recall message. An executor may still start or finish that callback **after**
+`run_cancelled`. Cancel does not undo external effects.
 
 Subscribe replay and live attachment are a single mailbox operation: events after
 `after_seq` are replayed before subsequent live events, without a gap. Events may

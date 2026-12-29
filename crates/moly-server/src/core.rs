@@ -18,6 +18,9 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 #[path = "auth_tests.rs"]
 mod auth_tests;
+#[cfg(test)]
+#[path = "../../../conformance/protocol/queued_tools.rs"]
+mod queued_tools;
 
 const MAILBOX: usize = 128;
 const RETAINED_EVENTS: usize = 1024;
@@ -37,6 +40,8 @@ pub enum Output {
     Tool {
         /// Server-issued lease and arguments.
         request: ToolExecute,
+        /// Run authority follows the assignment through the last unsent queue.
+        cancel: CancellationToken,
         /// Only a matching lease may be committed.
         reply: oneshot::Sender<Result<ToolResult, ProtocolError>>,
     },
@@ -74,14 +79,19 @@ impl Drop for AuthGuard {
     }
 }
 impl Connection {
-    /// Create a bounded effect channel for an ordinary Client of any role.
+    /// Create a standalone connection for in-process tests.
+    #[cfg(test)]
     pub fn new() -> (Self, mpsc::Receiver<Output>) {
+        Self::with_close(CancellationToken::new())
+    }
+    /// Share closure with the adapter so neither side awaits dispatcher cleanup.
+    pub fn with_close(closed: CancellationToken) -> (Self, mpsc::Receiver<Output>) {
         let (output, rx) = mpsc::channel(RETAINED_EVENTS + MAILBOX);
         (
             Self {
                 id: ConnectionId::new(),
                 output,
-                closed: CancellationToken::new(),
+                closed,
                 auth: Arc::default(),
             },
             rx,
@@ -600,8 +610,7 @@ impl Session {
                         "cannot replace tools during an active run",
                     ));
                 }
-                self.registered
-                    .retain(|_, tool| !tool.connection.closed.is_cancelled());
+                self.prune_disconnected_tools();
                 let request: ToolsRegister = decode(params)?;
                 if request.tools.len() > 32 {
                     return Err(error("limit", "too many tools"));
@@ -675,6 +684,7 @@ impl Session {
                     .iter()
                     .map(|_| LocalExecutor::definition())
                     .collect();
+                self.prune_disconnected_tools();
                 let mut registered: Vec<_> = self
                     .registered
                     .values()
@@ -690,7 +700,7 @@ impl Session {
                     pending_tools: VecDeque::new(),
                     expected: None,
                     steps: 0,
-                    cancel: CancellationToken::new(),
+                    cancel: self.shutdown.child_token(),
                 });
                 self.start_model();
                 Ok(json!({"run_id":id}))
@@ -700,14 +710,19 @@ impl Session {
                 if !self.is_active(request.run_id) {
                     return Err(error("not_active", "run is not active"));
                 }
+                // Revoke unstarted work before publishing the terminal transition.
+                self.active.take();
                 self.commit(EventKind::RunCancelled {
                     run_id: request.run_id,
                 });
-                self.active.take();
                 Ok(Value::Null)
             }
             _ => Err(error("unknown_method", "unknown session operation")),
         }
+    }
+    fn prune_disconnected_tools(&mut self) {
+        self.registered
+            .retain(|_, tool| !tool.connection.closed.is_cancelled());
     }
     fn start_model(&mut self) {
         let active = self
@@ -857,7 +872,12 @@ impl Session {
             let work = async {
                 let result = if let Some(remote) = remote {
                     let (reply, rx) = oneshot::channel();
-                    match remote.connection.emit(Output::Tool { request, reply }) {
+                    let effect = Output::Tool {
+                        request,
+                        cancel: cancel.clone(),
+                        reply,
+                    };
+                    match remote.connection.emit(effect) {
                         Err(error) => Err(error),
                         Ok(()) => tokio::select! {
                             biased;
