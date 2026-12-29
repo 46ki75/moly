@@ -17,7 +17,7 @@ fn registration(name: &str, max_output_bytes: u64) -> ToolRegistration {
     }
 }
 
-async fn accept_guarded(
+pub(super) async fn accept_guarded(
     peer: &Peer,
     inbox: &mut Inbox,
     session: SessionId,

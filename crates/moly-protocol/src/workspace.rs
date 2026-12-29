@@ -69,6 +69,31 @@ pub fn read_file() -> ToolDefinition {
     }
 }
 
+/// Name of the exact replacement tool.
+pub const EDIT_FILE: &str = "edit_file";
+/// Maximum simultaneous replacements in one `edit_file` call.
+pub const MAX_EDITS: usize = 16;
+
+/// Describe a guarded mutation of one selected existing UTF-8 document.
+/// Resolve all targets in the same current text and reject the whole batch
+/// on conflict. This definition grants no access and registers no Executor.
+pub fn edit_file() -> ToolDefinition {
+    ToolDefinition {
+        name: EDIT_FILE.into(),
+        description: "Edit one selected UTF-8 file (64 KiB max). Each oldText must match exactly once in the original text. Replacements are simultaneous and must not overlap. Reread on conflict.".into(),
+        input_schema: json!({
+            "type":"object", "additionalProperties":false, "required":["path","edits"],
+            "properties":{
+                "path":{"type":"string","minLength":1},
+                "edits":{"type":"array","minItems":1,"maxItems":MAX_EDITS,"items":{
+                    "type":"object","additionalProperties":false,"required":["oldText","newText"],
+                    "properties":{"oldText":{"type":"string","minLength":1},"newText":{"type":"string"}}
+                }}
+            }
+        }),
+    }
+}
+
 /// Describe a single-level listing: sorted `entries` (path and kind) plus
 /// `truncated`. An incomplete listing cannot establish absence.
 pub fn list_directory() -> ToolDefinition {

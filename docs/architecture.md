@@ -58,6 +58,7 @@ crates/
 ├── moly-client/src/
 │   ├── lib.rs         public Agent Client SDK and protocol facade
 │   ├── client.rs      semantic Client and callback dispatcher
+│   ├── memory.rs      optional Client Executor over one in-memory document
 │   └── transport/     private client-side IPC, JSONL, duplex RPC
 ├── moly-provider-client/src/  public MPP operations; private framing/supervision
 ├── moly-server/src/
@@ -255,8 +256,15 @@ JSON values in every result slot and the SDK's offline `check_step`. A
 selected slot reserves 64 KiB at six escaped bytes per byte plus quotes.
 This allows rotation without holding a credential lease across callbacks.
 The SDK still checks the actual frame. This is not an inference guarantee,
-approval policy, or defense against an untrusted Executor. It adds no editor
-or command execution.
+approval policy, or defense against an untrusted Executor.
+
+The optional [in-memory Executor](../crates/moly-client/README.md#in-memory-editing)
+binds both tools to a single Client-selected document, at most 64 KiB of
+UTF-8. Its mutex covers snapshot capture or atomic compare-and-commit,
+never approval. Version, path and content must all match. The review copy
+stays local; the Server sees ordinary guarded outputs, bounded to 393,230
+bytes for reads and 256 for edits. Neither the Client's memory workspace
+nor the Server's bundled tools write files or run commands.
 
 Known local tool execution failures are typed in the executor and returned as
 sanitized `output.error` data with the original lease. Core commits the result,
