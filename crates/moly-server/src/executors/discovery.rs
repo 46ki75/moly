@@ -1,5 +1,8 @@
 //! Opt-in navigation for trusted workspaces. This is a visibility policy, not a sandbox.
 
+mod observations;
+pub(super) use observations::{lines_definition, search_definition};
+
 use super::{ReadFailure, path_argument, read_content};
 use moly_protocol::ToolDefinition;
 use serde_json::{Value, json};
@@ -32,6 +35,11 @@ pub(super) async fn execute(
     name: &str,
     arguments: &Value,
 ) -> Result<Value, ReadFailure> {
+    match name {
+        observations::LINES => return observations::window(root, arguments).await,
+        observations::SEARCH => return observations::search(root, arguments).await,
+        _ => {}
+    }
     let path = path_argument(arguments).ok_or(if name == LIST {
         ReadFailure::InvalidDirectoryArguments
     } else {
@@ -41,7 +49,7 @@ pub(super) async fn execute(
     if name == LIST {
         list(&absolute, relative).await
     } else {
-        read_content(&absolute).await
+        Ok(json!({"content":read_content(&absolute).await?}))
     }
 }
 

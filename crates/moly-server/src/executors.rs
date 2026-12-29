@@ -27,6 +27,14 @@ enum ReadFailure {
     InvalidArguments,
     #[error("list_directory requires exactly one nonempty string path")]
     InvalidDirectoryArguments,
+    #[error("read_lines requires a path, a positive start_line and a count from 1 to 200")]
+    InvalidWindow,
+    #[error(
+        "search_text requires 1 to 16 distinct paths and one nonempty, single-line query of at most 256 bytes"
+    )]
+    InvalidSearch,
+    #[error("Requested line exceeds the output budget")]
+    LineTooLarge,
     #[error("Path does not identify a directory")]
     NotDirectory,
     #[error("File path is outside the workspace")]
@@ -48,11 +56,14 @@ enum ReadFailure {
 impl ReadFailure {
     fn code(&self) -> &'static str {
         match self {
-            Self::InvalidArguments | Self::InvalidDirectoryArguments => "invalid_params",
+            Self::InvalidArguments
+            | Self::InvalidDirectoryArguments
+            | Self::InvalidWindow
+            | Self::InvalidSearch => "invalid_params",
             Self::OutsideWorkspace => "tool_path_outside_workspace",
             Self::NotRegularFile | Self::NotDirectory => "tool_invalid_path",
             Self::InvalidUtf8 => "tool_invalid_utf8",
-            Self::TooLarge => "tool_result_too_large",
+            Self::TooLarge | Self::LineTooLarge => "tool_result_too_large",
             Self::NotFound => "tool_file_not_found",
             Self::PermissionDenied => "tool_permission_denied",
             Self::Io => "tool_error",
@@ -99,7 +110,12 @@ impl LocalExecutor {
         read.description = "Read one listed workspace-relative UTF-8 file (maximum 64 KiB). Hidden paths and links are excluded.".into();
         Self {
             id: ExecutorId::new(),
-            tools: vec![read, discovery::definition()],
+            tools: vec![
+                read,
+                discovery::definition(),
+                discovery::lines_definition(),
+                discovery::search_definition(),
+            ],
         }
     }
 
@@ -223,18 +239,17 @@ async fn read_file(
     if !path.starts_with(workspace) {
         return Err(ReadFailure::OutsideWorkspace);
     }
-    read_content(&path).await
+    Ok(json!({"content":read_content(&path).await?}))
 }
 
-async fn read_content(path: &Path) -> Result<serde_json::Value, ReadFailure> {
+async fn read_content(path: &Path) -> Result<String, ReadFailure> {
     // Check before open to reject ordinary FIFOs/devices without blocking.
     // Recheck the opened handle as well, without claiming race-free opening.
     check_file(&tokio::fs::metadata(path).await?)?;
     let file = tokio::fs::File::open(path).await?;
     check_file(&file.metadata().await?)?;
     let content = read_bounded(file).await?;
-    let content = String::from_utf8(content).map_err(|_| ReadFailure::InvalidUtf8)?;
-    Ok(json!({"content": content}))
+    String::from_utf8(content).map_err(|_| ReadFailure::InvalidUtf8)
 }
 
 fn check_file(metadata: &std::fs::Metadata) -> Result<(), ReadFailure> {

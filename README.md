@@ -220,16 +220,18 @@ subscribe from the last observed sequence. The endpoint is not the Agent Server 
 ### Bounded workspace discovery
 
 Run `moly --discover` in a **trusted, credential-free workspace** to let the
-model list one directory at a time. This option starts a new unmanaged Agent
-Server lazily. For an existing service, its operator must start it with
+model list one directory at a time, find literal text in selected files and
+read a window of complete lines. All file tools retain the 64 KiB input limit.
+This option starts a new unmanaged Agent Server lazily. For an existing service,
+its operator must start it with
 `moly-server --endpoint <endpoint> --discover`; use plain `moly --connect <endpoint>`
 to attach. The option applies to **all** sessions and configured workspaces on
 that Server. It cannot be combined with `--connect` or `--direct`.
 
-In this mode, both listing and reading require relative paths. They skip
+In this mode, all tools in the local executor require relative paths. They skip
 dot-prefixed names, symbolic links and [selected other names](docs/protocol.md#workspace-discovery).
-Listings may be incomplete. Git ignore rules are **not** enforced. Filenames
-as well as contents can reach the model; exclusions do not detect secrets
+Listings and search results may be incomplete. Git ignore rules are **not**
+enforced. Filenames as well as contents can reach the model; exclusions do not detect secrets
 or protect against concurrent filesystem changes. Use external isolation for
 untrusted workspaces.
 

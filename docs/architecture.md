@@ -191,10 +191,14 @@ Third-party executables are trusted code, not an OS sandbox.
 
 The standalone Agent Server binary explicitly composes a local executor with
 `read_file`. Its opt-in [discovery mode](protocol.md#workspace-discovery) adds
-`list_directory` and restricts both tools to the same relative paths. A listing
+`list_directory`, `search_text` and `read_lines` and restricts all local tools to
+the same relative paths. A listing
 examines at most 512 entries plus one lookahead and returns at most 128 entries
-and 16 KiB of JSON. It does not recurse or read file contents. These are
-per-call limits, not guarantees about cumulative history or inference cost.
+and 16 KiB of JSON. It does not recurse or read file contents. Literal search
+examines at most 16 explicit files and returns at most 64 matching line numbers.
+A window returns up to 200 complete lines. Both reuse the 64 KiB UTF-8 reader
+and cap output at 16 KiB of compact JSON; they save context, not file I/O.
+These are per-call limits, not guarantees about cumulative history or inference cost.
 The same Core can run without a local executor and accept Client-hosted tools only.
 `read_file` is intentionally not a shell tool. Canonical path checks confine ordinary
 reads to the workspace, but are **not an OS sandbox**: concurrent filesystem mutation

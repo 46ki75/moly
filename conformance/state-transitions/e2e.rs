@@ -406,6 +406,82 @@ async fn default_server_preserves_client_hosted_discovery_names() -> TestResult 
 }
 
 #[tokio::test]
+async fn discovery_locates_then_reads_evidence_that_would_overflow_whole() -> TestResult {
+    bounded(async {
+        let mut fixture = Fixture::with_args(&["--discover"]).await?;
+        let (client, mut events) = fixture.client().await?;
+        fixture.configure(&client).await?;
+        let session = client.create_session().await?;
+        client.subscribe(session, 0).await?;
+        let mut paths = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..16 {
+            let path = format!("unit{i:02}.rs");
+            let row = format!("//{:125}\n", format!("marker-{i:02}"));
+            let filler = format!("//{}\n", "x".repeat(125));
+            let content = filler.repeat(256) + &row + &filler.repeat(255);
+            assert_eq!(content.len(), 65536);
+            tokio::fs::write(fixture.directory.path().join(&path), content).await?;
+            paths.push(path);
+            expected.push(row);
+        }
+        let run = client.start_run(session, "inspect".into()).await?;
+        let request = fixture.next_request().await?;
+        let tools = request.body["tools"].as_array().ok_or("missing tools")?;
+        for name in ["read_lines", "search_text"] {
+            assert!(
+                tools.iter().any(|t| t["function"]["name"] == name),
+                "missing {name}"
+            );
+        }
+        request
+            .respond(tool_response(
+                "search_text",
+                json!({"paths":paths,"query":"marker-"}),
+            ))
+            .await?;
+        let request = fixture.next_request().await?;
+        let matches: Vec<_> = paths
+            .iter()
+            .map(|path| json!({"path":path,"lines":[257]}))
+            .collect();
+        assert_tool_output(
+            &request.body["messages"][2],
+            "call-1",
+            json!({"matches":matches,"truncated":false}),
+        )?;
+        let calls: Vec<_> = paths
+            .iter()
+            .map(|p| {
+                (
+                    p.as_str(),
+                    "read_lines",
+                    json!({"path":p,"start_line":257,"count":1}),
+                )
+            })
+            .collect();
+        request.respond(tool_batch_response(&calls)).await?;
+        let request = fixture.next_request().await?;
+        for (i, path) in paths.iter().enumerate() {
+            assert_tool_output(
+                &request.body["messages"][4 + i],
+                path,
+                json!({"content":expected[i],"start_line":257,"next_line":258}),
+            )?;
+        }
+        request.respond(final_response("done")).await?;
+        let committed = until_terminal(&mut events, run).await?;
+        assert_tool_leases(&committed, 17);
+        assert!(matches!(
+            committed.last().map(|e| &e.kind),
+            Some(EventKind::RunCompleted { .. })
+        ));
+        fixture.stop().await
+    })
+    .await
+}
+
+#[tokio::test]
 async fn discovery_lists_then_reads_without_exposing_excluded_files() -> TestResult {
     bounded(async {
         let mut fixture = Fixture::with_args(&["--discover"]).await?;

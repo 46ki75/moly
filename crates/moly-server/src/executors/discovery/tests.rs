@@ -126,6 +126,199 @@ async fn all_limits_signal_partial_results_including_a_scan_of_skipped_files() -
     Ok(())
 }
 
+#[tokio::test]
+async fn windows_preserve_original_lines_and_make_bounded_progress() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let read = async |start: u64, count: usize| {
+        execute(
+            &root,
+            "read_lines",
+            &json!({"path":"file","start_line":start,"count":count}),
+        )
+        .await
+    };
+    let file = root.join("file");
+    fs::write(&file, "a\r\n\nβ").await?;
+    assert_eq!(
+        read(1, 2).await?,
+        json!({"content":"a\r\n\n","start_line":1,"next_line":3})
+    );
+    assert_eq!(
+        read(3, 200).await?,
+        json!({"content":"β","start_line":3,"next_line":null})
+    );
+    assert_eq!(
+        read(4, 1).await?,
+        json!({"content":"","start_line":4,"next_line":null})
+    );
+    assert_eq!(read(0, 1).await, Err(ReadFailure::InvalidWindow));
+    assert_eq!(read(1, 0).await, Err(ReadFailure::InvalidWindow));
+    assert_eq!(read(1, 201).await, Err(ReadFailure::InvalidWindow));
+    let row = "\\".repeat(5000) + "\n";
+    fs::write(&file, row.repeat(2)).await?;
+    for start in 1..=2 {
+        let result = read(start, 2).await?;
+        assert!(result.to_string().len() <= MAX_OUTPUT);
+        assert!(result["content"] == row);
+        assert_eq!(
+            result["next_line"],
+            if start == 1 { json!(2) } else { Value::Null }
+        );
+    }
+    fs::write(&file, format!("ok\n{}\nend", "x".repeat(32000))).await?;
+    assert_eq!(
+        read(1, 200).await?,
+        json!({"content":"ok\n","start_line":1,"next_line":2})
+    );
+    assert_eq!(read(2, 1).await, Err(ReadFailure::LineTooLarge));
+    assert_eq!(
+        read(3, 1).await?,
+        json!({"content":"end","start_line":3,"next_line":null})
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn search_groups_one_based_literal_hits_without_claiming_false_absence() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    fs::write(root.join("a"), "β.* β.*\nβ\nβ.*\n").await?;
+    fs::write(root.join("b"), "no matches\n").await?;
+    fs::write(root.join("c"), "β.*\n").await?;
+    let search = async |query: &str| {
+        execute(
+            &root,
+            "search_text",
+            &json!({"paths":["c","b","a"],"query":query}),
+        )
+        .await
+    };
+    assert_eq!(
+        search("β.*").await?,
+        json!({"matches":[{"path":"c","lines":[1]},{"path":"a","lines":[1,3]}],"truncated":false})
+    );
+    assert_eq!(
+        search("Β.*").await?,
+        json!({"matches":[],"truncated":false})
+    );
+    for invalid in ["", "\n", "\r", &"β".repeat(129)] {
+        assert_eq!(search(invalid).await, Err(ReadFailure::InvalidSearch));
+    }
+    fs::write(root.join("a"), "hit\n".repeat(64)).await?;
+    let exact = search("hit").await?;
+    assert_eq!(exact["truncated"], false);
+    assert_eq!(
+        exact["matches"][0]["lines"]
+            .as_array()
+            .ok_or("missing hits")?
+            .len(),
+        64
+    );
+    fs::write(root.join("a"), "hit\n".repeat(65)).await?;
+    let partial = search("hit").await?;
+    assert_eq!(partial["truncated"], true);
+    assert_eq!(partial["matches"], exact["matches"]);
+    // The cap spans files; a further file alone does not imply truncation.
+    fs::write(root.join("c"), "split\n".repeat(64)).await?;
+    let first = search("split").await?;
+    assert_eq!(first["truncated"], false);
+    assert_eq!(
+        first["matches"][0]["lines"].as_array().ok_or("hits")?.len(),
+        64
+    );
+    fs::write(root.join("b"), "split\n").await?;
+    let more = search("split").await?;
+    assert_eq!(more["truncated"], true);
+    assert_eq!(more["matches"], first["matches"]);
+    fs::write(root.join("a"), "z".repeat(65536)).await?;
+    assert_eq!(
+        search("zz").await?,
+        json!({"matches":[{"path":"a","lines":[1]}],"truncated":false})
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn escaped_search_groups_stay_inside_the_compact_json_budget() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let prefix = vec!["\"".repeat(180); 4].join("/");
+    fs::create_dir_all(root.join(&prefix)).await?;
+    let mut paths = Vec::new();
+    for i in 0..16 {
+        let path = format!("{prefix}/{i}");
+        fs::write(root.join(&path), "needle").await?;
+        paths.push(path);
+    }
+    let result = execute(
+        &root,
+        "search_text",
+        &json!({"paths":paths,"query":"needle"}),
+    )
+    .await?;
+    assert!(result.to_string().len() <= MAX_OUTPUT);
+    assert_eq!(result["truncated"], true);
+    let matches = result["matches"].as_array().ok_or("missing groups")?;
+    assert!((1..paths.len()).contains(&matches.len()));
+    for (path, group) in paths.iter().zip(matches) {
+        assert!(group == &json!({"path":path,"lines":[1]}));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn observations_reject_invalid_shapes_and_share_file_limits() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    for args in [
+        json!({"paths":[],"query":"e"}),
+        json!({"paths":["a","a"],"query":"e"}),
+        json!({"paths":(0..17).map(|i|i.to_string()).collect::<Vec<_>>(),"query":"e"}),
+        json!({"paths":["a"],"query":"e","regex":true}),
+        json!({"paths":[null],"query":"e"}),
+    ] {
+        assert_eq!(
+            execute(&root, "search_text", &args).await,
+            Err(ReadFailure::InvalidSearch)
+        );
+    }
+    for args in [
+        json!({"path":"a","start_line":1}),
+        json!({"path":"a","start_line":-1,"count":1}),
+        json!({"path":"a","start_line":1,"count":1,"extra":true}),
+        json!(["a", 1, 1]),
+    ] {
+        assert_eq!(
+            execute(&root, "read_lines", &args).await,
+            Err(ReadFailure::InvalidWindow)
+        );
+    }
+    fs::write(root.join("good"), "hit").await?;
+    fs::write(root.join(".env"), "hit").await?;
+    fs::write(root.join("binary"), b"hit\n\xff").await?;
+    fs::write(root.join("huge"), "x".repeat(65537)).await?;
+    for (path, error) in [
+        (".env", ReadFailure::PermissionDenied),
+        ("../escape", ReadFailure::PermissionDenied),
+        ("binary", ReadFailure::InvalidUtf8),
+        ("huge", ReadFailure::TooLarge),
+        ("missing", ReadFailure::NotFound),
+    ] {
+        for (name, args) in [
+            ("read_lines", json!({"path":path,"start_line":1,"count":1})),
+            ("search_text", json!({"paths":["good",path],"query":"hit"})),
+        ] {
+            assert_eq!(
+                execute(&root, name, &args).await.expect_err("must fail"),
+                error
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn links_are_not_advertised_or_followed() -> TestResult {
@@ -234,9 +427,14 @@ async fn windows_hidden_ancestors_junctions_and_aliases_are_excluded() -> TestRe
 #[cfg(any(unix, windows))]
 async fn assert_paths_denied(root: &Path, paths: &[&str]) -> TestResult {
     for path in paths {
-        for tool in [LIST, "read_file"] {
+        for (tool, args) in [
+            (LIST, json!({"path":path})),
+            ("read_file", json!({"path":path})),
+            ("read_lines", json!({"path":path,"start_line":1,"count":1})),
+            ("search_text", json!({"paths":[path],"query":"x"})),
+        ] {
             assert_eq!(
-                execute(root, tool, &json!({"path":path})).await,
+                execute(root, tool, &args).await,
                 Err(ReadFailure::PermissionDenied)
             );
         }
