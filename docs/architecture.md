@@ -202,8 +202,11 @@ can race checks. Use only trusted local workspaces. Client tools use the same lo
 lease/result contract. A ToolRun has an independent ID, chosen executor, and
 execution generation. V0 issues generation 1 only and rejects mismatched leases;
 it does not retry or reassign side effects. Cancellation does not undo side effects
-already performed, and remote callback cancellation is best-effort (connection
-closure aborts callbacks; run cancellation rejects their late results).
+already performed. The Server carries run cancellation through its reverse
+request queue and skips work observed canceled before the first write. It
+[does not recall in-flight frames](protocol.md#canonical-events-and-ordering)
+or revoke an already dispatched callback. Connection closure aborts callbacks;
+run cancellation rejects their late results.
 
 Known local tool execution failures are typed in the executor and returned as
 sanitized `output.error` data with the original lease. Core commits the result,
