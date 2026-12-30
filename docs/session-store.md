@@ -89,11 +89,16 @@ into independently visible fragments.
 
 Start with cooperating writers on a trusted, stable local Linux filesystem.
 Target process-crash recovery; a process kill does **not** simulate power
-loss. Network filesystems, hostile directory replacement and external
-deletion are outside this failure model. Keep private
-directories and files outside tool-accessible workspaces. Histories can
-contain prompts, source code, tool data and opaque replay metadata. No
-credentials, leases or launch configuration in history, exports or logs.
+loss. Sync each commit before acknowledgment. Network filesystems, hostile
+directory replacement and external deletion are outside this failure model.
+
+Use owner-only directories and files outside tool-accessible workspaces.
+Opt-in includes consent to retain prompts, source code, tool data and
+opaque replay metadata, potentially including secrets embedded in content.
+Keep authentication material, leases and launch configuration out of the
+history schema and exports. Do not log payloads. Treat saved data as
+untrusted: validate the entire loaded revision before activation and never
+derive commands, paths to open or access policy from it.
 
 ## Replaceable boundary
 
@@ -101,8 +106,9 @@ The Client resolves an explicitly trusted Store binding. The Agent Server
 alone supervises the child and invokes the independently versioned Session
 Store protocol through a private client crate ([§26](REQUIREMENTS.md#26-crate-boundaries)).
 The bundled filesystem Store, a per-instance in-memory Store and independent
-implementations must share the contract, not a Rust ABI. Only the Agent Server
-decides what constitutes a live session. Direct mode stays model-only.
+implementations must share the contract, not a Rust ABI. Memory cannot
+promise durability or coordination beyond its instance. Only the Agent
+Server decides what constitutes a live session. Direct mode stays model-only.
 
 Proposed first protocol: role/version handshake, bounded correlated JSONL
 requests and responses over supervised standard I/O, and the following
@@ -116,22 +122,37 @@ operations. These are design names, not supported methods.
 | Commit, reconcile | Implement the decision above. Distinguish missing, denied, unavailable, conflict, corrupt, unsupported and uncertain outcomes. |
 
 Keep Store configuration separately revisioned from Provider validation so
-history can be listed and read without a working model. Pin the Store and
-namespace for each saved session. Changing a profile does not migrate history.
-No automatic fallback to ephemeral mode or a different binding.
+history can be listed, read and restored without a working model. Pin the
+trusted Store binding and namespace for each saved session. Scope all
+lookups to that pair and the session ID; never route by ID alone. Changing
+a profile does not migrate history. No automatic fallback to ephemeral
+mode or a different binding.
 
 **Compatibility:** v3 can accept unknown configuration fields and ignore
 `session.create` parameters. Require distinct saved-session operations and
 an affirmative acknowledgment of the chosen binding, session and persistence
 policy. Reject unsupported peers before sending history or credentials. Legacy
-creation stays ephemeral. Do not let persistence-unaware connections silently
-submit content to a saved session. Keep canonical event ordering unchanged.
+creation stays ephemeral. Reject legacy access by session ID alone.
+
+Give each new live actor a fresh activation ID, separate from the stable
+session ID and Store claim. Bind saved-session commands, subscriptions,
+events and queue snapshots to that activation. Preserve canonical ordering
+within it. Reject stale activations even if sequence numbers match. After
+reactivation, subscribe afresh and reconcile history and pending state;
+never carry over event or queue cursors. Reattaching to the same live actor
+does not reset them.
 
 A Client disconnect, including CLI exit, does not release ownership. The
 unmanaged Agent Server may still be running. Reuse its live actor on reopen;
-provide explicit idle close/release rather than stealing a claim. A second
-Server reports in use. On Store death or uncertain ownership, stop initiating
-mutations and execution, fence late replies, and reconcile before continuing.
+provide explicit idle close/release rather than stealing a claim. Refuse
+close with pending input or unsettled writes. Retire the activation, notify
+attached Clients and fence further work before release. A second Server
+reports in use while the claim is held. On loss of its parent channel,
+the Store child should stop accepting work, settle outstanding writes and
+exit. Never force-unlock an apparently orphaned claim.
+
+On Store death or uncertain ownership, stop initiating mutations and
+execution, fence late replies, and reacquire and reconcile before continuing.
 Previously dispatched effects may still finish. A restarted child cannot
 inherit authority from a prior RPC or a reused process ID.
 
@@ -142,14 +163,14 @@ orders saving. Return asynchronous Store completions to that mailbox and
 match session, claim, operation and run before advancing. Service cancellation
 while a write is outstanding; a late acknowledgment cannot restart work.
 
-- Persist an accepted user message before publishing acceptance or starting
-  inference, independently of an assistant reply. Include delivered steering;
-  pending or held queue entries are not accepted history. Do not restore
-  pending work, callbacks or subscriptions.
+- Save user input before publishing acceptance or starting inference.
+  Include delivered steering; queued and held input is volatile. Do not
+  restore pending work, callbacks or subscriptions.
 - Record assistant output and tool requests incrementally. After existing
   admission checks, durably record dispatch intent before allowing each
   effect. Record a result only after current lease, correlation and bound
-  checks. A missing result means **outcome unknown**, even after cancellation.
+  checks. Intent without a confirmed outcome means **outcome unknown**,
+  even after cancellation. Report known failures separately.
 - Persist terminal disposition before reporting success or advancing the
   queue. On failure or cancellation keep the raw evidence, but project only
   accepted users from that run into subsequent model input, as
@@ -157,7 +178,18 @@ while a write is outstanding; a late acknowledgment cannot restart work.
 - Restoration itself must not call a model, execute tools, revive leases,
   restart runs or reuse upstream state blindly. Preserve session identity;
   future work needs fresh authority and a compatible Provider binding.
-  Block continuation of unresolved effects pending explicit reconciliation.
+  Report missing tools, attachments and replay data explicitly. Block
+  continuation of unresolved effects pending explicit reconciliation.
+
+For saved sessions, reserve a queued message in the mailbox **before**
+submitting its acceptance write. Discard wins only before reservation.
+While reserved, expose delivery as unresolved and refuse discard rather
+than reporting success. A confirmed commit makes delivery irrevocable;
+publish it before any run cancellation terminal event, even if cancellation
+prevented inference. On definite noncommit hold the input for inspection;
+on uncertainty freeze progress until reconciliation. Do not resend. These
+intermediate states need a persistence-aware Client, not a new variant
+sent to old v3 peers.
 
 **History v1 cannot express all of this.** For example, a tool may complete,
 a steer may be accepted, and the next model step may fail. The result belongs

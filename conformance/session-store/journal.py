@@ -4,6 +4,7 @@ Only synthetic history/branched.jsonl is used. Rust independently validates
 the projected snapshots. No component, credentials or user files are needed.
 """
 
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
@@ -96,7 +97,7 @@ class Journal:
         if op["head"] is not None and op["head"] not in known:
             raise ValueError("unresolved head")
         self.lines.append(line(self.lines[-1], op))
-        self.entries.extend(op["entries"])
+        self.entries.extend(deepcopy(op["entries"]))
         self.head = op["head"]
         self.revision = op["revision"]
         self.seen[key] = (encode(op), self.revision)
@@ -118,11 +119,17 @@ def reject(operation, error, reason=None):
 
 
 def invalid_changes():
-    # Valid framing and checksums must not make an invalid history acceptable.
+    # A caller may change nested data in its request after acknowledgment.
     journal = Journal(FIRST)
-    journal.commit(journal.owner, OPS[0])
+    request = deepcopy(OPS[0])
+    journal.commit(journal.owner, request)
     saved = b"".join(journal.lines)
     before = journal.snapshot()
+    request["entries"][-1]["data"]["text"] = "changed after commit"
+    reject(lambda: journal.commit(journal.owner, request), Conflict, "changed retry")
+    assert journal.snapshot() == Journal(saved).snapshot() == before
+
+    # Valid framing and checksums must not make an invalid history acceptable.
     current, following = OPS[0:2]
     first, second = following["entries"]
     for update in (
