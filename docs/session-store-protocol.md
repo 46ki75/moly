@@ -89,7 +89,11 @@ a complete suffix. Validate the whole tree, operation sequence and **every**
 historical selection and size limit. Never infer the head from the last entry.
 
 For `process_crash`, synchronize staged creation before exclusive publication,
-then synchronize the directory. Append and synchronize a complete line
+then synchronize the directory. On definite prepublication failure, try
+to clean up only names created by that transaction. Never remove a prior
+sidecar or a new one after possible publication. Process death or cleanup
+failure can leave private residue that consumes capacity.
+Append and synchronize a complete line
 per commit before replying. A full unacknowledged record may survive.
 Synchronize recovered data on acquisition and before duplicate receipts;
 a failed sync after possible publication is `uncertain`. No automatic

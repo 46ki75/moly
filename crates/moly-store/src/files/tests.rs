@@ -176,13 +176,70 @@ fn displaced_sidecar_cannot_authorize_an_append() -> Result<(), Code> {
     let name = format!("{id}.lock");
     let lock = path.join("a").join(&name);
     disk::rename(&lock, path.join("retired")).expect("simulate displacement");
-    exclusive(&second.dir, &name)?;
+    exclusive(&second.dir, &name, |_| Ok(()))?;
     let fresh = acquire(&mut second, id)?;
     assert!(matches!(
         first.execute(&update(id, old)),
         Err(Code::StaleOwner)
     ));
     second.execute(&update(id, fresh))?;
+    Ok(())
+}
+
+#[test]
+fn failed_creation_reclaims_only_fresh_unpublished_names() -> Result<(), Code> {
+    let a = SessionId::new();
+    let b = SessionId::new();
+    for fail in [0, 1, 2] {
+        let folder = root();
+        let mut store = Files::bind(folder.path(), "a")?;
+        store.directory_limit = 4; // dots and one complete session
+        store.sync = match fail {
+            0 => |_| Err(io::Error::other("sidecar")),
+            1 => |file| {
+                if file.metadata()?.len() > 0 {
+                    return Err(io::Error::other("staging"));
+                }
+                file.sync_all()
+            },
+            _ => |file| {
+                if file.metadata()?.is_dir() {
+                    return Err(io::Error::other("publication"));
+                }
+                file.sync_all()
+            },
+        };
+        let cmd = create(a);
+        let result = store.execute(&cmd);
+        let injected = store.sync;
+        store.sync = File::sync_all;
+        if fail == 2 {
+            assert!(matches!(result, Err(Code::Uncertain)));
+            store.execute(&cmd)?;
+            acquire(&mut store, a)?;
+        } else {
+            assert!(matches!(result, Err(Code::Unavailable)));
+            store.execute(&create(b))?;
+            acquire(&mut store, b)?;
+        }
+        // Never clean up an existing sidecar, even if no journal was
+        // published by a previous process before its death.
+        let mut store = Files::bind(folder.path(), "other")?;
+        let name = format!("{a}.lock");
+        exclusive(&store.dir, &name, |_| Ok(()))?;
+        let original = store.lock(a)?;
+        store.sync = injected;
+        let expected = if fail == 2 {
+            Code::Uncertain
+        } else {
+            Code::Unavailable
+        };
+        assert!(matches!(store.execute(&cmd), Err(code) if code == expected));
+        assert_eq!(
+            original.metadata().expect("original").ino(),
+            store.lock(a)?.metadata().expect("retained").ino()
+        );
+    }
     Ok(())
 }
 
@@ -205,6 +262,8 @@ fn creation_sync_order_failure_and_no_replace() -> Result<(), Code> {
             file.sync_all()
         })
     };
+    assert_eq!(rename_error(Errno::IO), Code::Uncertain);
+    assert_eq!(rename_error(Errno::NOSPC), Code::Unavailable);
     assert_eq!(publish(1), Err(Code::Unavailable));
     assert_eq!(*seen.borrow(), [false]);
     assert_eq!(folder.path().read_dir().expect("list").count(), 0);

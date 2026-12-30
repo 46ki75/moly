@@ -71,8 +71,14 @@ fn private_directory(dir: &File) -> Result<(), Code> {
     Ok(())
 }
 
-fn exclusive(dir: &File, name: &str) -> Result<File, Code> {
-    let f = fs::openat2(
+// Only our own freshly created names are provisional under the transaction
+// gate. Never remove a preexisting sidecar or one whose journal may be live.
+fn exclusive(
+    dir: &File,
+    name: &str,
+    publish: impl FnOnce(&mut File) -> Result<(), Code>,
+) -> Result<(), Code> {
+    let mut f = fs::openat2(
         dir,
         name,
         OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
@@ -81,8 +87,11 @@ fn exclusive(dir: &File, name: &str) -> Result<File, Code> {
     )
     .map_err(errno)?
     .into();
-    metadata(&f, false)?;
-    Ok(f)
+    let result = metadata(&f, false).and_then(|_| publish(&mut f));
+    if matches!(result, Err(code) if code != Code::Uncertain) {
+        let _ = fs::unlinkat(dir, name, fs::AtFlags::empty());
+    }
+    result
 }
 
 fn open(dir: &File, name: &str, write: bool) -> Result<Option<File>, Code> {
@@ -217,19 +226,21 @@ impl Files {
             let bytes = journal::creation(&self.namespace, id, op, header)?;
             let lock = format!("{id}.lock");
             // A process that died before installation may have left a
-            // sidecar. Reuse it; never replace or unlink a lock inode.
+            // sidecar. Reuse it; never replace or unlink an existing lock.
             let existing = open(&self.dir, &lock, true)?;
             // Reserve space for both names before creating either. The
             // staging name becomes the journal, even at the capacity limit.
             self.directory(1 + usize::from(existing.is_none()))?
                 .try_for_each(|item| item.map(drop))?;
-            let sidecar = match existing {
-                Some(file) => file,
-                None => exclusive(&self.dir, &lock)?,
+            let create = |sidecar: &mut File| {
+                sidecar.try_lock().map_err(|_| Code::Unavailable)?;
+                (self.sync)(sidecar).map_err(|_| Code::Unavailable)?;
+                install(&self.dir, &name, &bytes, self.sync)
             };
-            sidecar.try_lock().map_err(|_| Code::Unavailable)?;
-            (self.sync)(&sidecar).map_err(|_| Code::Unavailable)?;
-            install(&self.dir, &name, &bytes, self.sync)?;
+            match existing {
+                Some(mut file) => create(&mut file)?,
+                None => exclusive(&self.dir, &lock, create)?,
+            }
         }
         Ok(receipt(id, op, Revision(0), Durability::ProcessCrash))
     }
@@ -403,6 +414,15 @@ impl Files {
     }
 }
 
+fn rename_error(error: Errno) -> Code {
+    // POSIX rename does not guarantee an unchanged destination on EIO.
+    if error == Errno::IO {
+        Code::Uncertain
+    } else {
+        errno(error)
+    }
+}
+
 fn install(
     dir: &File,
     name: &str,
@@ -410,17 +430,12 @@ fn install(
     sync: impl Fn(&File) -> io::Result<()>,
 ) -> Result<(), Code> {
     let stage = format!(".moly-create-{}", Uuid::new_v4());
-    let mut file = exclusive(dir, &stage)?;
-    let result = (|| {
+    exclusive(dir, &stage, |file| {
         file.write_all(bytes)
-            .and_then(|()| sync(&file))
+            .and_then(|()| sync(file))
             .map_err(|_| Code::Unavailable)?;
-        fs::renameat_with(dir, &stage, dir, name, fs::RenameFlags::NOREPLACE).map_err(errno)
-    })();
-    if result.is_err() {
-        let _ = fs::unlinkat(dir, &stage, fs::AtFlags::empty());
-    }
-    result?;
+        fs::renameat_with(dir, &stage, dir, name, fs::RenameFlags::NOREPLACE).map_err(rename_error)
+    })?;
     sync(dir).map_err(|_| Code::Uncertain)
 }
 
