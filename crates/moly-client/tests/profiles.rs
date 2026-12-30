@@ -1,7 +1,96 @@
 //! Portable configuration contract through the public Client SDK.
-use moly_client::profile::{Catalog, Error};
+use moly_client::profile::{Bindings, Catalog, Error};
 
 const WORK: &str = r#"{"provider":"gateway","model":"family/model:λ","sessionStore":"workspace","credentialStore":"account","credentialRef":"work-api-key"}"#;
+
+const POLICY: &str = r#"{"work":{"id":"approved","provider":"gateway","sessionStore":"workspace","credentialStore":"account","credentialRef":"work-api-key"}}"#;
+
+#[test]
+fn host_authorizes_one_combination_not_a_cartesian_product() -> Result<(), Error> {
+    let second = r#""other":{"id":"second","provider":"other","sessionStore":"memory","credentialStore":"local","credentialRef":"personal"}"#;
+    let policy = format!("{},{second}}}", &POLICY[..POLICY.len() - 1]);
+    let allowed = Bindings::parse(&policy)?;
+    for alias in ["approved", "APPROVED"] {
+        assert!(matches!(
+            Bindings::parse(&policy.replace("second", alias)),
+            Err(Error::InvalidBindings)
+        ));
+    }
+    let catalog = format!(r#"{{"work":{WORK}}}"#);
+    let input = Catalog::parse(&catalog)?;
+    let bound = allowed.bind(input.resolve("work")?)?;
+    assert_eq!(bound.binding(), "approved");
+    assert_eq!(bound.selection().model(), "family/model:λ");
+    for (before, after) in [
+        (r#""work""#, r#""Work""#),
+        (r#""work""#, r#""unlisted""#),
+        (r#""work""#, r#""other""#),
+        ("gateway", "other"),
+        ("workspace", "memory"),
+        ("account", "local"),
+        ("work-api-key", "personal"),
+        (r#","credentialRef":"work-api-key""#, ""),
+    ] {
+        let changed = Catalog::parse(&catalog.replace(before, after))?;
+        let selected = changed.resolve(changed.names().next().ok_or(Error::UnknownProfile)?)?;
+        assert!(matches!(
+            allowed.bind(selected),
+            Err(Error::UnavailableBinding)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn host_policy_cannot_be_smuggled_in_the_requested_settings() -> Result<(), Error> {
+    let catalog = format!(r#"{{"work":{WORK}}}"#);
+    assert!(
+        Catalog::parse(&catalog.replace(r#""model":"#, r#""id":"approved","model":"#)).is_err()
+    );
+    let selected = Catalog::parse(&catalog)?;
+    let empty = Bindings::parse("{}")?;
+    assert!(matches!(
+        empty.bind(selected.resolve("work")?),
+        Err(Error::UnavailableBinding)
+    ));
+    for input in [
+        catalog,
+        POLICY.replace("approved", "/bin/program"),
+        POLICY.replace("approved", "ok\",\"command\":\"not-an-id"),
+        POLICY.replace("approved", "ok\",\"i\\u0064\":\"alias"),
+        POLICY.replace(r#""account""#, "null"),
+        POLICY.replace("account", "../store"),
+        format!("{}{}", POLICY, " ".repeat(65536)),
+    ] {
+        assert!(matches!(
+            Bindings::parse(&input),
+            Err(Error::InvalidBindings)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_keyless_host_binding_does_not_accept_a_reference() -> Result<(), Error> {
+    let key = r#","credentialRef":"work-api-key""#;
+    let allowed = Bindings::parse(&POLICY.replace(key, ""))?;
+    let input = Catalog::parse(&format!(r#"{{"work":{WORK}}}"#))?;
+    assert!(matches!(
+        allowed.bind(input.resolve("work")?),
+        Err(Error::UnavailableBinding)
+    ));
+    let profile = WORK.replace(key, "").replace("family/model:λ", "variant");
+    let input = Catalog::parse(&format!(r#"{{"work":{profile}}}"#))?;
+    let bound = allowed.bind(input.resolve("work")?)?;
+    assert_eq!(
+        serde_json::to_value(bound).ok(),
+        Some(serde_json::json!({
+            "name":"work", "binding":"approved", "model":"variant", "provider":"gateway",
+            "sessionStore":"workspace", "credentialStore":"account"
+        }))
+    );
+    Ok(())
+}
 
 #[test]
 fn catalogs_are_strict_named_objects() -> Result<(), Error> {
