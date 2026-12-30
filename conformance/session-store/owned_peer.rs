@@ -1,5 +1,10 @@
 //! Exercise ownership loss across real child processes, not durable storage.
 use super::super::live::{entry, id};
+use super::Refusal::RecoveryCapacity;
+use super::recovery::{
+    Decision, Pin,
+    Selection::{self, Preserve, SelectEnd},
+};
 use super::{Failure, Reconciled, Writer};
 use moly_protocol::{
     SessionId,
@@ -181,6 +186,127 @@ async fn exact_retry_confirms_publication_without_overwriting_newer_selection() 
         }
         writer.release().await?; // The peer rejects extra writes.
     }
+    Ok(())
+}
+
+fn inspect_attempt(writer: &Writer) -> Test<Pin> {
+    let review = writer
+        .inspect_recovery()?
+        .ok_or("missing recovery evidence")?;
+    assert!(review.open_run == Some(id(1)));
+    let attempt = review.attempt.ok_or("missing dispatch")?;
+    assert!(attempt.dispatch_id == id(4) && attempt.call.id == "c0");
+    Ok(review.pin)
+}
+
+fn interrupt(selection: Selection) -> Decision {
+    Decision::CloseInterrupted {
+        run_id: id(1),
+        acknowledge_after_inspection: Some(id(4)),
+        selection,
+    }
+}
+
+#[tokio::test]
+async fn lost_recovery_receipts_fence_decisions_until_explicit_reconciliation() -> Test {
+    let dir = tempfile::tempdir()?;
+    for scenario in ["recovery_published", "recovery_before"] {
+        let marker = dir.path().join(scenario);
+        let mut writer = open(scenario, &marker).await?;
+        let old = writer.view.grant.claim;
+        let prior = inspect_attempt(&writer)?;
+        let blocked = inspect_attempt(&writer)?;
+        let pin = inspect_attempt(&writer)?;
+        assert!(matches!(
+            writer.recover(pin, interrupt(SelectEnd), 42).await,
+            Err(Failure::Store(Error::Uncertain))
+        ));
+        assert!(marker.exists() && writer.is_fenced());
+        assert!(matches!(writer.inspect_recovery(), Err(Failure::Fenced)));
+        assert!(matches!(
+            writer.recover(blocked, interrupt(Preserve), 43).await,
+            Err(Failure::Fenced)
+        ));
+        assert!(writer.pending.is_some());
+        assert_eq!(writer.view.grant.summary.revision.0, 5);
+        let outcome = writer.reconcile(None).await?;
+        assert!(!writer.is_fenced() && writer.pending.is_none());
+        assert!(writer.view.grant.claim != old);
+        if scenario == "recovery_published" {
+            // The peer checks the original operation, base and both record strings.
+            assert_eq!(outcome, Reconciled::Published);
+            assert_eq!(writer.view.grant.summary.revision.0, 7);
+            assert_eq!(writer.view.grant.guaranteed_commits, 7);
+            assert!(writer.inspect_recovery()?.is_none());
+        } else {
+            assert_eq!(outcome, Reconciled::NotPublished);
+            assert_eq!(writer.view.grant.summary.revision.0, 5);
+            assert_eq!(writer.view.grant.guaranteed_commits, 8);
+            assert!(matches!(
+                writer.recover(prior, interrupt(SelectEnd), 42).await,
+                Err(Failure::StaleInspection)
+            ));
+            inspect_attempt(&writer)?;
+        }
+        writer.release().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_checks_remaining_commits_and_sequences_without_hiding_evidence() -> Test {
+    let dir = tempfile::tempdir()?;
+    for (scenario, revision, grant) in [
+        ("recovery_last", 5, 1),
+        ("recovery_empty", 5, 0),
+        ("recovery_max", u64::MAX, 8),
+    ] {
+        let mut writer = open(scenario, &dir.path().join(scenario)).await?;
+        assert_eq!(writer.view.grant.summary.revision.0, revision);
+        assert_eq!(writer.view.grant.guaranteed_commits, grant);
+        let pin = inspect_attempt(&writer)?;
+        let ack = Decision::AcknowledgeAfterInspection { dispatch_id: id(4) };
+        assert!(matches!(
+            writer.recover(pin, ack, 42).await,
+            Err(Failure::Refused(RecoveryCapacity))
+        ));
+        let pin = inspect_attempt(&writer)?;
+        let result = writer.recover(pin, interrupt(SelectEnd), 42).await;
+        if scenario == "recovery_last" {
+            result?;
+            assert_eq!(writer.view.grant.guaranteed_commits, 0);
+            assert!(writer.inspect_recovery()?.is_none());
+        } else {
+            assert!(matches!(result, Err(Failure::Refused(RecoveryCapacity))));
+            inspect_attempt(&writer)?;
+        }
+        assert!(!writer.is_fenced() && writer.pending.is_none());
+        writer.release().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn identical_evidence_and_claim_do_not_make_inspections_transferable() -> Test {
+    let dir = tempfile::tempdir()?;
+    let mut first = open("recovery_stale", &dir.path().join("first")).await?;
+    let mut second = open("recovery_stale", &dir.path().join("second")).await?;
+    assert!(first.view.grant.claim == second.view.grant.claim);
+    assert!(first.view.entries == second.view.entries);
+    let pin = inspect_attempt(&first)?;
+    assert!(matches!(
+        second.recover(pin, interrupt(SelectEnd), 42).await,
+        Err(Failure::StaleInspection)
+    ));
+    inspect_attempt(&second)?;
+    let foreign = inspect_attempt(&first)?;
+    first.release().await?;
+    second.release().await?;
+    // After release, reject all recovery before checking individual pins.
+    assert!(matches!(
+        second.recover(foreign, interrupt(SelectEnd), 42).await,
+        Err(Failure::Fenced)
+    ));
     Ok(())
 }
 

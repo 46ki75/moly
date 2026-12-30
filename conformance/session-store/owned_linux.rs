@@ -3,11 +3,16 @@ use super::super::{
     Refusal,
     live::{entry, grant, id, run},
 };
+use super::recovery::{Decision, Selection};
 use super::{Failure, Writer};
+use crate::core::reconstruction::{Blocked, project};
 use moly_protocol::{
     SessionId,
-    history::v2::Inspection,
-    model::ComponentCommand,
+    history::{
+        EntryId,
+        v2::{Disposition, EntryData, Inspection},
+    },
+    model::{ComponentCommand, ModelMessage},
     store::{
         Code, Command, Durability, HistoryVersion, MAX_ITEMS, OperationId, Protocol, Revision,
     },
@@ -56,6 +61,10 @@ impl Fixture {
     }
 
     async fn seed(entries: &[String]) -> Result<Self, Error> {
+        Self::seed_at(entries, None).await
+    }
+
+    async fn seed_at(entries: &[String], head: Option<EntryId>) -> Result<Self, Error> {
         let empty = grant(0, 0);
         let session_id = empty.summary.session_id;
         let fixture = Self {
@@ -94,7 +103,7 @@ impl Fixture {
                         operation_id: OperationId(SessionId::new().0),
                         base_revision: Revision(base),
                         revision: Revision(revision),
-                        head: None,
+                        head,
                         entries: batch.to_vec(),
                     })
                     .await?;
@@ -132,21 +141,216 @@ async fn a_pair_spends_one_grant_and_cannot_be_released_twice() -> Test {
         .collect();
     let fixture = Fixture::seed(&entries).await?;
     let mut writer = fixture.open().await?;
-    let ack = entry(5, &json!({"kind":"acknowledge", "dispatch_id":id(4)}));
-    let end = json!({"type":"entry", "id":id(6), "parent_id":id(4),
-        "sequence":6, "timestamp_ms":0,
-        "data":{"kind":"end","run_id":id(1),"disposition":"interrupted"}})
-    .to_string();
-    writer.commit(None, vec![ack, end]).await?;
+    let review = writer.inspect_recovery()?.expect("open");
+    assert!(review.history.selection.head.is_none() && review.open_run == Some(id(1)));
+    let dispatch = review.attempt.expect("unknown outcome");
+    assert!(dispatch.dispatch_id == id(4) && dispatch.call.id == "c0");
+    writer
+        .recover(
+            review.pin,
+            Decision::CloseInterrupted {
+                run_id: id(1),
+                acknowledge_after_inspection: Some(id(4)),
+                selection: Selection::Preserve,
+            },
+            u64::MAX,
+        )
+        .await?;
     assert_eq!(writer.view.grant.guaranteed_commits, 99_998);
     let mut fresh = fixture.reopen(&mut writer).await?;
     assert!(matches!(writer.release().await, Err(Failure::Fenced)));
     assert!(matches!(writer.reconcile(None).await, Err(Failure::Fenced)));
     assert_eq!(fresh.view.grant.guaranteed_commits, 99_998);
     assert_eq!(fresh.view.grant.summary.revision.0, 6);
+    assert!(fresh.view.entries == writer.view.entries && fresh.view.entries.starts_with(&entries));
+    let tail = &fresh.view.recording.history.entries[4..];
+    for (index, e) in tail.iter().enumerate() {
+        assert!(e.parent_id == Some(id(4)) && e.timestamp_ms == u64::MAX);
+        assert_eq!(e.sequence, 5 + index as u64);
+    }
+    assert!(matches!(tail[0].data, EntryData::Acknowledge { dispatch_id } if dispatch_id == id(4)));
+    assert!(matches!(tail[1].data,
+        EntryData::End { run_id, disposition: Disposition::Interrupted } if run_id == id(1)
+    ));
+    assert!(fresh.inspect_recovery()?.is_none());
     let view = evidence(&fresh);
     assert!(view.selected.is_empty() && view.open_run.is_none() && view.unacknowledged.is_none());
     fresh.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn selecting_an_interrupted_end_preserves_steering_but_not_provisional_context() -> Test {
+    let mut steps = run(1);
+    steps.pop(); // Accepted steering followed by a provisional final answer.
+    let entries: Vec<_> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, d)| entry(i + 1, d))
+        .collect();
+    let fixture = Fixture::seed(&entries).await?;
+    let mut writer = fixture.open().await?;
+    let report = writer.inspect_recovery()?.expect("interrupted");
+    assert!(report.attempt.is_none());
+    assert!(matches!(
+        project(report.history),
+        Err(Blocked::Unsettled { .. })
+    ));
+    let close = |run_id, acknowledge_after_inspection| Decision::CloseInterrupted {
+        run_id,
+        acknowledge_after_inspection,
+        selection: Selection::SelectEnd,
+    };
+    // A confirmed result cannot be reclassified as an unknown effect.
+    for wrong in [
+        close(id(2), None),
+        close(id(1), Some(id(4))),
+        Decision::AcknowledgeAfterInspection { dispatch_id: id(4) },
+    ] {
+        let pin = writer.inspect_recovery()?.expect("interrupted").pin;
+        assert!(matches!(
+            writer.recover(pin, wrong, 1).await,
+            Err(Failure::InvalidRecovery)
+        ));
+    }
+    let pin = writer.inspect_recovery()?.expect("interrupted").pin;
+    writer.recover(pin, close(id(1), None), 2).await?;
+    let mut fresh = fixture.reopen(&mut writer).await?;
+    assert!(fresh.inspect_recovery()?.is_none());
+    assert!(fresh.view.entries == writer.view.entries && fresh.view.entries.starts_with(&entries));
+    let history = &fresh.view.recording.history;
+    let end = history.entries.last().expect("closed");
+    assert!(matches!(
+        end.data,
+        EntryData::End {
+            disposition: Disposition::Interrupted,
+            ..
+        }
+    ));
+    assert!(end.parent_id == Some(id(7)) && history.selection.head == Some(end.id));
+    let context = project(history).expect("settled");
+    assert!(context.assistants.is_empty());
+    assert!(matches!(context.messages.as_slice(), [
+        ModelMessage::User { text: start }, ModelMessage::User { text: steer }
+    ] if start == "x" && steer == "y"));
+    fresh.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_targets_the_hidden_attempt_not_a_reused_provider_id_on_the_selected_branch()
+-> Test {
+    let mut entries: Vec<_> = run(1)
+        .iter()
+        .enumerate()
+        .map(|(i, d)| entry(i + 1, d))
+        .collect();
+    // A second run at the root reuses "c0" for a different request.
+    entries.push(
+        json!({"type":"entry", "id":id(9), "parent_id":null,
+        "sequence":9, "timestamp_ms":0, "data":{"kind":"start","text":"second"}})
+        .to_string(),
+    );
+    entries.push(entry(
+        10,
+        &json!({"kind":"assistant","text":null,
+        "tool_calls":[{"id":"c0","name":"other","arguments":{"n":2}}]}),
+    ));
+    entries.push(entry(
+        11,
+        &json!({"kind":"admit","assistant_id":id(10),"max_output_bytes":[4]}),
+    ));
+    entries.push(entry(
+        12,
+        &json!({"kind":"dispatch","assistant_id":id(10),"call_index":0}),
+    ));
+    let fixture = Fixture::seed_at(&entries, Some(id(8))).await?;
+    let mut writer = fixture.open().await?;
+    let review = writer.inspect_recovery()?.expect("open");
+    assert!(review.history.selection.head == Some(id(8)) && review.open_run == Some(id(9)));
+    let attempt = review.attempt.expect("unknown");
+    assert!(attempt.dispatch_id == id(12) && attempt.call.id == "c0");
+    assert!(attempt.call.name == "other" && attempt.call.arguments == json!({"n":2}));
+    let close = |run_id, acknowledge_after_inspection| Decision::CloseInterrupted {
+        run_id,
+        acknowledge_after_inspection,
+        selection: Selection::Preserve,
+    };
+    for wrong in [
+        close(id(9), None),
+        close(id(9), Some(id(4))),
+        close(id(1), Some(id(12))),
+        Decision::AcknowledgeAfterInspection { dispatch_id: id(4) },
+    ] {
+        let pin = writer.inspect_recovery()?.expect("open").pin;
+        assert!(matches!(
+            writer.recover(pin, wrong, 1).await,
+            Err(Failure::InvalidRecovery)
+        ));
+    }
+    let pin = writer.inspect_recovery()?.expect("open").pin;
+    writer.recover(pin, close(id(9), Some(id(12))), 2).await?;
+    let mut fresh = fixture.reopen(&mut writer).await?;
+    assert!(fresh.inspect_recovery()?.is_none());
+    assert_eq!(fresh.view.grant.guaranteed_commits, 99_998);
+    assert!(fresh.view.entries.starts_with(&entries));
+    let history = &fresh.view.recording.history;
+    assert!(history.selection.head == Some(id(8)));
+    assert_eq!(history.selection.revision, 14);
+    assert!(
+        history.entries[12..]
+            .iter()
+            .all(|e| e.parent_id == Some(id(12)))
+    );
+    fresh.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn closed_run_with_an_unanswered_dispatch_only_accepts_targeted_acknowledgment() -> Test {
+    for disposition in ["failed", "cancelled"] {
+        let mut steps = run(1);
+        steps.truncate(4);
+        steps.push(json!({"kind":"end","run_id":id(1),"disposition":disposition}));
+        let entries: Vec<_> = steps
+            .iter()
+            .enumerate()
+            .map(|(i, d)| entry(i + 1, d))
+            .collect();
+        let fixture = Fixture::seed(&entries).await?;
+        let mut writer = fixture.open().await?;
+        let review = writer.inspect_recovery()?.expect("unanswered");
+        assert!(review.open_run.is_none());
+        assert!(review.attempt.expect("dispatch").dispatch_id == id(4));
+        let close = Decision::CloseInterrupted {
+            run_id: id(1),
+            acknowledge_after_inspection: Some(id(4)),
+            selection: Selection::SelectEnd,
+        };
+        assert!(matches!(
+            writer.recover(review.pin, close, 1).await,
+            Err(Failure::InvalidRecovery)
+        ));
+        let pin = writer.inspect_recovery()?.expect("unanswered").pin;
+        writer
+            .recover(
+                pin,
+                Decision::AcknowledgeAfterInspection { dispatch_id: id(4) },
+                2,
+            )
+            .await?;
+        let mut fresh = fixture.reopen(&mut writer).await?;
+        assert!(fresh.inspect_recovery()?.is_none());
+        assert!(fresh.view.grant.summary.head.is_none());
+        assert_eq!(fresh.view.grant.summary.revision.0, 6);
+        assert!(fresh.view.entries.starts_with(&entries));
+        let last = &fresh.view.recording.history.entries[5];
+        assert!(last.parent_id == Some(id(4)));
+        assert!(
+            matches!(last.data, EntryData::Acknowledge { dispatch_id } if dispatch_id == id(4))
+        );
+        fresh.release().await?;
+    }
     Ok(())
 }
 
@@ -224,9 +428,22 @@ async fn second_page_hidden_dispatch_requires_acknowledgment_then_interrupted_cl
         writer.commit(None, vec![entry(67, &end)]).await,
         Err(Failure::Refused(Refusal::Invalid))
     ));
-    let ack = entry(67, &json!({"kind":"acknowledge", "dispatch_id":id(66)}));
-    writer.commit(None, vec![ack.clone()]).await?;
-    entries.push(ack);
+    let stale = writer.inspect_recovery()?.expect("open").pin;
+    let report = writer.inspect_recovery()?.expect("open");
+    let attempt = report.attempt.expect("unknown outcome");
+    assert!(attempt.dispatch_id == id(66) && attempt.call.id == "c31");
+    let ack = || Decision::AcknowledgeAfterInspection {
+        dispatch_id: id(66),
+    };
+    writer.recover(report.pin, ack(), 32).await?;
+    assert!(matches!(
+        writer.recover(stale, ack(), 33).await,
+        Err(Failure::StaleInspection)
+    ));
+    assert!(writer.view.entries.starts_with(&entries));
+    let last = &writer.view.recording.history.entries[66];
+    assert!(last.parent_id == Some(id(66)) && last.timestamp_ms == 32);
+    entries.push(writer.view.entries[66].clone());
     let mut acknowledged = fixture.reopen(&mut writer).await?;
     let view = evidence(&acknowledged);
     assert!(view.open_run == Some(id(1)) && view.unacknowledged.is_none());
@@ -234,11 +451,27 @@ async fn second_page_hidden_dispatch_requires_acknowledgment_then_interrupted_cl
     assert_eq!(acknowledged.view.grant.guaranteed_commits, 99_997);
 
     // The acknowledgment is a leaf; the run tip is still the dispatch.
-    let close = json!({"type":"entry", "id":id(68), "parent_id":id(66),
-        "sequence":68, "timestamp_ms":0, "data":end})
-    .to_string();
-    acknowledged.commit(None, vec![close.clone()]).await?;
-    entries.push(close);
+    let report = acknowledged.inspect_recovery()?.expect("still open");
+    assert!(report.attempt.is_none());
+    assert!(matches!(
+        acknowledged.recover(report.pin, ack(), 33).await,
+        Err(Failure::InvalidRecovery)
+    ));
+    let current = acknowledged.inspect_recovery()?.expect("still open").pin;
+    acknowledged
+        .recover(
+            current,
+            Decision::CloseInterrupted {
+                run_id: id(1),
+                acknowledge_after_inspection: None,
+                selection: Selection::Preserve,
+            },
+            34,
+        )
+        .await?;
+    let last = &acknowledged.view.recording.history.entries[67];
+    assert!(last.parent_id == Some(id(66)) && last.timestamp_ms == 34);
+    entries.push(acknowledged.view.entries[67].clone());
     let mut fresh = fixture.reopen(&mut acknowledged).await?;
     assert!(fresh.view.entries == entries);
     assert_eq!(fresh.view.grant.guaranteed_commits, 99_996);

@@ -113,6 +113,22 @@ reacquires and compares immutable history:
   failed attempts. This reference check retains one ID per acquisition
   until the writer is dropped, not in the journal.
 
+The private [recovery decision layer](../crates/moly-server/src/core/recording/owned/recovery.rs)
+uses that reconciled view, not a Client-supplied snapshot. Inspection identifies
+the open run and any unanswered dispatch across the tree, including the exact
+historical request by assistant and call index. A local pin matches only that
+writer's installed view. Any successful change or reacquisition invalidates
+prior pins, even if the revision is unchanged. Neither a pin nor a Store
+claim establishes an activation, a user's inspection or the absence of live work.
+The caller must establish those separately.
+
+An explicit decision names the dispatch to acknowledge after inspection or
+the run to close as interrupted. Closing with an outstanding attempt requires
+both targets and records both entries in one commit. Acknowledgment alone
+never moves the head. Closure explicitly keeps the old selection or selects
+the new end. The [history rules](conversation-history-v2.md#closure-and-unknown-outcomes)
+and recording budget still apply; no other execution evidence is created.
+
 No automatic restart, recreation, run continuation or tool retry. The
 host must monitor idle loss, keep the writer independent of run and
 Client lifetimes, and separately supply Store credentials. Pending commands
