@@ -421,19 +421,29 @@ def run_scenario(binary, scenario):
                 state = Path(directory) / "named.json"
                 scope = dict(provider="openai-codex", sessionStore="ephemeral",
                              credentialStore="memory", credentialRef="pilot")
-                cli = start(extra_env={
+                settings = {
                     "MOLY_PROFILE": "chat",
                     "MOLY_PROFILES": json.dumps({"chat": dict(scope, model="chosen")}),
                     "MOLY_PROFILE_BINDINGS": json.dumps({"chat": dict(scope, id="CHAT")}),
                     "MOLY_PROFILE_AUTH_STATE_CHAT": str(state),
                     "MOLY_PROFILE_KEY_CHAT": "must-not-be-sent",
                     "MOLY_PROVIDER_EXECUTABLE": "/nonexistent/provider",
-                })
+                }
+                cli = start(extra_env=settings)
                 assert not state.exists()
                 request = auth(cli, fixture, "/auth", False)["params"]
                 assert request["credential"] is None
                 assert request["options"]["model"] == "chosen"
                 assert json.loads(state.read_text())["host_id"] == request["options"]["host_id"]
+                cli.finish()
+
+                flag_state = Path(directory) / "flag.json"
+                settings.update(MOLY_PROFILE="missing", MOLY_PROFILE_AUTH_STATE_CHAT=str(flag_state))
+                cli = start(args=["--direct", "--profile", "chat"], extra_env=settings)
+                selected = auth(cli, fixture, "/auth", False)["params"]
+                assert selected["options"]["model"] == "chosen"
+                assert json.loads(flag_state.read_text())["host_id"] == selected["options"]["host_id"]
+                assert selected["options"]["host_id"] != request["options"]["host_id"]
                 assert not (Path(directory) / "auth.json").exists()
                 assert not any(key.startswith("MOLY_") for record in fixture.records()
                                for key in record.get("environment", {}))

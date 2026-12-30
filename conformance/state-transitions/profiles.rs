@@ -74,6 +74,67 @@ async fn submit(
 }
 
 #[tokio::test]
+async fn profile_flag_precedes_environment_and_never_overwrites_an_attachment()
+-> Result<(), TestError> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (directory, endpoint, mut server, listener, observer) = fixture(false).await?;
+        let env = settings(&listener)?;
+        for args in [
+            &["--profile", "local", "--direct"][..],
+            &["--connect", &endpoint, "--profile", "local"],
+            // A second CLI cannot apply its own selection to this Server.
+            &["--profile", "other", "--connect", &endpoint],
+        ] {
+            let mut cli = submit(args, &directory, &env, "first\n").await?;
+            let (headers, body, stream) = http_request(&listener).await?;
+            assert!(headers.starts_with("POST /local HTTP/1.1\r\n"));
+            assert_eq!(body["model"], "local-model");
+            assert!(!headers.contains("canary"));
+            if args.contains(&"--direct") {
+                assert!(body.get("tools").is_none());
+                assert_eq!(observer.config().await?.revision, 0);
+            } else {
+                cli.session(&server).await?;
+                assert_eq!(observer.config().await?.revision, 1);
+            }
+            respond(stream, 200, "done").await?;
+            assert_eq!(cli.finish().await?, ("done\nmoly> ".into(), String::new()));
+        }
+        observer.close();
+        server.stop().await?;
+        Ok::<_, TestError>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn unknown_flag_selection_never_retries_the_environment_profile() -> Result<(), TestError> {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let (directory, endpoint, mut server, listener, observer) = fixture(false).await?;
+        let env = settings(&listener)?;
+        let mut cli = submit(
+            &["--profile", "canary", "--connect", &endpoint],
+            &directory,
+            &env,
+            "first\n",
+        )
+        .await?;
+        tokio::select! {
+            biased;
+            _ = listener.accept() => return Err("selected an ambient profile".into()),
+            prompt = cli.prompt() => assert_eq!(prompt?, "moly> "),
+        }
+        let (_, error) = cli.finish().await?;
+        assert!(error.contains("unknown profile") && !error.contains("canary"));
+        assert_eq!(observer.config().await?.revision, 0);
+        observer.close();
+        server.stop().await?;
+        Ok::<_, TestError>(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn both_hosts_use_only_the_selected_binding_and_fresh_key_slots() -> Result<(), TestError> {
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut slots = HashSet::new();

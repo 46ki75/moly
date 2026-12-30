@@ -24,9 +24,9 @@ struct Direct {
 }
 
 impl Direct {
-    fn resolve() -> Result<Self, Error> {
+    fn resolve(named: Option<&str>) -> Result<Self, Error> {
         Ok(Self {
-            provider: resolve_provider()?,
+            provider: resolve_provider(named)?,
             client: ProviderClient,
             validated: false,
             session: None,
@@ -135,7 +135,7 @@ impl Direct {
     }
 }
 
-pub(crate) async fn run(first: First) -> Result<(), Error> {
+pub(crate) async fn run(first: First, named: Option<&str>) -> Result<(), Error> {
     let mut lines = repl::input_lines()?;
     let mut backend: Option<Direct> = None;
     let (mut line, operation) = match first {
@@ -154,7 +154,7 @@ pub(crate) async fn run(first: First) -> Result<(), Error> {
                 repl::local(Input::New);
                 Ok(())
             }
-            Input::Message(message) => match ensure_backend(&mut backend) {
+            Input::Message(message) => match ensure_backend(&mut backend, named) {
                 Ok(backend) => {
                     // Do not consume stdin here: messages and EOF queued during
                     // inference are processed only after completion/cancellation.
@@ -170,7 +170,7 @@ pub(crate) async fn run(first: First) -> Result<(), Error> {
                 }
                 Err(error) => Err(error),
             },
-            Input::Auth(operation) => match ensure_backend(&mut backend) {
+            Input::Auth(operation) => match ensure_backend(&mut backend, named) {
                 Ok(backend) => {
                     if authenticate(backend, operation, &mut lines).await? {
                         break;
@@ -204,9 +204,12 @@ pub(crate) async fn run(first: First) -> Result<(), Error> {
     Ok(())
 }
 
-fn ensure_backend(backend: &mut Option<Direct>) -> Result<&mut Direct, Error> {
+fn ensure_backend<'a>(
+    backend: &'a mut Option<Direct>,
+    named: Option<&str>,
+) -> Result<&'a mut Direct, Error> {
     if backend.is_none() {
-        *backend = Some(Direct::resolve()?);
+        *backend = Some(Direct::resolve(named)?);
     }
     Ok(backend.as_mut().expect("direct configuration resolved"))
 }
