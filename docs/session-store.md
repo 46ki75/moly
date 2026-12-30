@@ -28,6 +28,25 @@ Keep three representations separate:
   Compaction must add a summary and retained boundary, not erase the originals.
   Historical tool definitions, paths and Provider identifiers grant no authority.
 
+### Which heads can continue?
+
+A valid selection is not permission to run inference. Allow inspection
+and export at any valid head. Initially start a new run after restoration,
+rewind or fork only at the virtual root or a verified between-run boundary,
+after deriving context and validating complete
+[tool batches](model-provider-protocol.md#model-semantics)
+and required Provider replay data. Do not infer a boundary from the last
+message type. Reject mid-run cuts and unknown boundaries until an explicit
+reconstruction policy exists. Never fill gaps with sibling results, invented
+replies or repeated calls. Rewinding or forking does not resolve uncertain
+effects.
+
+For example, in the [branched fixture](../conformance/history/branched.jsonl)
+entry 7 requests two tools. The path through 9 has only one result, even
+after reaching the assistant at 20. That is legal v1 history, not a replayable
+batch. The [Provider state rules](conversation-history.md#restoration-and-provider-sessions)
+also apply: a rewind cannot blindly reuse upstream state from a later turn.
+
 ## One commit, one decision
 
 Proposed logical operation, independent of encoding:
