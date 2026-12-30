@@ -8,6 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "run_interop.rs"]
+mod run_interop;
+
 const BRANCHED: &str = include_str!("../history/branched.jsonl");
 const OTHER: &str = "00000000-0000-4000-8000-000000000001";
 
@@ -32,6 +35,7 @@ struct Peer {
     output: BufReader<ChildStdout>,
     id: u32,
     phase: store::Phase,
+    history: store::HistoryVersion,
 }
 
 impl Peer {
@@ -40,7 +44,7 @@ impl Peer {
         let raw =
             json!({"type":"request","version":1,"method":method,"id":self.id,"params":params});
         assert!(
-            matches!(store::Request::decode_in(raw.to_string().as_bytes(),self.phase,self.id-1),
+            matches!(store::Request::decode_for(self.history,raw.to_string().as_bytes(),self.phase,self.id-1),
             Err(store::Error::Rejected{id,code:actual}) if id==self.id && code==actual)
         );
         checked(writeln!(self.input, "{raw}"), "raw request");
@@ -66,11 +70,16 @@ impl Peer {
     fn exchange(&mut self, method: &str, params: &Value) -> Result<Value, Value> {
         self.id += 1;
         let frame =
-            json!({"version":1,"type":"request","id":self.id,"method":method,"params":params});
-        let request = checked(
-            store::Request::decode(frame.to_string().as_bytes()),
-            "request",
-        );
+            json!({"version":1,"type":"request","id":self.id,"method":method,"params":params})
+                .to_string();
+        let request = match self.history {
+            // Some v1 cases deliberately send valid calls before the required phase.
+            store::HistoryVersion::V1 => store::Request::decode(frame.as_bytes()),
+            store::HistoryVersion::V2 => {
+                store::Request::decode_for(self.history, frame.as_bytes(), self.phase, self.id - 1)
+            }
+        };
+        let request = checked(request, "request");
         let mut bytes = checked(request.encode(), "encode");
         bytes.push(b'\n');
         checked(self.input.write_all(&bytes), "write");
@@ -700,6 +709,7 @@ fn with_peer(exercise: impl FnOnce(&mut Peer) + Send + 'static) {
             output,
             id: 0,
             phase: store::Phase::New,
+            history: store::HistoryVersion::V1,
         };
         exercise(&mut peer);
         drop(peer.input);

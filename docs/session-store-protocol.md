@@ -13,10 +13,9 @@ MPP v2 and [conversation history v1](conversation-history.md) are unchanged.
 The executable Python stdio peer is a conformance fixture for synthetic inputs
 only. It does not establish crash durability or coordination across processes.
 The separate Rust executable implements the modes below. Both bundled modes
-and this reference peer currently support **only history v1**. The Rust
-protocol codec and process client can also negotiate history v2 with an
-explicitly compatible peer. There is no
-Agent Server integration or CLI save/resume yet.
+and the Python peer support history v1 and [history v2](conversation-history-v2.md),
+one negotiated format per channel. There is no Agent Server integration or
+CLI save/resume yet.
 See the [Session Store proposal](session-store.md) for future product behavior.
 
 ## Volatile reference implementation
@@ -85,7 +84,10 @@ backends. Each LF-terminated line contains a typed record and the lowercase
 hex SHA-256 of the previous raw digest (initially 32 zero bytes) followed
 by the record's compact UTF-8 JSON bytes. Require the exact encoding.
 The version-1 creation record binds namespace, session, operation and
-original header. Each commit records the operation ID, base and new
+original header. This journal version is independent of the history
+version in the header. Both history formats use the same filenames and
+locks. Prefer separate namespaces: discovery fails if it encounters a
+session in the other format. Each commit records the operation ID, base and new
 revisions, nullable head and exact entry strings, never a claim or RPC.
 The chain detects accidental changes, not a forged history or removal of
 a complete suffix. Validate the whole tree, operation sequence and **every**
@@ -105,7 +107,7 @@ discovery of that journal. The scanner can verify a complete prefix, but
 v1 cannot report its boundary with a loss warning. Do **not** interpret
 failure as absence or try to append to the damaged file.
 
-In addition to the v1 limits, allow 100,000 commits per journal, 4 MiB
+In addition to the MSSP limits, allow 100,000 commits per journal, 4 MiB
 per line before LF, 192 MiB per file and 100,000 directory entries
 including dot entries, sidecars and staging residue. Listing retains at
 most one page plus a lookahead and finishes a page after inspecting
@@ -288,6 +290,8 @@ are immutable, even on abandoned branches. Apply these checks in order:
 4. Validate the entire resulting tree under the negotiated version, including
    identities, ancestry, call correlations, selected head and (for v2) run and
    effect transitions, before publication (`invalid_params`).
+   Exceeding capacity, including a v2 result exceeding the compact byte
+   budget admitted for that call, is `limit_exceeded`.
    Publish all changes and the retry decision together or none.
 
 The ordering above applies to well-formed requests. Check the envelope,

@@ -3,7 +3,7 @@
 use super::tree::{Append, Decision, Tree, receipt};
 use moly_protocol::{
     SessionId,
-    store::{Availability, Claim, Code, Command, Durability, Reply, Revision},
+    store::{Availability, Claim, Code, Command, Durability, HistoryVersion, Reply, Revision},
 };
 use std::{
     collections::BTreeMap,
@@ -29,8 +29,8 @@ impl Default for Capacity {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Memory {
+    history: HistoryVersion,
     sessions: BTreeMap<Uuid, Session>,
     capacity: Capacity,
 }
@@ -57,6 +57,14 @@ impl Session {
 }
 
 impl Memory {
+    pub fn new(history: HistoryVersion) -> Self {
+        Self {
+            history,
+            sessions: BTreeMap::new(),
+            capacity: Capacity::default(),
+        }
+    }
+
     pub fn execute(&mut self, command: &Command) -> Result<Reply, Code> {
         match command {
             Command::Create {
@@ -71,7 +79,7 @@ impl Memory {
                         return Err(Code::LimitExceeded);
                     }
                     self.capacity.bytes -= header.len();
-                    let tree = Tree::new(*session_id, *operation_id, header.clone());
+                    let tree = Tree::new(self.history, *session_id, *operation_id, header.clone());
                     self.sessions
                         .insert(session_id.0, Session { tree, claim: None });
                 }

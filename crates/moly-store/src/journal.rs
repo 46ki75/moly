@@ -1,10 +1,10 @@
 //! Private, versioned JSONL representation. Never an MSSP transcript.
 //! Publication, synchronization, and claims belong to the filesystem adapter.
-use super::tree::{Append, Decision, Tree, selection};
+use super::tree::{Append, Decision, Snapshot, Tree, selection};
 use moly_protocol::{
     SessionId,
-    history::{EntryId, ExportScope, HistoryRecord, MAX_RECORD_BYTES, MAX_SNAPSHOT_BYTES},
-    store::{Code, MAX_ITEMS, OperationId, Revision},
+    history::{EntryId, HistoryRecord, MAX_RECORD_BYTES, MAX_SNAPSHOT_BYTES, v2},
+    store::{Code, HistoryVersion, MAX_ITEMS, OperationId, Revision},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -137,8 +137,9 @@ pub(super) fn load(
     reader: impl BufRead,
     namespace: &str,
     session: SessionId,
+    history: HistoryVersion,
 ) -> Result<Journal, Code> {
-    let (verified, complete) = scan(reader, namespace, session, MAX_SNAPSHOT_BYTES)?;
+    let (verified, complete) = scan(reader, namespace, session, history, MAX_SNAPSHOT_BYTES)?;
     // V1 cannot report a recovery boundary with a loss warning. Never
     // expose a verified prefix as a complete, writable journal.
     if !complete {
@@ -153,6 +154,7 @@ fn scan(
     mut reader: impl BufRead,
     namespace: &str,
     session: SessionId,
+    history: HistoryVersion,
     snapshot_limit: usize,
 ) -> Result<(Journal, bool), Code> {
     let mut tree = None;
@@ -200,7 +202,7 @@ fn scan(
                 {
                     return Err(Code::Corrupt);
                 }
-                tree = Some(Tree::new(session, operation_id, header));
+                tree = Some(Tree::new(history, session, operation_id, header));
             }
             Record::Commit(append) => {
                 let current = tree.as_mut().ok_or(Code::Corrupt)?;
@@ -235,14 +237,15 @@ fn scan(
     ))
 }
 
-fn compact(record: HistoryRecord) -> Result<usize, Code> {
+fn compact(record: impl Serialize) -> Result<usize, Code> {
     serde_json::to_vec(&record)
         .map(|b| b.len() + 1)
         .map_err(|_| Code::Corrupt)
 }
 
 // Validate the full tree once. With strictly ordered immutable entries a
-// later suffix cannot repair invalid ancestry or earlier tool correlations.
+// later suffix cannot repair ancestry, tool correlations or run order.
+// Unfinished runs and unanswered dispatches are valid v2 prefixes.
 // Head references and both size budgets, however, must hold at every cut.
 fn check_boundaries(
     tree: &Tree,
@@ -255,28 +258,49 @@ fn check_boundaries(
             Code::Unsupported => Code::Unsupported,
             _ => Code::Corrupt,
         })?;
-    if history.header.scope != ExportScope::FullTree
-        || history.header.session_id != tree.id
-        || history.entries.len() != tree.entries.len()
-    {
-        return Err(Code::Corrupt);
+    match history {
+        Snapshot::V1(h) => check_cuts(
+            tree,
+            boundaries,
+            snapshot_limit,
+            compact(HistoryRecord::Session(h.header))?,
+            h.entries
+                .into_iter()
+                .map(|e| (e.id, e.sequence, HistoryRecord::Entry(e))),
+        ),
+        Snapshot::V2(h) => check_cuts(
+            tree,
+            boundaries,
+            snapshot_limit,
+            compact(v2::HistoryRecord::Session(h.header))?,
+            h.entries
+                .into_iter()
+                .map(|e| (e.id, e.sequence, v2::HistoryRecord::Entry(e))),
+        ),
     }
+}
+
+fn check_cuts<R: Serialize>(
+    tree: &Tree,
+    boundaries: &[Boundary],
+    snapshot_limit: usize,
+    mut encoded: usize,
+    mut typed: impl Iterator<Item = (EntryId, u64, R)>,
+) -> Result<(), Code> {
     let mut original = tree.header.len() + 1;
-    let mut encoded = compact(HistoryRecord::Session(history.header))?;
-    let mut typed = history.entries.into_iter();
     let mut known = BTreeSet::new();
     let mut last = 0;
     let mut start = 0;
     for cut in boundaries {
         for raw in &tree.entries[start..cut.count] {
-            let entry = typed.next().ok_or(Code::Corrupt)?;
-            if entry.sequence <= last || entry.sequence > cut.revision.0 {
+            let (id, sequence, record) = typed.next().ok_or(Code::Corrupt)?;
+            if sequence <= last || sequence > cut.revision.0 {
                 return Err(Code::Corrupt);
             }
-            last = entry.sequence;
-            known.insert(entry.id);
+            last = sequence;
+            known.insert(id);
             original += raw.len() + 1;
-            encoded += compact(HistoryRecord::Entry(entry))?;
+            encoded += compact(record)?;
         }
         if cut.head.is_some_and(|id| !known.contains(&id))
             || original.max(encoded) + selection(cut.head, cut.revision)?.len() + 1 > snapshot_limit

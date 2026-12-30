@@ -7,7 +7,10 @@ use super::{
 };
 use moly_protocol::{
     SessionId,
-    store::{Availability, Claim, Code, Command, Durability, OperationId, Reply, Revision},
+    store::{
+        Availability, Claim, Code, Command, Durability, HistoryVersion, OperationId, Reply,
+        Revision,
+    },
 };
 use rustix::{
     fs::{self, Mode, OFlags, ResolveFlags},
@@ -135,6 +138,7 @@ struct Owner {
 }
 
 pub(super) struct Files {
+    history: HistoryVersion,
     dir: File,
     namespace: String,
     owners: HashMap<Uuid, Owner>,
@@ -143,7 +147,7 @@ pub(super) struct Files {
 }
 
 impl Files {
-    pub fn bind(root: &Path, namespace: &str) -> Result<Self, Code> {
+    pub fn bind(root: &Path, namespace: &str, history: HistoryVersion) -> Result<Self, Code> {
         if !root.is_absolute() {
             return Err(Code::InvalidParams);
         }
@@ -167,6 +171,7 @@ impl Files {
         private_directory(&dir)?;
         parent.sync_all().map_err(|_| Code::Unavailable)?;
         Ok(Self {
+            history,
             dir,
             namespace: namespace.into(),
             owners: HashMap::new(),
@@ -215,7 +220,7 @@ impl Files {
     fn create(&self, id: SessionId, op: OperationId, header: &str) -> Result<Reply, Code> {
         let name = format!("{id}.jsonl");
         if let Some(file) = open(&self.dir, &name, true)? {
-            let saved = journal::load(BufReader::new(&file), &self.namespace, id)?;
+            let saved = journal::load(BufReader::new(&file), &self.namespace, id, self.history)?;
             saved.tree.retry_create(op, header)?;
             // The operation already reached the journal. A failed
             // re-sync cannot establish its durability or nonpublication.
@@ -247,7 +252,7 @@ impl Files {
 
     fn load(&self, id: SessionId, write: bool) -> Result<(File, Journal), Code> {
         let file = open(&self.dir, &format!("{id}.jsonl"), write)?.ok_or(Code::NotFound)?;
-        let saved = journal::load(BufReader::new(&file), &self.namespace, id)?;
+        let saved = journal::load(BufReader::new(&file), &self.namespace, id, self.history)?;
         Ok((file, saved))
     }
 

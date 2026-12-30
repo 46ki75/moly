@@ -4,7 +4,7 @@ use moly_protocol::{history::EntryId, store::OperationId};
 
 #[test]
 fn capacity_is_shared_and_only_charged_for_new_successful_writes() -> Result<(), Code> {
-    let mut store = Memory::default();
+    let mut store = Memory::new(HistoryVersion::V1);
     let create = |session_id| Command::Create {
         session_id,
         operation_id: OperationId(Uuid::new_v4()),

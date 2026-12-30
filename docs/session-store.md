@@ -120,7 +120,7 @@ of an RPC ID, claim, connection or tool call. Serialize decisions per session:
 ### First filesystem candidate
 
 The [experimental Linux implementation](session-store-protocol.md#linux-jsonl-implementation)
-supports v1 trees independently of the runtime. The table below describes
+supports v1 and v2 trees independently of the runtime. The table below describes
 the recovery **target**. MSSP v1 cannot report a prefix with a recovery
 warning, so ordinary reads of a torn journal fail closed for now.
 
@@ -302,10 +302,9 @@ trees. A checkpoint is separate again.
 ## Before enabling real persistence
 
 The [wire conformance tests](../conformance/README.md#session-store-protocol)
-cover v1 records with a non-Rust peer and both bundled backends.
-The host can also explicitly request history v2. Add matching support in
-the bundled Stores and peer, add warned prefix recovery
-and exercise persistence through the Agent Server. Verify the CLI default and opt-out together,
+cover both history versions with a non-Rust peer and both bundled backends.
+Add warned prefix recovery and exercise persistence through the Agent Server.
+Verify the CLI default and opt-out together,
 including unsupported peers, unavailable bindings and no Store access
 for `--no-session`. The [current probes](../conformance/README.md#session-store-experiment)
 exercise a candidate, not a conforming backend.

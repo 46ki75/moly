@@ -44,20 +44,26 @@ fn private_directories_and_regular_single_link_files_only() -> Result<(), Code> 
     let folder = root();
     let path = folder.path();
     assert!(matches!(
-        Files::bind(Path::new("."), "a"),
+        Files::bind(Path::new("."), "a", HistoryVersion::V1),
         Err(Code::InvalidParams)
     ));
     disk::set_permissions(path, disk::Permissions::from_mode(0o750)).expect("open root");
-    assert!(matches!(Files::bind(path, "a"), Err(Code::Denied)));
+    assert!(matches!(
+        Files::bind(path, "a", HistoryVersion::V1),
+        Err(Code::Denied)
+    ));
     assert!(!path.join("a").exists());
     disk::set_permissions(path, disk::Permissions::from_mode(0o700)).expect("private root");
     symlink(path, path.join("alias")).expect("link");
     assert!(matches!(
-        Files::bind(&path.join("alias"), "a"),
+        Files::bind(&path.join("alias"), "a", HistoryVersion::V1),
         Err(Code::Denied)
     ));
-    assert!(matches!(Files::bind(path, "alias"), Err(Code::Denied)));
-    let mut store = Files::bind(path, "a")?;
+    assert!(matches!(
+        Files::bind(path, "alias", HistoryVersion::V1),
+        Err(Code::Denied)
+    ));
+    let mut store = Files::bind(path, "a", HistoryVersion::V1)?;
     let dir = path.join("a");
     assert_eq!(dir.metadata().expect("dir").mode() & 0o7777, 0o700);
     let id = SessionId::new();
@@ -92,7 +98,7 @@ fn private_directories_and_regular_single_link_files_only() -> Result<(), Code> 
 #[test]
 fn transaction_gate_excludes_readers_and_writers_but_does_not_hold_the_claim() -> Result<(), Code> {
     let folder = root();
-    let mut store = Files::bind(folder.path(), "a")?;
+    let mut store = Files::bind(folder.path(), "a", HistoryVersion::V1)?;
     let id = SessionId::new();
     let cmd = create(id);
     let gate = File::open(folder.path().join("a")).expect("transaction gate");
@@ -134,7 +140,7 @@ fn transaction_gate_excludes_readers_and_writers_but_does_not_hold_the_claim() -
 #[test]
 fn discovery_and_creation_share_name_capacity_and_page_work_is_bounded() -> Result<(), Code> {
     let folder = root();
-    let mut store = Files::bind(folder.path(), "a")?;
+    let mut store = Files::bind(folder.path(), "a", HistoryVersion::V1)?;
     let a = SessionId(Uuid::from_u128(1));
     let b = SessionId(Uuid::from_u128(2));
     let first = create(b);
@@ -168,8 +174,8 @@ fn discovery_and_creation_share_name_capacity_and_page_work_is_bounded() -> Resu
 fn displaced_sidecar_cannot_authorize_an_append() -> Result<(), Code> {
     let folder = root();
     let path = folder.path();
-    let mut first = Files::bind(path, "a")?;
-    let mut second = Files::bind(path, "a")?;
+    let mut first = Files::bind(path, "a", HistoryVersion::V1)?;
+    let mut second = Files::bind(path, "a", HistoryVersion::V1)?;
     let id = SessionId::new();
     first.execute(&create(id))?;
     let old = acquire(&mut first, id)?;
@@ -192,7 +198,7 @@ fn failed_creation_reclaims_only_fresh_unpublished_names() -> Result<(), Code> {
     let b = SessionId::new();
     for fail in [0, 1, 2] {
         let folder = root();
-        let mut store = Files::bind(folder.path(), "a")?;
+        let mut store = Files::bind(folder.path(), "a", HistoryVersion::V1)?;
         store.directory_limit = 4; // dots and one complete session
         store.sync = match fail {
             0 => |_| Err(io::Error::other("sidecar")),
@@ -224,7 +230,7 @@ fn failed_creation_reclaims_only_fresh_unpublished_names() -> Result<(), Code> {
         }
         // Never clean up an existing sidecar, even if no journal was
         // published by a previous process before its death.
-        let mut store = Files::bind(folder.path(), "other")?;
+        let mut store = Files::bind(folder.path(), "other", HistoryVersion::V1)?;
         let name = format!("{a}.lock");
         exclusive(&store.dir, &name, |_| Ok(()))?;
         let original = store.lock(a)?;
@@ -278,7 +284,7 @@ fn creation_sync_order_failure_and_no_replace() -> Result<(), Code> {
 #[test]
 fn recovery_requires_sync_and_duplicate_writes_remain_uncertain_on_failure() -> Result<(), Code> {
     let folder = root();
-    let mut store = Files::bind(folder.path(), "a")?;
+    let mut store = Files::bind(folder.path(), "a", HistoryVersion::V1)?;
     let id = SessionId::new();
     let cmd = create(id);
     store.execute(&cmd)?;
@@ -299,7 +305,7 @@ fn recovery_requires_sync_and_duplicate_writes_remain_uncertain_on_failure() -> 
     assert!(after.starts_with(&before) && after.len() > before.len());
     assert!(matches!(store.execute(&append), Err(Code::Uncertain)));
     drop(store);
-    let mut reopened = Files::bind(folder.path(), "a")?;
+    let mut reopened = Files::bind(folder.path(), "a", HistoryVersion::V1)?;
     reopened.sync = fail;
     assert!(matches!(acquire(&mut reopened, id), Err(Code::Unavailable)));
     reopened.sync = File::sync_all;

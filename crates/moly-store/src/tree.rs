@@ -3,14 +3,22 @@
 use moly_protocol::{
     SessionId,
     history::{
-        ConversationHistory, EntryId, HistoryError, HistoryRecord, MAX_ENTRIES, MAX_RECORD_BYTES,
-        MAX_SNAPSHOT_BYTES, Selection,
+        ConversationHistory, EntryId, ExportScope, HistoryError, HistoryRecord, MAX_ENTRIES,
+        MAX_RECORD_BYTES, MAX_SNAPSHOT_BYTES, Selection, v2,
     },
-    store::{Availability, Code, Durability, OperationId, Reply, Revision, Summary},
+    store::{
+        Availability, Code, Durability, HistoryVersion, OperationId, Reply, Revision, Summary,
+    },
 };
 use std::{collections::HashMap, ops::Range};
 
+pub(super) enum Snapshot {
+    V1(ConversationHistory),
+    V2(v2::ConversationHistory),
+}
+
 pub(super) struct Tree {
+    history: HistoryVersion,
     pub id: SessionId,
     pub header: String,
     creation: OperationId,
@@ -69,8 +77,14 @@ pub(super) fn selection(head: Option<EntryId>, revision: Revision) -> Result<Str
 }
 
 impl Tree {
-    pub fn new(id: SessionId, creation: OperationId, header: String) -> Self {
+    pub fn new(
+        history: HistoryVersion,
+        id: SessionId,
+        creation: OperationId,
+        header: String,
+    ) -> Self {
         Self {
+            history,
             id,
             header,
             creation,
@@ -183,7 +197,7 @@ impl Tree {
         extra: &[String],
         head: Option<EntryId>,
         revision: Revision,
-    ) -> Result<ConversationHistory, Code> {
+    ) -> Result<Snapshot, Code> {
         let choice = selection(head, revision)?;
         let mut snapshot = String::new();
         for record in std::iter::once(&self.header)
@@ -197,10 +211,25 @@ impl Tree {
             snapshot.push_str(record);
             snapshot.push('\n');
         }
-        ConversationHistory::from_jsonl(&snapshot).map_err(|e| match e {
+        let validated = match self.history {
+            HistoryVersion::V1 => ConversationHistory::from_jsonl(&snapshot).map(Snapshot::V1),
+            HistoryVersion::V2 => v2::ConversationHistory::from_jsonl(&snapshot).map(Snapshot::V2),
+        }
+        .map_err(|e| match e {
             HistoryError::LimitExceeded => Code::LimitExceeded,
             HistoryError::UnsupportedVersion => Code::Unsupported,
             _ => Code::InvalidParams,
-        })
+        })?;
+        let (header, count) = match &validated {
+            Snapshot::V1(h) => (&h.header, h.entries.len()),
+            Snapshot::V2(h) => (&h.header, h.entries.len()),
+        };
+        if header.scope != ExportScope::FullTree
+            || header.session_id != self.id
+            || count != self.entries.len() + extra.len()
+        {
+            return Err(Code::InvalidParams);
+        }
+        Ok(validated)
     }
 }

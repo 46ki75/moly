@@ -142,11 +142,14 @@ impl<'a> State<'a> {
         entry: &'a HistoryEntry,
         parent: Option<&HistoryEntry>,
     ) -> Result<(), HistoryError> {
+        // Only the current dispatch's direct result inherits its bound.
+        // An unrelated parent is a correlation error, not a capacity error.
         let output_limit = match self {
             Self::Open {
                 phase: Phase::Dispatched(batch),
+                tip,
                 ..
-            } => batch.bounds[batch.index] as usize,
+            } if entry.parent_id == Some(*tip) => batch.bounds[batch.index] as usize,
             _ => MAX_OUTPUT_BYTES,
         };
         entry.check_fields(output_limit)?;
