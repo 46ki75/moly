@@ -1,4 +1,4 @@
-//! Run the shared MSSP v1 cases against isolated filesystem Stores.
+//! Run the shared MSSP v1/v2 cases against isolated filesystem Stores.
 #![cfg(target_os = "linux")]
 
 #[path = "../../../conformance/session-store/interop.rs"]
@@ -19,6 +19,7 @@ fn peer() -> interop::Fixture<tempfile::TempDir> {
         namespace: "fixture",
         options: serde_json::json!({"root":path}),
         root,
+        expected_grant: |spent| 100_000 - spent,
         durability: moly_protocol::store::Durability::ProcessCrash,
     }
 }

@@ -1,4 +1,4 @@
-"""Disposable MSSP v1 peer for synthetic interoperability tests only.
+"""Disposable MSSP v1/v2 peer for synthetic interoperability tests only.
 
 One channel, one volatile namespace. Check v1 structural links and v2 run
 evidence, not every v1 typed field or the aggregate snapshot byte limit.
@@ -15,6 +15,7 @@ import uuid
 FRAME = 4 * 1024 * 1024
 PAGE = 1024 * 1024
 MAX_OUTPUT = PAGE - 512
+MAX_COMMITS = 100_000
 MAX_U64 = (1 << 64) - 1
 PARAMS = {
     "initialize": "protocol_version history_version",
@@ -390,8 +391,14 @@ class Session:
                     count=count, offset=offset, entries=page,
                     next_offset=next_offset if next_offset < count else None)
 
-    def commit(self, params, links):
+    def remaining_commits(self):
+        # One receipt for creation, then one per distinct successful commit.
+        return MAX_COMMITS - (len(self.operations) - 1)
+
+    def commit(self, params, links, protocol):
         require(params["base_revision"] == self.revision, "revision_conflict")
+        if protocol == 2:
+            require(self.remaining_commits() > 0, "limit_exceeded")
         entries, head = params["entries"], params["head"]
         require(len(self.entries) + len(entries) <= 100000, "limit_exceeded")
         # Stage both indexes until every new entry and the selection pass.
@@ -422,7 +429,7 @@ class Session:
 class Store:
     def __init__(self, v1_only=False):
         self.supported = (1,) if v1_only else (1, 2)
-        self.history = None
+        self.protocol = self.history = None
         self.configured = False
         self.sessions = {}
 
@@ -439,8 +446,8 @@ class Store:
         require(params.keys() == set(PARAMS[method].split()))
         if method == "initialize":
             require(all(integer(v, 0, 65535) for v in params.values()))
-            require(params["protocol_version"] == 1 and params["history_version"] in self.supported,
-                    "incompatible_version")
+            require(all(v in self.supported for v in params.values()), "incompatible_version")
+            self.protocol = params["protocol_version"]
             self.history = params["history_version"]
             return dict(role="session_store", **params)
         if method == "store.configure":
@@ -474,7 +481,10 @@ class Store:
         if method == "store.acquire":
             require(session.claim is None, "in_use")
             session.claim = str(uuid.uuid4())
-            return dict(summary=session.summary(), header=session.header, claim=session.claim)
+            result = dict(summary=session.summary(), header=session.header, claim=session.claim)
+            if self.protocol == 2:
+                result["guaranteed_commits"] = session.remaining_commits()
+            return result
         if method == "store.inspect":
             return dict(summary=session.summary(), header=session.header)
         if method == "store.read":
@@ -500,7 +510,7 @@ class Store:
             session = Session(sid, params["header"], self.history)
             self.sessions[sid] = session
         else:
-            session.commit(params, links)
+            session.commit(params, links, self.protocol)
         receipt = dict(session_id=sid, operation_id=op, revision=session.revision, durable_through=None)
         session.operations[op] = (change, receipt)
         return receipt

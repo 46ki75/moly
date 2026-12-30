@@ -76,13 +76,14 @@ impl HistoryVersion {
 }
 
 impl Command {
-    pub(super) fn validate(&self, history: HistoryVersion) -> Result<(), Code> {
+    pub(super) fn validate(&self, protocol: Protocol) -> Result<(), Code> {
+        let history = protocol.history();
         let valid = match self {
             Self::Initialize {
                 protocol_version,
                 history_version,
             } => {
-                if *protocol_version != PROTOCOL_VERSION || *history_version != history.number() {
+                if *protocol_version != protocol.number() || *history_version != history.number() {
                     return Err(Code::IncompatibleVersion);
                 }
                 true
@@ -138,6 +139,21 @@ impl Command {
 }
 
 impl Request {
+    fn acquisition(&self, item: &Summary, text: &str, claim: Claim) -> bool {
+        matches!(&self.command, Command::Acquire { session_id } if *session_id == item.session_id)
+            && !claim.0.is_nil()
+            && item.availability == Availability::InUse
+            && summary(item)
+            && self.history_version().header(text, item.session_id)
+    }
+
+    pub(super) fn check_grant(&self, grant: &Grant) -> Result<(), Error> {
+        (matches!(self.protocol, Protocol::V2(_))
+            && self.acquisition(&grant.summary, &grant.header, grant.claim))
+        .then_some(())
+        .ok_or(Error::InvalidFrame)
+    }
+
     pub(super) fn check(&self, reply: &Reply, durability: Option<Durability>) -> Result<(), Error> {
         let valid = match (&self.command, reply) {
             (
@@ -149,8 +165,8 @@ impl Request {
                 },
             ) => {
                 role == "session_store"
-                    && *protocol_version == PROTOCOL_VERSION
-                    && *history_version == self.history.number()
+                    && *protocol_version == self.protocol.number()
+                    && *history_version == self.history_version().number()
             }
             (
                 Command::Configure { namespace, .. },
@@ -183,22 +199,16 @@ impl Request {
             ) => {
                 item.session_id == *session_id
                     && summary(item)
-                    && self.history.header(text, *session_id)
+                    && self.history_version().header(text, *session_id)
             }
             (
-                Command::Acquire { session_id },
+                Command::Acquire { .. },
                 Reply::Acquired {
                     summary: item,
                     header: text,
                     claim,
                 },
-            ) => {
-                !claim.0.is_nil()
-                    && item.availability == Availability::InUse
-                    && item.session_id == *session_id
-                    && summary(item)
-                    && self.history.header(text, *session_id)
-            }
+            ) => matches!(self.protocol, Protocol::V1(_)) && self.acquisition(item, text, *claim),
             (
                 Command::Release { session_id, .. },
                 Reply::Released {
@@ -233,7 +243,7 @@ impl Request {
                     && (!entries.is_empty() || offset == count)
                     && *next_offset == (end < *count as usize).then_some(end as u32)
                     // Leave room for one strictly later sequence per remaining entry.
-                    && self.history.batch(entries, u64::from(*offset), Revision(pin.0 - (*count as usize - end) as u64))
+                    && self.history_version().batch(entries, u64::from(*offset), Revision(pin.0 - (*count as usize - end) as u64))
             }
             (
                 command,

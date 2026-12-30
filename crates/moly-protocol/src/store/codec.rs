@@ -98,31 +98,49 @@ impl Code {
     }
 }
 
-impl Request {
-    /// Construct a history v1 call. For other versions use [`Self::new_for`].
-    pub fn new(id: u32, command: Command) -> Result<Self, Error> {
-        Self::new_for(HistoryVersion::V1, id, command)
-    }
-
-    /// Construct a call for a specific offer or negotiated history version.
-    /// [`Self::encode`] enforces the final wire size.
-    pub fn new_for(history: HistoryVersion, id: u32, command: Command) -> Result<Self, Error> {
+impl Protocol {
+    /// Construct a call for this exact pair. [`Request::encode`] checks frame size.
+    pub fn request(self, id: u32, command: Command) -> Result<Request, Error> {
         if id == 0 {
             return Err(Error::InvalidFrame);
         }
         command
-            .validate(history)
+            .validate(self)
             .map_err(|code| Error::Rejected { id, code })?;
-        Ok(Self {
-            history,
+        Ok(Request {
+            protocol: self,
             id,
             command,
         })
     }
 
+    /// Store-side decoding for this pinned pair. Check correlation and channel
+    /// phase before parameters, tracking IDs even on correlated rejections.
+    pub fn decode(self, bytes: &[u8], phase: Phase, previous_id: u32) -> Result<Request, Error> {
+        Request::parse(bytes, Some(phase), previous_id, Some(self))
+    }
+}
+
+impl Request {
+    /// Construct an MSSP v1, history v1 call. For other pairs use [`Protocol::request`].
+    pub fn new(id: u32, command: Command) -> Result<Self, Error> {
+        Self::new_for(HistoryVersion::V1, id, command)
+    }
+
+    /// Construct an MSSP v1 call for a specific history version.
+    /// [`Self::encode`] enforces the final wire size.
+    pub fn new_for(history: HistoryVersion, id: u32, command: Command) -> Result<Self, Error> {
+        Protocol::V1(history).request(id, command)
+    }
+
+    /// The offered or negotiated MSSP and history versions.
+    pub fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+
     /// The history version used to validate both this call and its reply.
     pub fn history_version(&self) -> HistoryVersion {
-        self.history
+        self.protocol.history()
     }
 
     /// Positive correlation on this channel.
@@ -138,7 +156,7 @@ impl Request {
 
     /// Parse one history v1 request without its LF or handshake state.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        Self::parse(bytes, None, 0, Some(HistoryVersion::V1))
+        Self::parse(bytes, None, 0, Some(Protocol::V1(HistoryVersion::V1)))
     }
 
     /// History v1 Store-side decoding. Reject reused IDs before dispatch, and check
@@ -148,10 +166,24 @@ impl Request {
         Self::decode_for(HistoryVersion::V1, bytes, phase, previous_id)
     }
 
-    /// For a Store supporting both formats, decode only while in [`Phase::New`].
+    /// For an MSSP v1 Store supporting both histories, decode only in [`Phase::New`].
     /// On success pin [`Self::history_version`] for [`Self::decode_for`] on all
     /// subsequent requests. Never negotiate again on an initialized channel.
     pub fn decode_initial(bytes: &[u8], previous_id: u32) -> Result<Self, Error> {
+        let call = Self::decode_offer(bytes, previous_id)?;
+        if matches!(call.protocol, Protocol::V2(_)) {
+            return Err(Error::Rejected {
+                id: call.id,
+                code: Code::IncompatibleVersion,
+            });
+        }
+        Ok(call)
+    }
+
+    /// Decode an initial offer of either MSSP version, only in [`Phase::New`].
+    /// After successful initialization, pin [`Self::protocol`] and use
+    /// [`Protocol::decode`] for every subsequent request.
+    pub fn decode_offer(bytes: &[u8], previous_id: u32) -> Result<Self, Error> {
         Self::parse(bytes, Some(Phase::New), previous_id, None)
     }
 
@@ -163,14 +195,14 @@ impl Request {
         phase: Phase,
         previous_id: u32,
     ) -> Result<Self, Error> {
-        Self::parse(bytes, Some(phase), previous_id, Some(history))
+        Protocol::V1(history).decode(bytes, phase, previous_id)
     }
 
     fn parse(
         bytes: &[u8],
         phase: Option<Phase>,
         previous_id: u32,
-        history: Option<HistoryVersion>,
+        protocol: Option<Protocol>,
     ) -> Result<Self, Error> {
         let Value::Object(mut object) = frame(bytes)? else {
             return Err(Error::InvalidFrame);
@@ -216,16 +248,21 @@ impl Request {
             id,
             code: Code::InvalidParams,
         })?;
-        let version = match (history, &command) {
+        let version = match (protocol, &command) {
             (Some(pinned), _) => pinned,
             (
                 None,
                 Command::Initialize {
-                    history_version, ..
+                    protocol_version,
+                    history_version,
                 },
             ) => [HistoryVersion::V1, HistoryVersion::V2]
                 .into_iter()
-                .find(|format| format.number() == *history_version)
+                .flat_map(|h| [Protocol::V1(h), Protocol::V2(h)])
+                .find(|pair| {
+                    pair.number() == *protocol_version
+                        && pair.history().number() == *history_version
+                })
                 .ok_or(Error::Rejected {
                     id,
                     code: Code::IncompatibleVersion,
@@ -237,7 +274,7 @@ impl Request {
                 });
             }
         };
-        Self::new_for(version, id, command)
+        version.request(id, command)
     }
 
     /// Encode exactly one request payload, excluding LF.
@@ -249,14 +286,26 @@ impl Request {
         encode(&value)
     }
 
-    /// Verify the response against the exact call. Supply negotiated durability
-    /// for write receipts; a missing guarantee cannot acknowledge persistence.
-    /// Validate complete paged histories separately before use.
+    /// Verify a standard reply. Use [`Self::decode_response`] for MSSP v2
+    /// acquisition; this method cannot represent a grant and rejects it.
     pub fn decode_reply(
         &self,
         bytes: &[u8],
         durability: Option<Durability>,
     ) -> Result<Reply, Error> {
+        match self.decode_response(bytes, durability)? {
+            Response::Standard(reply) => Ok(reply),
+            Response::Granted(_) => Err(Error::InvalidFrame),
+        }
+    }
+
+    /// Verify a response against the exact call and pinned versions. Supply
+    /// negotiated durability for writes. Validate full paged histories separately.
+    pub fn decode_response(
+        &self,
+        bytes: &[u8],
+        durability: Option<Durability>,
+    ) -> Result<Response, Error> {
         let mut object = frame(bytes)?;
         if object["id"] != self.id
             || object["version"] != VERSION
@@ -274,9 +323,34 @@ impl Request {
         if object["type"] != "response" || !object["result"].is_object() {
             return Err(Error::InvalidFrame);
         }
-        let reply: Reply = strict(object["result"].take()).ok_or(Error::InvalidFrame)?;
-        self.check(&reply, durability)?;
-        Ok(reply)
+        let result = object["result"].take();
+        if matches!(self.protocol, Protocol::V2(_))
+            && matches!(self.command, Command::Acquire { .. })
+        {
+            let grant = strict(result).ok_or(Error::InvalidFrame)?;
+            self.check_grant(&grant)?;
+            Ok(Response::Granted(grant))
+        } else {
+            let reply = strict(result).ok_or(Error::InvalidFrame)?;
+            self.check(&reply, durability)?;
+            Ok(Response::Standard(reply))
+        }
+    }
+
+    /// Encode a success with the exact result shape required on this channel.
+    pub fn encode_response(
+        &self,
+        response: &Response,
+        durability: Option<Durability>,
+    ) -> Result<Vec<u8>, Error> {
+        match response {
+            Response::Standard(reply) => self.encode_reply(reply, durability),
+            Response::Granted(grant) => {
+                self.check_grant(grant)?;
+                let result = serde_json::to_value(grant).map_err(|_| Error::InvalidFrame)?;
+                encode(&envelope(self.id, "response", result))
+            }
+        }
     }
 
     /// Encode a checked, correlated success payload, excluding LF.

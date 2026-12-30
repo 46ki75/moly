@@ -1,4 +1,4 @@
-//! MSSP v1 conformance against the public, transport-free wire types.
+//! MSSP v1/v2 conformance against the public, transport-free wire types.
 #[path = "../../../conformance/session-store/codec.rs"]
 mod codec;
 #[path = "../../../conformance/session-store/interop.rs"]
@@ -25,6 +25,7 @@ fn peer() -> interop::Fixture {
         root: (),
         namespace: "fixture",
         options: serde_json::json!({}),
+        expected_grant: |spent| 100_000 - spent,
         durability: moly_protocol::store::Durability::Volatile,
     }
 }

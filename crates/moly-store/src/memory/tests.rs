@@ -22,7 +22,7 @@ fn capacity_is_shared_and_only_charged_for_new_successful_writes() -> Result<(),
     let excessive = create(SessionId::new());
     let acquire =
         |store: &mut Memory, session_id| match store.execute(&Command::Acquire { session_id })? {
-            Reply::Acquired { claim, .. } => Ok(claim),
+            Response::Granted(grant) if grant.guaranteed_commits == 0 => Ok(grant.claim),
             _ => Err(Code::Unavailable),
         };
     let owner = acquire(&mut store, a)?;

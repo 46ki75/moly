@@ -18,8 +18,9 @@
 //! binding and even prevent runtime shutdown. Budget for overlapping cleanup.
 //! Dropping a dispatched request retires the child; it does not roll back a write.
 use moly_protocol::{
+    SessionId,
     model::ComponentCommand,
-    store::{Code, Command, Durability, HistoryVersion, PROTOCOL_VERSION, Reply, Request},
+    store::{Code, Command, Durability, Grant, HistoryVersion, Protocol, Reply, Response},
 };
 use serde_json::Value;
 use std::time::Duration;
@@ -84,23 +85,32 @@ pub enum Error {
 pub struct StoreClient {
     process: Option<Process>,
     last_id: u32,
-    history: HistoryVersion,
+    protocol: Protocol,
     durability: Durability,
 }
 
 impl StoreClient {
-    /// Launch with history v1. See [`Self::launch_with_history`].
+    /// Launch with MSSP v1 and history v1. See [`Self::launch_with_protocol`].
     pub async fn launch(config: Config, credential: Option<String>) -> Result<Self, Error> {
         Self::launch_with_history(config, credential, HistoryVersion::V1).await
     }
 
-    /// Start an isolated child and pin one history version without fallback.
-    /// Send configuration and the optional Store-only credential (never a Provider
-    /// credential) only after confirming the role and both versions.
+    /// Launch with MSSP v1 and the specified history version. See [`Self::launch_with_protocol`].
     pub async fn launch_with_history(
         config: Config,
         credential: Option<String>,
         history: HistoryVersion,
+    ) -> Result<Self, Error> {
+        Self::launch_with_protocol(config, credential, Protocol::V1(history)).await
+    }
+
+    /// Start an isolated child and pin the MSSP and history versions without fallback.
+    /// Send configuration and the optional Store-only credential (never a Provider
+    /// credential) only after confirming the role and both versions.
+    pub async fn launch_with_protocol(
+        config: Config,
+        credential: Option<String>,
+        protocol: Protocol,
     ) -> Result<Self, Error> {
         let Config {
             command,
@@ -108,32 +118,32 @@ impl StoreClient {
             options,
             durability,
         } = config;
-        let init = Request::new_for(
-            history,
-            1,
-            Command::Initialize {
-                protocol_version: PROTOCOL_VERSION,
-                history_version: history.number(),
-            },
-        )
-        .map_err(|_| Error::InvalidConfig)?;
-        let configure = Request::new_for(
-            history,
-            2,
-            Command::Configure {
-                namespace,
-                options,
-                credential,
-            },
-        )
-        .map_err(|_| Error::InvalidConfig)?;
+        let init = protocol
+            .request(
+                1,
+                Command::Initialize {
+                    protocol_version: protocol.number(),
+                    history_version: protocol.history().number(),
+                },
+            )
+            .map_err(|_| Error::InvalidConfig)?;
+        let configure = protocol
+            .request(
+                2,
+                Command::Configure {
+                    namespace,
+                    options,
+                    credential,
+                },
+            )
+            .map_err(|_| Error::InvalidConfig)?;
         let setup = configure.encode().map_err(|_| Error::InvalidConfig)?;
         let mut child = Process::spawn(&command)?;
         child.bind(&init, &configure, setup, durability).await?;
         Ok(Self {
             process: Some(child),
             last_id: 2,
-            history,
+            protocol,
             durability,
         })
     }
@@ -152,7 +162,37 @@ impl StoreClient {
     /// commit or release without confirmation retires the channel. Cancellation
     /// after dispatch drops the child; treat every claim as lost.
     /// Retain the exact original write and its operation ID until reconciled.
+    /// On MSSP v2, use [`Self::acquire_with_capacity`] instead of [`Command::Acquire`].
     pub async fn request(&mut self, command: Command) -> Result<Reply, Error> {
+        if matches!(self.protocol, Protocol::V2(_)) && matches!(command, Command::Acquire { .. }) {
+            return Err(Error::InvalidRequest);
+        }
+        self.dispatch(command, |response| match response {
+            Response::Standard(reply) => Ok(reply),
+            Response::Granted(_) => Err(Error::Protocol),
+        })
+        .await
+    }
+
+    /// Acquire a claim and its session's commit guarantee on MSSP v2.
+    /// MSSP v1 returns [`Error::InvalidRequest`] without dispatch. The same
+    /// cancellation and channel retirement rules apply as for [`Self::request`].
+    pub async fn acquire_with_capacity(&mut self, session_id: SessionId) -> Result<Grant, Error> {
+        if !matches!(self.protocol, Protocol::V2(_)) {
+            return Err(Error::InvalidRequest);
+        }
+        self.dispatch(Command::Acquire { session_id }, |response| match response {
+            Response::Granted(grant) => Ok(grant),
+            Response::Standard(_) => Err(Error::Protocol),
+        })
+        .await
+    }
+
+    async fn dispatch<T>(
+        &mut self,
+        command: Command,
+        extract: impl FnOnce(Response) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         if self.is_closed() {
             return Err(Error::Closed);
         }
@@ -166,8 +206,10 @@ impl StoreClient {
             self.process.take();
             return Err(Error::Closed);
         };
-        let call =
-            Request::new_for(self.history, id, command).map_err(|_| Error::InvalidRequest)?;
+        let call = self
+            .protocol
+            .request(id, command)
+            .map_err(|_| Error::InvalidRequest)?;
         let bytes = call.encode().map_err(|_| Error::InvalidRequest)?;
 
         // Own both pipe halves across every await. If this future is dropped
@@ -176,7 +218,8 @@ impl StoreClient {
         self.last_id = id;
         let result = child
             .exchange(&call, bytes, Some(self.durability), OPERATION)
-            .await;
+            .await
+            .and_then(extract);
         match result {
             Ok(_)
             | Err(Error::Rejected(

@@ -127,6 +127,51 @@ fn verify_cuts(history: HistoryVersion) -> Result<(), Code> {
 }
 
 #[test]
+fn journal_byte_limits_cannot_shorten_a_commit_guarantee() -> Result<(), Code> {
+    // Measure maximum fixed overhead (including LF) with empty string/array
+    // payloads, a full namespace, UUID head and maximum-width revisions.
+    let header = creation(&"a".repeat(64), ID, CREATE, "")?.len();
+    let record = change(5, u64::MAX - 1, u64::MAX, Some(NODE), None);
+    let commit = encode(record, [0; 32])?.0.len();
+    // A valid single-line JSON text has no raw control characters except
+    // whitespace tabs. Quoting tabs, quotes and backslashes at most doubles
+    // it. Allow two delimiters and a comma per entry in the array.
+    let per_line = header.max(commit + 3 * MAX_ITEMS) + 2 * MAX_RECORD_BYTES;
+    assert!(per_line <= MAX_LINE + 1);
+    let total = header
+        + MAX_COMMITS * commit
+        + 3 * moly_protocol::history::MAX_ENTRIES
+        + 2 * MAX_SNAPSHOT_BYTES;
+    assert!(total <= MAX_JOURNAL);
+    Ok(())
+}
+
+#[test]
+fn last_slot_allows_a_change_and_exhaustion_still_allows_retries() -> Result<(), Code> {
+    let data = bytes([create(), append()])?;
+    let mut j = load(data.as_slice(), "a", ID, HistoryVersion::V1)?;
+    assert_eq!(j.guaranteed_commits(), 99_999);
+    // Simulate prior head changes without replaying 100,000 in ordinary CI.
+    j.commits = MAX_COMMITS - 1;
+    assert_eq!(j.guaranteed_commits(), 1);
+    let Record::Commit(select) = rewind() else {
+        unreachable!()
+    };
+    assert!(j.prepare(select)?.is_some());
+    j.commits += 1;
+    assert_eq!(j.guaranteed_commits(), 0);
+    let Record::Commit(select) = rewind() else {
+        unreachable!()
+    };
+    assert!(matches!(j.prepare(select), Err(Code::LimitExceeded)));
+    let Record::Commit(retry) = append() else {
+        unreachable!()
+    };
+    assert!(j.prepare(retry)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn historical_size_bound_applies_to_both_encodings() -> Result<(), Code> {
     // Rewinding shortens the final selection, hiding an oversized earlier
     // projection. Omitted nulls make compact encoding larger; whitespace

@@ -23,7 +23,7 @@ fn create(id: SessionId) -> Command {
 }
 fn acquire(store: &mut Files, id: SessionId) -> Result<Claim, Code> {
     match store.execute(&Command::Acquire { session_id: id })? {
-        Reply::Acquired { claim, .. } => Ok(claim),
+        Response::Granted(grant) => Ok(grant.claim),
         _ => Err(Code::Unavailable),
     }
 }
@@ -316,10 +316,10 @@ fn recovery_requires_sync_and_duplicate_writes_remain_uncertain_on_failure() -> 
     }
     assert!(matches!(
         reopened.execute(&retry)?,
-        Reply::Receipt {
+        Response::Standard(Reply::Receipt {
             durable_through: Some(Revision(1)),
             ..
-        }
+        })
     ));
     assert!(disk::read(path).expect("idempotent retry") == after);
     Ok(())

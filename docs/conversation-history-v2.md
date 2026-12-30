@@ -4,7 +4,7 @@ Status: experimental **data contract** for full trees with explicit run
 boundaries and tool attempts. The [decisions for #68](https://github.com/46ki75/moly/issues/68#issuecomment-8218242873)
 require explicit closure of interrupted runs and bounded saved tool batches.
 The bundled Stores support this format through explicit
-[MSSP v1 negotiation](session-store-protocol.md). [History v1](conversation-history.md),
+[MSSP v1/v2 negotiation](session-store-protocol.md). [History v1](conversation-history.md),
 Agent Server v3, MPP and CLI behavior are unchanged.
 
 ## Portable JSONL snapshot

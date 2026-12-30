@@ -1,0 +1,241 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:moly:session-store:2",
+  "title": "Moly Session Store Protocol (MSSP) v2",
+  "description": "One experimental MSSP message. The codec must enforce LF framing, at most 4194304 UTF-8 bytes before LF, no raw CR or LF in the payload, integer lexical forms, Unicode scalar strings, at most 127 nested containers including the envelope, and no duplicate decoded keys at any depth. The Agent Server sends one request at a time with strictly increasing IDs. Match each reply to the outstanding ID and method. Initialize, then configure one namespace before other operations.",
+  "$ref": "#/$defs/Envelope",
+  "$defs": {
+    "Envelope": {
+      "type": "object",
+      "unevaluatedProperties": false,
+      "required": ["version", "type", "id"],
+      "properties": {
+        "version": {"const": 1},
+        "id": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+      },
+      "oneOf": [
+        {
+          "required": ["method", "params"],
+          "properties": {"type": {"const": "request"}},
+          "oneOf": [
+            {"properties": {"method": {"const": "initialize"}, "params": {"$ref": "#/$defs/Initialize"}}},
+            {"properties": {"method": {"const": "store.configure"}, "params": {"$ref": "#/$defs/Configure"}}},
+            {"properties": {"method": {"const": "store.list"}, "params": {"$ref": "#/$defs/List"}}},
+            {"properties": {"method": {"const": "store.create"}, "params": {"$ref": "#/$defs/Create"}}},
+            {"properties": {"method": {"enum": ["store.inspect", "store.acquire"]}, "params": {"$ref": "#/$defs/Session"}}},
+            {"properties": {"method": {"const": "store.release"}, "params": {"$ref": "#/$defs/Release"}}},
+            {"properties": {"method": {"const": "store.read"}, "params": {"$ref": "#/$defs/Read"}}},
+            {"properties": {"method": {"const": "store.commit"}, "params": {"$ref": "#/$defs/Commit"}}}
+          ]
+        },
+        {
+          "required": ["result"],
+          "properties": {
+            "type": {"const": "response"},
+            "result": {
+              "oneOf": [
+                {"$ref": "#/$defs/Initialized"}, {"$ref": "#/$defs/Configured"},
+                {"$ref": "#/$defs/Listed"}, {"$ref": "#/$defs/Receipt"},
+                {"$ref": "#/$defs/Inspected"}, {"$ref": "#/$defs/Acquired"},
+                {"$ref": "#/$defs/Released"}, {"$ref": "#/$defs/Page"}
+              ]
+            }
+          }
+        },
+        {
+          "required": ["error"],
+          "properties": {"type": {"const": "error"}, "error": {"$ref": "#/$defs/Error"}}
+        }
+      ]
+    },
+    "Identity": {
+      "type": "string", "format": "uuid", "maxLength": 36,
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "not": {"const": "00000000-0000-0000-0000-000000000000"}
+    },
+    "NullableIdentity": {"oneOf": [{"$ref": "#/$defs/Identity"}, {"type": "null"}]},
+    "Revision": {
+      "type": "string", "minLength": 1, "maxLength": 20,
+      "not": {"pattern": "[^0-9]|^0[0-9]"},
+      "description": "Canonical decimal u64. Check the inclusive upper bound 18446744073709551615 without rounding."
+    },
+    "Count": {"type": "integer", "minimum": 0, "maximum": 100000},
+    "Limit": {"type": "integer", "minimum": 1, "maximum": 64},
+    "Namespace": {"type": "string", "minLength": 1, "maxLength": 64, "not": {"pattern": "[^a-zA-Z0-9_-]"}},
+    "Record": {
+      "type": "string", "minLength": 1, "maxLength": 1048576, "not": {"pattern": "[\r\n]"},
+      "description": "Preserve the exact decoded string. Validate one typed JSON record of the negotiated history version (1 or 2) of at most 1048576 UTF-8 bytes, including strict duplicate-key, exact u64, opaque data and nesting rules."
+    },
+    "Header": {
+      "$ref": "#/$defs/Record",
+      "description": "A full_tree session record matching the session ID."
+    },
+    "Entries": {
+      "type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/Record"},
+      "description": "History entry records in increasing sequence order, totaling at most 1048576 decoded UTF-8 bytes."
+    },
+    "Initialize": {
+      "type": "object", "additionalProperties": false,
+      "required": ["protocol_version", "history_version"],
+      "properties": {"protocol_version": {"const": 2}, "history_version": {"enum": [1, 2]}}
+    },
+    "Initialized": {
+      "type": "object", "additionalProperties": false,
+      "required": ["role", "protocol_version", "history_version"],
+      "properties": {"role": {"const": "session_store"}, "protocol_version": {"const": 2}, "history_version": {"enum": [1, 2]}}
+    },
+    "Configure": {
+      "type": "object", "additionalProperties": false,
+      "required": ["namespace", "options", "credential"],
+      "properties": {
+        "namespace": {"$ref": "#/$defs/Namespace"},
+        "options": {"type": "object"},
+        "credential": {
+          "type": ["string", "null"], "minLength": 1, "maxLength": 65536,
+          "description": "Store-only credential, at most 65536 UTF-8 bytes. Never include it in history."
+        }
+      }
+    },
+    "Configured": {
+      "type": "object", "additionalProperties": false,
+      "required": ["namespace", "durability"],
+      "properties": {"namespace": {"$ref": "#/$defs/Namespace"}, "durability": {"enum": ["volatile", "process_crash"]}}
+    },
+    "List": {
+      "type": "object", "additionalProperties": false,
+      "required": ["after", "limit"],
+      "properties": {"after": {"$ref": "#/$defs/NullableIdentity"}, "limit": {"$ref": "#/$defs/Limit"}}
+    },
+    "Listed": {
+      "type": "object", "additionalProperties": false,
+      "required": ["sessions", "next_after"],
+      "properties": {
+        "sessions": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/Summary"}},
+        "next_after": {"$ref": "#/$defs/NullableIdentity"}
+      },
+      "description": "Up to limit sessions in ascending lexical ID order, strictly after the cursor. Return the last ID as next_after if more remain, otherwise null."
+    },
+    "Summary": {
+      "type": "object", "additionalProperties": false,
+      "required": ["session_id", "revision", "head", "count", "availability"],
+      "properties": {
+        "session_id": {"$ref": "#/$defs/Identity"},
+        "revision": {"$ref": "#/$defs/Revision"},
+        "head": {"$ref": "#/$defs/NullableIdentity"},
+        "count": {"$ref": "#/$defs/Count"},
+        "availability": {"enum": ["available", "in_use", "unknown"]}
+      },
+      "description": "Count all entries, not just the selected ancestry. Availability grants no claim."
+    },
+    "Create": {
+      "type": "object", "additionalProperties": false,
+      "required": ["session_id", "operation_id", "header"],
+      "properties": {
+        "session_id": {"$ref": "#/$defs/Identity"},
+        "operation_id": {"$ref": "#/$defs/Identity"},
+        "header": {"$ref": "#/$defs/Header"}
+      },
+      "description": "Create exclusively without acquiring a claim."
+    },
+    "Receipt": {
+      "type": "object", "additionalProperties": false,
+      "required": ["session_id", "operation_id", "revision", "durable_through"],
+      "properties": {
+        "session_id": {"$ref": "#/$defs/Identity"},
+        "operation_id": {"$ref": "#/$defs/Identity"},
+        "revision": {"$ref": "#/$defs/Revision"},
+        "durable_through": {"oneOf": [{"$ref": "#/$defs/Revision"}, {"type": "null"}]}
+      },
+      "description": "Echo both IDs and the committed revision (0 for create). durable_through equals revision for process_crash and is null for volatile. Create and commit share operation IDs per namespace and session. Exact retries return the original receipt; compare method and all decoded parameters except claim, independent of RPC ID."
+    },
+    "Session": {
+      "type": "object", "additionalProperties": false,
+      "required": ["session_id"],
+      "properties": {"session_id": {"$ref": "#/$defs/Identity"}}
+    },
+    "Inspected": {
+      "type": "object", "additionalProperties": false,
+      "required": ["summary", "header"],
+      "properties": {"summary": {"$ref": "#/$defs/Summary"}, "header": {"$ref": "#/$defs/Header"}}
+    },
+    "Acquired": {
+      "type": "object", "additionalProperties": false,
+      "required": ["summary", "header", "claim", "guaranteed_commits"],
+      "properties": {
+        "summary": {"$ref": "#/$defs/Summary", "properties": {"availability": {"const": "in_use"}}},
+        "header": {"$ref": "#/$defs/Header"},
+        "claim": {"$ref": "#/$defs/Identity"},
+        "guaranteed_commits": {
+          "type": "integer", "minimum": 0, "maximum": 4294967295,
+          "description": "Unsigned integer token (no -0, fraction or exponent). Lower bound on additional distinct commits protected against backend-specific logical quotas for this session, subject to all other validity and size limits. Reacquisition does not stack guarantees."
+        }
+      },
+      "description": "A fresh exclusive claim, released explicitly or on channel loss."
+    },
+    "Release": {
+      "type": "object", "additionalProperties": false,
+      "required": ["session_id", "claim"],
+      "properties": {"session_id": {"$ref": "#/$defs/Identity"}, "claim": {"$ref": "#/$defs/Identity"}}
+    },
+    "Released": {
+      "type": "object", "additionalProperties": false,
+      "required": ["session_id", "released"],
+      "properties": {"session_id": {"$ref": "#/$defs/Identity"}, "released": {"const": true}}
+    },
+    "Read": {
+      "type": "object", "additionalProperties": false,
+      "required": ["session_id", "revision", "offset", "limit"],
+      "properties": {
+        "session_id": {"$ref": "#/$defs/Identity"},
+        "revision": {"$ref": "#/$defs/Revision"},
+        "offset": {"$ref": "#/$defs/Count"},
+        "limit": {"$ref": "#/$defs/Limit"}
+      },
+      "description": "Read only the current revision, with offset no greater than the total entry count."
+    },
+    "Page": {
+      "type": "object", "additionalProperties": false,
+      "required": ["session_id", "revision", "head", "count", "offset", "entries", "next_offset"],
+      "properties": {
+        "session_id": {"$ref": "#/$defs/Identity"},
+        "revision": {"$ref": "#/$defs/Revision"},
+        "head": {"$ref": "#/$defs/NullableIdentity"},
+        "count": {"$ref": "#/$defs/Count"},
+        "offset": {"$ref": "#/$defs/Count"},
+        "entries": {"$ref": "#/$defs/Entries"},
+        "next_offset": {"oneOf": [{"$ref": "#/$defs/Count"}, {"type": "null"}]}
+      },
+      "description": "Return the requested session, revision and offset with that revision's head and total count. Return up to limit entries, making progress until complete. next_offset is offset plus page length if more remain, otherwise null."
+    },
+    "Commit": {
+      "type": "object", "additionalProperties": false,
+      "required": ["session_id", "claim", "operation_id", "base_revision", "revision", "head", "entries"],
+      "properties": {
+        "session_id": {"$ref": "#/$defs/Identity"},
+        "claim": {"$ref": "#/$defs/Identity"},
+        "operation_id": {"$ref": "#/$defs/Identity"},
+        "base_revision": {"$ref": "#/$defs/Revision"},
+        "revision": {"$ref": "#/$defs/Revision"},
+        "head": {"$ref": "#/$defs/NullableIdentity"},
+        "entries": {"$ref": "#/$defs/Entries"}
+      },
+      "description": "Check claim, then idempotency, then require the current base revision. Advance revision strictly, with sequences above base and at most revision. Empty entries allow head-only changes; null selects the virtual root. Validate the resulting full history tree, head, call correlations and limits before mutation."
+    },
+    "Error": {
+      "type": "object", "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": {
+          "enum": [
+            "unknown_method", "not_initialized", "already_initialized", "incompatible_version",
+            "not_configured", "already_configured", "invalid_params", "already_exists", "in_use",
+            "unavailable", "denied", "corrupt", "unsupported", "not_found", "revision_conflict",
+            "operation_conflict", "stale_owner", "limit_exceeded", "uncertain"
+          ]
+        },
+        "message": {"const": "Session Store request failed"}
+      },
+      "description": "No mutation on error except for an uncertain outcome."
+    }
+  }
+}

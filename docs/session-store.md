@@ -5,6 +5,7 @@ Moly does not yet save or resume live sessions. The flags and operations
 below are design targets, not supported commands. See the
 [saving decisions](https://github.com/46ki75/moly/issues/62#issuecomment-8212652623),
 [run recovery and tool decisions](https://github.com/46ki75/moly/issues/68#issuecomment-8218242873),
+[capacity decisions](https://github.com/46ki75/moly/issues/68#issuecomment-8222490745),
 and requirements [§19](REQUIREMENTS.md#19-persistence) and
 [§25](REQUIREMENTS.md#25-model-provider-and-session-store-extension-surfaces).
 
@@ -121,7 +122,7 @@ of an RPC ID, claim, connection or tool call. Serialize decisions per session:
 
 The [experimental Linux implementation](session-store-protocol.md#linux-jsonl-implementation)
 supports v1 and v2 trees independently of the runtime. The table below describes
-the recovery **target**. MSSP v1 cannot report a prefix with a recovery
+the recovery **target**. Neither MSSP version can report a prefix with a recovery
 warning, so ordinary reads of a torn journal fail closed for now.
 
 Use one private UTF-8 JSONL journal per session plus a stable advisory lock
@@ -174,7 +175,7 @@ implementations must share the contract, not a Rust ABI. Memory cannot
 promise durability or coordination beyond its instance. Only the Agent
 Server decides what constitutes a live session. Direct mode stays model-only.
 
-[Experimental MSSP v1](session-store-protocol.md) defines a role/version
+[Experimental MSSP v1 and v2](session-store-protocol.md) share a role/version
 handshake and bounded, correlated JSONL requests and responses over
 standard I/O. This wire encoding is independent of both the local journal
 and portable export. The following groups are design goals, not Agent Server
@@ -259,6 +260,35 @@ Record that decision separately; the original outcome remains unknown.
 Neither acknowledgment nor reopening retries the tool, restores permissions
 or rolls back files. Acknowledgment does not bypass the checks for a
 [valid continuation boundary](#which-heads-can-continue).
+
+### Recording budget
+
+Saved execution requires the [MSSP v2 commit guarantee](session-store-protocol.md#commit-guarantee).
+The Agent Server must also check the whole tree's entry count, revision
+and sequence space, original and compact bytes including LFs and the new
+selection, and each individual record and frame. Check these independently
+of the next model request. Recheck after every proposed change, including
+a selection-only commit, **before** publishing it.
+
+Before accepting a turn or delivering steering, include the input itself
+and leave room for a maximum valid next assistant record (1 MiB before LF)
+and the largest applicable end. Require that room before each inference.
+Once a batch is known, also budget admission, each intent and each bounded
+result before dispatch. Do not speculate about tool calls before seeing
+the proposal. A new proposal may be refused without dispatch.
+
+Protect the alternative paths, not just success: an unanswered dispatch
+may require acknowledgment then interrupted closure, or failure/cancellation
+then acknowledgment. A confirmed result and an acknowledgment of that same
+attempt are mutually exclusive. Never spend recovery space on steering.
+This is a logical budget, not a guarantee of a valid response or a physical
+write.
+
+Keep valid existing histories inspectable and exportable even when full.
+For an already interrupted session, reconcile first and check just the
+necessary recovery changes. Report an explicit capacity blocker if they
+cannot fit. Do not bypass the blocker by changing branches, fabricating
+evidence, deleting data or silently migrating it.
 
 ### Cancellation races
 

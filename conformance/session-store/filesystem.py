@@ -113,14 +113,14 @@ def summary(revision):
 
 
 @contextmanager
-def store(root, namespace="fixture", *, umask=-1, history_version=1):
+def store(root, namespace="fixture", *, umask=-1, history_version=1, protocol=1):
     child = subprocess.Popen([sys.argv[1], "--jsonl"], env={}, cwd=root, umask=umask,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL)
     with child.stdin, child.stdout:
         try:
             peer = Peer(child)
-            versions = dict(protocol_version=1, history_version=history_version)
+            versions = dict(protocol_version=protocol, history_version=history_version)
             assert peer.call("initialize", versions) == dict(role="session_store", **versions)
             config = dict(namespace=namespace, options=dict(root=str(root)), credential=None)
             binding = dict(namespace=namespace, durability="process_crash")
@@ -362,6 +362,37 @@ def v2_recovery(root):
     assert journal.read_bytes() == before
 
 
+def capacity(root):
+    # The legacy writer participates in the same quota, retry and lock domain.
+    # Losing the reply to a sparse head-only change spends exactly one commit.
+    sparse = dict(REWIND, revision="1000000")
+    with store(root, protocol=2) as writer, store(root) as legacy:
+        writer.write("create", CREATE)
+        first = writer.call("acquire", SESSION)
+        assert first["guaranteed_commits"] == 100000
+        legacy.call("acquire", SESSION, "in_use")
+        writer.call("release", dict(**SESSION, claim=first["claim"]))
+        owner = legacy.call("acquire", SESSION)
+        assert "guaranteed_commits" not in owner
+        legacy.write("commit", dict(APPEND, claim=owner["claim"]))
+        legacy.kill()
+        next_owner = writer.call("acquire", SESSION)
+        assert next_owner["guaranteed_commits"] == 99999
+        writer.call("commit", dict(sparse, claim=next_owner["claim"]), lose_reply=True)
+
+    with store(root, protocol=2) as recovered:
+        state = recovered.call("acquire", SESSION)
+        assert state["summary"]["revision"] == "1000000"
+        assert state["guaranteed_commits"] == 99998
+        fresh = state["claim"]
+        recovered.call("commit", dict(sparse, claim=next_owner["claim"]), "stale_owner")
+        recovered.write("commit", dict(sparse, claim=fresh))
+        recovered.call("commit", dict(sparse, claim=fresh, revision="2"), "operation_conflict")
+        recovered.write("commit", dict(APPEND, claim=fresh))
+        recovered.call("release", dict(**SESSION, claim=fresh))
+        assert recovered.call("acquire", SESSION)["guaranteed_commits"] == 99998
+
+
 def corruption(root):
     # Splice two otherwise valid histories differing only in the first commit ID.
     for namespace, op in [("fixture", APPEND["operation_id"]), ("other", str(UUID(int=7)))]:
@@ -391,7 +422,7 @@ if __name__ == "__main__":
         raise SystemExit("Expected assertions, a Store executable and a test directory")
     signal.signal(signal.SIGALRM, deadline)
     for case in (contention, inherited_umask, descriptor_pressure, isolation, recovery, corruption,
-                 mixed_versions, v2_recovery):
+                 mixed_versions, v2_recovery, capacity):
         try:
             with tempfile.TemporaryDirectory(dir=sys.argv[2]) as directory:
                 case(Path(directory))

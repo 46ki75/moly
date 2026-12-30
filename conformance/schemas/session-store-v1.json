@@ -215,7 +215,7 @@
         "head": {"$ref": "#/$defs/NullableIdentity"},
         "entries": {"$ref": "#/$defs/Entries"}
       },
-      "description": "Check claim, then idempotency, then require the current base revision. Advance revision strictly, with sequences above base and at most revision. Empty entries allow head-only changes; null selects the virtual root. Validate the resulting full history v1 tree, head, call correlations and limits before mutation."
+      "description": "Check claim, then idempotency, then require the current base revision. Advance revision strictly, with sequences above base and at most revision. Empty entries allow head-only changes; null selects the virtual root. Validate the resulting full history tree, head, call correlations and limits before mutation."
     },
     "Error": {
       "type": "object", "additionalProperties": false,
