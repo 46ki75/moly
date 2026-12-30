@@ -1,0 +1,181 @@
+"""Single-fault MSSP peer. Only synthetic inputs; no payload diagnostics."""
+
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+
+
+FRAME = 4 * 1024 * 1024
+CREDENTIAL = "synthetic-store-credential"
+SCENARIO = sys.argv[2]
+
+
+def receive(*methods, rpc_id=None):
+    line = sys.stdin.buffer.readline(FRAME + 2)
+    assert line.endswith(b"\n") and len(line) <= FRAME + 1
+    request = json.loads(line)
+    assert request["method"] in methods
+    assert request["type"] == "request" and request["version"] == 1
+    assert set(request) == {"method", "params", "type", "version", "id"}
+    assert request["id"] == rpc_id if rpc_id is not None else request["id"] > 2
+    return request
+
+
+def send(frame):
+    sys.stdout.buffer.write(frame + b"\n")
+    sys.stdout.buffer.flush()
+
+
+def response(rpc_id, result):
+    return json.dumps({"version": 1, "type": "response", "id": rpc_id,
+                       "result": result}).encode()
+
+
+def reject(rpc_id, code):
+    send(json.dumps({"version": 1, "type": "error", "id": rpc_id,
+                     "error": {"code": code, "message": "Session Store request failed"}}).encode())
+
+
+def gate():
+    # Keep the socket open even if stdin closes. The host observes process exit.
+    sock = socket.create_connection(("127.0.0.1", int(sys.argv[3])), timeout=40)
+    assert sock.recv(1) == b"?"
+    sock.sendall(b"!")
+    return sock
+
+
+def dispatch_marker():
+    # A fixture exception after dispatch must not look like a successful
+    # injection followed by the host observing a damaged reply.
+    global marker
+    path = Path(sys.argv[3])
+    path.touch(exist_ok=False)
+    marker = path
+
+
+def write_fault():
+    request = receive("store.create", "store.commit")
+    rpc_id = request["id"]
+    params = request["params"]
+    receipt = {"session_id": params["session_id"], "operation_id": params["operation_id"],
+               "revision": params.get("revision", "0"), "durable_through": None}
+    if SCENARIO == "wrong_id":
+        rpc_id += 1
+    elif SCENARIO == "wrong_operation":
+        receipt["operation_id"] = params["session_id"]
+    elif SCENARIO == "durability":
+        receipt["durable_through"] = receipt["revision"]
+    frame = response(rpc_id, receipt)
+    if SCENARIO == "malformed":
+        frame = frame[:-1] + b'mssp-private-diagnostic'
+    elif SCENARIO == "oversized":
+        frame = frame.ljust(FRAME + 1)
+    dispatch_marker()
+    if SCENARIO == "wrong_error":
+        reject(rpc_id, "already_initialized")
+    elif SCENARIO == "uncertain":
+        reject(rpc_id, "uncertain")
+    elif SCENARIO == "oversized":
+        # Stop at the byte that exceeds the payload budget. No additional
+        # write after the host is entitled to terminate the channel.
+        sys.stdout.buffer.write(frame)
+        sys.stdout.buffer.flush()
+    elif SCENARIO != "eof":
+        send(frame)
+
+
+def main():
+    assert sys.flags.no_site and "site" not in sys.modules
+    assert sys.flags.isolated and sys.argv[1] == "literal $STORE_EXPLICIT %STORE_EXPLICIT% ; &"
+    assert os.environ["STORE_EXPLICIT"] == "fixture"
+    assert "MOLY_STORE_TEST_HOST_ONLY" not in os.environ
+    assert os.name == "nt" or "PATH" not in os.environ
+    assert all(CREDENTIAL not in arg for arg in sys.argv)
+    assert all(CREDENTIAL not in item for item in (*os.environ.keys(), *os.environ.values()))
+    versions = {"protocol_version": 1, "history_version": 1}
+    assert receive("initialize", rpc_id=1)["params"] == versions
+    if SCENARIO == "initialize_gate":
+        gate().recv(1)
+        return
+    hello = {"role": "session_store", **versions}
+    if SCENARIO in hello:
+        hello[SCENARIO] = "model_provider" if SCENARIO == "role" else 2
+    send(response(1, hello))
+    if SCENARIO in hello:
+        return
+    assert receive("store.configure", rpc_id=2)["params"] == {
+        "namespace": "fixture", "options": {"synthetic": True}, "credential": CREDENTIAL,
+    }
+    if SCENARIO == "unsolicited":
+        future = {"version": 1, "type": "error", "id": 3,
+                  "error": {"code": "invalid_params", "message": "Session Store request failed"}}
+        ready = response(2, {"namespace": "fixture", "durability": "volatile"})
+        send(ready + b"\n" + json.dumps(future).encode())
+        receive("store.commit", rpc_id=3)
+        return
+    if SCENARIO == "denied":
+        return reject(2, "denied")
+    if SCENARIO == "hold":
+        print("mssp-private-diagnostic", file=sys.stderr, flush=True)
+        sock = gate()
+        assert sock.recv(1) == b"+"
+    send(response(2, {"namespace": "other" if SCENARIO == "namespace" else "fixture",
+                      "durability": "process_crash" if SCENARIO in ("stronger", "persistent_receipt") else "volatile"}))
+    if SCENARIO == "idle_exit":
+        gate().close()
+        return
+    if SCENARIO in ("namespace", "stronger", "weaker"):
+        return
+    if SCENARIO == "hold":
+        sock.recv(1)
+    elif SCENARIO == "persistent_receipt":
+        for synced in (True, False):
+            request = receive("store.create", "store.commit")
+            p = request["params"]
+            revision = p.get("revision", "0")
+            if not synced:
+                dispatch_marker()
+            send(response(request["id"], {"session_id": p["session_id"], "operation_id": p["operation_id"],
+                                          "revision": revision, "durable_through": revision if synced else None}))
+    elif SCENARIO == "closed_input":
+        os.close(0)
+        gate().recv(1)
+    elif SCENARIO == "prefix_gate":
+        assert sys.stdin.buffer.read(1) == b"{"
+        gate().recv(1)
+    elif SCENARIO == "commit_gate":
+        receive("store.commit")
+        gate().recv(1)
+    elif SCENARIO in ("stale_owner", "revision_conflict"):
+        reject(receive("store.commit")["id"], SCENARIO)
+    elif SCENARIO == "retirement":
+        req = receive("store.acquire")
+        session = req["params"]["session_id"]
+        header = dict(type="session", format_version=1, session_id=session,
+                      created_at_ms=0, scope="full_tree")
+        summary = dict(session_id=session, revision="0", head=None, count=0, availability="in_use")
+        send(response(req["id"], dict(summary=summary, header=json.dumps(header),
+                                      claim="00000000-0000-4000-8000-000000000001")))
+        reject(receive("store.inspect")["id"], "not_found")
+        reject(receive("store.inspect")["id"], "denied")
+    elif SCENARIO == "release":
+        reject(receive("store.release")["id"], "invalid_params")
+    elif SCENARIO == "bad_read":
+        send(response(receive("store.list")["id"], {}))
+    else:
+        write_fault()
+
+
+if __name__ == "__main__":
+    marker = None
+    try:
+        main()
+        # Leave the supervised child alive until the host observes the reply.
+        if SCENARIO not in ("eof", "idle_exit", "closed_input"):
+            sys.stdin.buffer.read(1)
+    except Exception:
+        if marker is not None:
+            marker.unlink(missing_ok=True)
+        sys.exit(1)

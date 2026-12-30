@@ -2,8 +2,8 @@
 
 Status: experimental, in-memory, single-machine runtime with replaceable Provider
 processes. The Moly Provider Protocol (MPP) host boundary supports the Agent Server and
-explicit direct CLI model-only chat. The Session Store protocol has a codec
-and a test peer, not runtime persistence. The repository started empty; no implementation
+explicit direct CLI model-only chat. The Session Store protocol has an internal
+process client and a test peer, not runtime persistence. The repository started empty; no implementation
 has been archived. See [verification results and limits](verification.md).
 
 Agent Server is the formal component name: it owns the agentic loop, coordinating
@@ -42,6 +42,7 @@ These are history limits, independent of MPP framing and Agent Server event repl
 | `moly` | CLI executable; lazy backend selection, config resolution, UI, local direct context | Product / experimental, unpublished | `moly-client`, `moly-provider-client` |
 | `moly-client` | Agent Client SDK; public headless Agent Server API, private transport and callback dispatcher | SDK / experimental, unpublished | `moly-protocol` only |
 | `moly-provider-client` | Common MPP host SDK; explicit Provider child supervision and private STDIO transport | SDK / experimental, unpublished | `moly-protocol` only |
+| `moly-store-client` | Internal MSSP transport and explicitly selected Store process | Internal / experimental, unpublished | `moly-protocol` only |
 | `moly-server` | Agent Server executable; agentic-loop Core, credential authority, Provider host policy, executors, and Agent Server-side transport | Product / experimental, unpublished | `moly-protocol`, `moly-provider-client` |
 | `moly-provider-openai` | Standalone STDIO Model Provider; Chat Completions HTTP | Protocol implementation / experimental, unpublished | Protocol only |
 | `moly-provider-openai-codex` | Standalone STDIO Provider; ChatGPT OAuth and Responses SSE | Protocol implementation / experimental, unpublished | Protocol only |
@@ -75,6 +76,7 @@ crates/
 │   ├── memory.rs      optional Client Executor over one in-memory document
 │   └── transport/     private client-side IPC, JSONL, duplex RPC
 ├── moly-provider-client/src/  public MPP operations; private framing/supervision
+├── moly-store-client/src/     internal MSSP process client; no Store implementation
 ├── moly-server/src/
 │   ├── main.rs        Agent Server composition root
 │   ├── core.rs        authoritative live state machine
@@ -155,6 +157,42 @@ Session Store access remains Agent Server-only under [the requirements](REQUIREM
 Session Store integration, conversation persistence, and CLI save/resume are not implemented.
 The [append-only Store proposal](session-store.md) and its disposable
 experiments do not change the current ephemeral policy.
+
+The internal `moly-store-client` is reserved for the Agent Server. No product
+links it yet. Unlike a one-shot Provider invocation, `StoreClient` keeps
+the same explicitly launched process and binding across operations. The
+host supplies an absolute trusted executable (on Windows, an `.exe`),
+literal arguments, complete environment and separate Store credential.
+No inherited environment, shell expansion, forwarding of child stderr,
+credential lookup, automatic retries or backend substitution. After verifying
+the role and both versions it sends configuration and checks the namespace
+and exact durability policy before accepting data operations.
+
+One exclusive borrow serializes calls. Deadlines cover handshake I/O (3 s)
+and each configuration or data exchange (10 s), not process spawning or
+synchronous validation. Once sending a create or commit starts, only a
+valid receipt confirms publication. A missing or invalid reply is uncertain.
+Even a well-formed error carries no operation ID: the host preserves its
+code as `Unconfirmed`, retires the channel and requires reconciliation.
+This conservative policy can lose a volatile instance on a conflict.
+Failure detected before attempting the write does not require write
+reconciliation, but a failed channel still invalidates claims. Dropping a
+pending exchange closes the channel and requests child termination; all
+claims on that channel must be treated as lost. An idle host can poll
+`wait_for_loss` for child exit, stdout failure or unsolicited output. This
+cannot detect silent loss of a backend lease or a closed child stdin alone
+(the next write can fail). Readable unsolicited replies
+before dispatch and buffered surplus fail the channel. This requires a trusted
+Store: correlation is not authentication or proof that a peer stored anything.
+Only successful explicit shutdown of a live channel confirms reaping;
+cancellation uses best-effort cleanup. Cleanup covers the direct
+child, not descendants, abrupt host death or external effects. Stores must
+not pass their pipes to descendants. In particular, Windows blocking pipe
+workers can outlive retirement while another process holds the opposite end,
+causing replacement timeouts or unbounded runtime shutdown. Budget two
+blocking workers per channel including overlapping cleanup, in addition
+to unrelated work. Explicit release and reconciliation under fresh ownership
+remain host responsibilities.
 
 Each Agent Server session actor alone commits its canonical sequence. Different sessions
 progress independently. Provider/executor tasks return results through that

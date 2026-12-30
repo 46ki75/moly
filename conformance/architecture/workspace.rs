@@ -32,6 +32,7 @@ fn application_hosts_share_mpp_sdk_without_linking_executables()
             "moly-client",
             "moly-protocol",
             "moly-server",
+            "moly-store-client",
             "moly-provider-client",
             "moly-provider-openai",
             "moly-provider-openai-codex"
@@ -42,6 +43,7 @@ fn application_hosts_share_mpp_sdk_without_linking_executables()
         ("moly-client", vec!["moly-protocol"]),
         ("moly-server", vec!["moly-protocol", "moly-provider-client"]),
         ("moly-provider-client", vec!["moly-protocol"]),
+        ("moly-store-client", vec!["moly-protocol"]),
         ("moly-provider-openai", vec!["moly-protocol"]),
         ("moly-provider-openai-codex", vec!["moly-protocol"]),
         ("moly-protocol", vec![]),

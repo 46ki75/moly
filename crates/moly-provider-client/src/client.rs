@@ -7,7 +7,7 @@ use moly_protocol::{
     AuthAttemptId, Body, Message, ProtocolError, ToolDefinition, auth::*, model::*,
 };
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::Path, process::Stdio, time::Duration};
+use std::{collections::HashSet, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -201,23 +201,7 @@ async fn bounded<T>(
 }
 
 fn validate_command(command: &ComponentCommand) -> Result<(), ProtocolError> {
-    if !Path::new(&command.executable).is_absolute()
-        || command.executable.contains('\0')
-        || command.executable.len() > 32 * 1024
-        || command.args.len() > 128
-        || command
-            .args
-            .iter()
-            .any(|arg| arg.contains('\0') || arg.len() > 32 * 1024)
-        || command.env.len() > 128
-        || command.env.iter().any(|(key, value)| {
-            key.is_empty()
-                || key.contains(['=', '\0'])
-                || key.len() > 256
-                || value.contains('\0')
-                || value.len() > 32 * 1024
-        })
-    {
+    if !command.is_valid() {
         return Err(ProtocolError::new(
             "invalid_config",
             "Invalid resolved Provider launch command",

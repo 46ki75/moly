@@ -21,6 +21,22 @@ pub struct ComponentCommand {
     pub env: BTreeMap<String, String>,
 }
 
+impl ComponentCommand {
+    /// Check common host launch bounds and syntax without performing I/O.
+    /// This neither authorizes a program nor verifies its availability.
+    pub fn is_valid(&self) -> bool {
+        let valid = |s: &str| s.len() <= 32 * 1024 && !s.contains('\0');
+        std::path::Path::new(&self.executable).is_absolute()
+            && valid(&self.executable)
+            && self.args.len() <= 128
+            && self.args.iter().all(|arg| valid(arg))
+            && self.env.len() <= 128
+            && self.env.iter().all(|(key, value)| {
+                !key.is_empty() && key.len() <= 256 && !key.contains(['=', '\0']) && valid(value)
+            })
+    }
+}
+
 /// Explicitly selected implementation and implementation-specific configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderConfig {
