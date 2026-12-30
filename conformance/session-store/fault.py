@@ -46,6 +46,15 @@ def gate():
     return sock
 
 
+def dispatch_marker():
+    # A fixture exception after dispatch must not look like a successful
+    # injection followed by the host observing a damaged reply.
+    global marker
+    path = Path(sys.argv[3])
+    path.touch(exist_ok=False)
+    marker = path
+
+
 def write_fault():
     request = receive("store.create", "store.commit")
     rpc_id = request["id"]
@@ -63,11 +72,16 @@ def write_fault():
         frame = frame[:-1] + b'mssp-private-diagnostic'
     elif SCENARIO == "oversized":
         frame = frame.ljust(FRAME + 1)
-    Path(sys.argv[3]).touch(exist_ok=False)
+    dispatch_marker()
     if SCENARIO == "wrong_error":
         reject(rpc_id, "already_initialized")
     elif SCENARIO == "uncertain":
         reject(rpc_id, "uncertain")
+    elif SCENARIO == "oversized":
+        # Stop at the byte that exceeds the payload budget. No additional
+        # write after the host is entitled to terminate the channel.
+        sys.stdout.buffer.write(frame)
+        sys.stdout.buffer.flush()
     elif SCENARIO != "eof":
         send(frame)
 
@@ -122,7 +136,7 @@ def main():
             p = request["params"]
             revision = p.get("revision", "0")
             if not synced:
-                Path(sys.argv[3]).touch(exist_ok=False)
+                dispatch_marker()
             send(response(request["id"], {"session_id": p["session_id"], "operation_id": p["operation_id"],
                                           "revision": revision, "durable_through": revision if synced else None}))
     elif SCENARIO == "closed_input":
@@ -155,10 +169,13 @@ def main():
 
 
 if __name__ == "__main__":
+    marker = None
     try:
         main()
         # Leave the supervised child alive until the host observes the reply.
         if SCENARIO not in ("eof", "idle_exit", "closed_input"):
             sys.stdin.buffer.read(1)
     except Exception:
+        if marker is not None:
+            marker.unlink(missing_ok=True)
         sys.exit(1)

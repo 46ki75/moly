@@ -186,8 +186,13 @@ before dispatch and buffered surplus fail the channel. This requires a trusted
 Store: correlation is not authentication or proof that a peer stored anything.
 Only successful explicit shutdown of a live channel confirms reaping;
 cancellation uses best-effort cleanup. Cleanup covers the direct
-child, not descendants, abrupt host death or external effects. Explicit
-release and reconciliation under fresh ownership remain host responsibilities.
+child, not descendants, abrupt host death or external effects. Stores must
+not pass their pipes to descendants. In particular, Windows blocking pipe
+workers can outlive retirement while another process holds the opposite end,
+causing replacement timeouts or unbounded runtime shutdown. Budget two
+blocking workers per channel including overlapping cleanup, in addition
+to unrelated work. Explicit release and reconciliation under fresh ownership
+remain host responsibilities.
 
 Each Agent Server session actor alone commits its canonical sequence. Different sessions
 progress independently. Provider/executor tasks return results through that

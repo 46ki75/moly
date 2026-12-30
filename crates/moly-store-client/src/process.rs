@@ -292,6 +292,76 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn receipt_validation_cannot_rely_on_eof_or_expiry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use moly_protocol::{
+            SessionId,
+            store::{Claim, OperationId, Revision},
+        };
+        let session_id = SessionId::new();
+        let operation_id = OperationId(SessionId::new().0);
+        let call = Request::new(
+            3,
+            Call::Commit {
+                session_id,
+                operation_id,
+                claim: Claim(SessionId::new().0),
+                base_revision: Revision(0),
+                revision: Revision(1),
+                head: None,
+                entries: vec![],
+            },
+        )?;
+        let valid = json!({"version":1,"type":"response","id":3,
+            "result":{"session_id":session_id,"operation_id":operation_id,
+                "revision":"1","durable_through":"1"}});
+        let mut replies = vec![
+            b"{".to_vec(),
+            vec![b' '; MAX_FRAME_BYTES + 1],
+            moly_protocol::store::encode_error(3, Code::AlreadyInitialized)?,
+            moly_protocol::store::encode_error(3, Code::Uncertain)?,
+        ];
+        for (field, value) in [
+            ("/id", json!(4)),
+            ("/result/operation_id", json!(session_id)),
+            ("/result/session_id", json!(operation_id)),
+            ("/result/revision", json!("2")),
+            ("/result/durable_through", json!(null)),
+            ("/result/durable_through", json!("0")),
+        ] {
+            let mut bad = valid.clone();
+            *bad.pointer_mut(field).ok_or("receipt field")? = value;
+            replies.push(serde_json::to_vec(&bad)?);
+        }
+        for mut raw in replies {
+            raw.push(b'\n');
+            let (reader, mut writer) = tokio::io::simplex(raw.len());
+            let mut channel = Channel {
+                input: Vec::new(),
+                output: BufReader::new(reader),
+                supervisor: Supervisor::InMemory,
+            };
+            let mut pending = Box::pin(channel.exchange(
+                &call,
+                call.encode()?,
+                Some(Durability::ProcessCrash),
+                OPERATION,
+            ));
+            tokio::select! {
+                biased;
+                _=&mut pending=>return Err("premature reply".into()),
+                _=std::future::ready(())=>(),
+            }
+            writer.write_all(&raw).await?;
+            let result = timeout(OPERATION / 2, pending).await?;
+            assert!(matches!(result, Err(Error::Uncertain)));
+            assert!(channel.input.ends_with(b"\n"));
+            drop(writer);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn split_at_prior_lf_cannot_hide_an_unsolicited_refusal()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -436,6 +506,68 @@ mod tests {
             assert_eq!(client.wait_for_loss().await, Error::Closed);
         }
         Ok(())
+    }
+
+    #[test]
+    fn replacement_progress_with_capacity_for_retired_pipe_work()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Account for both channels, even though only one is usable. In
+        // particular, Tokio's Windows pipe reads use the blocking pool.
+        let check = async {
+            let mut holder = python("import sys; sys.stdin.buffer.read()")?;
+            let mut child = python("import sys; sys.stdin.buffer.read(1)")?;
+            let mut old = Channel {
+                input: child.stdin.take().ok_or("stdin")?,
+                output: BufReader::new(holder.stdout.take().ok_or("stdout")?),
+                supervisor: Supervisor::Child(Box::new(child)),
+            };
+            // Start the read while the direct child is definitely alive.
+            tokio::select! {
+                biased;
+                _=old.wait_for_loss()=>return Err("unexpected idle loss".into()),
+                _=std::future::ready(())=>(),
+            }
+            old.input.write_all(b"!").await?;
+            old.input.flush().await?;
+            assert_eq!(
+                timeout(HANDSHAKE, old.wait_for_loss()).await?,
+                Error::Unavailable
+            );
+            drop(old);
+            let mut peer = python(
+                r#"
+import sys
+sys.stdin.buffer.readline()
+print('{"version":1,"type":"response","id":3,"result":{"sessions":[],"next_after":null}}', flush=True)
+sys.stdin.buffer.read()
+"#,
+            )?;
+            let mut next = Channel {
+                input: peer.stdin.take().ok_or("stdin")?,
+                output: BufReader::new(peer.stdout.take().ok_or("stdout")?),
+                supervisor: Supervisor::Child(Box::new(peer)),
+            };
+            let call = Request::new(
+                3,
+                Call::List {
+                    after: None,
+                    limit: 1,
+                },
+            )?;
+            let result = next
+                .exchange(&call, call.encode()?, Some(Durability::Volatile), HANDSHAKE)
+                .await;
+            assert!(holder.try_wait()?.is_none());
+            assert!(timeout(HANDSHAKE, holder.wait()).await??.success());
+            assert!(matches!(result, Ok(Reply::Listed { .. })));
+            next.stop().await?;
+            Ok(())
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(4)
+            .build()?
+            .block_on(check)
     }
 
     #[tokio::test]

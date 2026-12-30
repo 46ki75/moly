@@ -12,7 +12,10 @@
 //! pool. Reserve two workers per concurrent Store channel in addition to
 //! other blocking work: a pending stdout read (even after dropping an idle
 //! monitor) can occupy one while stdin needs another to make progress.
-//! A saturated pool can cause timeouts. The host owns runtime sizing.
+//! The host owns runtime sizing. Store children must not let other processes
+//! inherit either pipe. Retirement does not cancel an outstanding blocking
+//! syscall: leaked handles can strand workers past retirement, stall a new
+//! binding and even prevent runtime shutdown. Budget for overlapping cleanup.
 //! Dropping a dispatched request retires the child; it does not roll back a write.
 use moly_protocol::{
     history::FORMAT_VERSION,
