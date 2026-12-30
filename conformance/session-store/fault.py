@@ -118,6 +118,8 @@ def main():
             request = receive("store.create", "store.commit")
             p = request["params"]
             revision = p.get("revision", "0")
+            if not synced:
+                Path(sys.argv[3]).touch(exist_ok=False)
             send(response(request["id"], {"session_id": p["session_id"], "operation_id": p["operation_id"],
                                           "revision": revision, "durable_through": revision if synced else None}))
     elif SCENARIO == "closed_input":

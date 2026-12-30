@@ -21,6 +21,7 @@ const OPERATION: Duration = Duration::from_secs(10);
 /// Explicitly resolved trusted binding. Never derive it from stored history.
 pub struct Config {
     /// Absolute executable, literal arguments and complete explicit environment.
+    /// Environment keys must be distinct under the platform's native rules.
     pub command: ComponentCommand,
     /// Logical namespace within this backend.
     pub namespace: String,

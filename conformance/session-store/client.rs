@@ -243,8 +243,10 @@ async fn process_crash_binding_requires_a_matching_durable_revision() -> Test {
     // This synthetic child acknowledges a policy; it does not store data.
     bounded(async {
         let peer = peer().await?;
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("replayed");
         for write in [create(), commit()] {
-            let mut binding = config(&peer, "persistent_receipt");
+            let mut binding = marked(&peer, "persistent_receipt", &marker)?;
             binding.durability = Durability::ProcessCrash;
             let mut client = launch(binding).await?;
             let receipt = client.request(write.clone()).await?;
@@ -252,6 +254,7 @@ async fn process_crash_binding_requires_a_matching_durable_revision() -> Test {
                 revision,durable_through:Some(through),..
             } if revision==through));
             assert!(matches!(client.request(write).await, Err(Error::Uncertain)));
+            std::fs::remove_file(&marker)?;
             fenced(&mut client).await;
         }
         Ok(())

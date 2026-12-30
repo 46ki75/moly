@@ -35,10 +35,14 @@ impl Process {
         if !command.executable.to_ascii_lowercase().ends_with(".exe") {
             return Err(Error::InvalidConfig);
         }
-        let mut child = Command::new(&command.executable)
-            .args(&command.args)
-            .env_clear()
-            .envs(&command.env)
+        let mut launch = Command::new(&command.executable);
+        launch.args(&command.args).env_clear().envs(&command.env);
+        // Let the native builder apply the platform's key equivalence
+        // (case-insensitive on Windows). Never silently merge two settings.
+        if launch.as_std().get_envs().count() != command.env.len() {
+            return Err(Error::InvalidConfig);
+        }
+        let mut child = launch
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
