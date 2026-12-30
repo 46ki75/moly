@@ -155,6 +155,14 @@ async fn windows_preserve_original_lines_and_make_bounded_progress() -> TestResu
     assert_eq!(read(0, 1).await, Err(ReadFailure::InvalidWindow));
     assert_eq!(read(1, 0).await, Err(ReadFailure::InvalidWindow));
     assert_eq!(read(1, 201).await, Err(ReadFailure::InvalidWindow));
+    let available = MAX_OUTPUT - moly_protocol::workspace::WINDOW_ENVELOPE_BYTES;
+    let exact = "\0".repeat(available / 6) + &"x".repeat(available % 6);
+    fs::write(&file, &exact).await?;
+    let result = read(1, 1).await?;
+    assert!(result["content"] == exact && result.to_string().len() <= MAX_OUTPUT);
+    fs::write(&file, exact + "x").await?;
+    assert_eq!(read(1, 1).await, Err(ReadFailure::LineTooLarge));
+
     let row = "\\".repeat(5000) + "\n";
     fs::write(&file, row.repeat(2)).await?;
     for start in 1..=2 {

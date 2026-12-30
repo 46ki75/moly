@@ -14,7 +14,9 @@ use std::{io, path::Path};
 
 use moly_protocol::{
     ExecutorId, ProtocolError, ToolDefinition, ToolExecute, ToolResult,
-    workspace::{self, MAX_FILE_BYTES, path_argument},
+    workspace::{
+        self, MAX_FILE_BYTES, MAX_OBSERVATION_BYTES, MAX_READ_OUTPUT_BYTES, path_argument,
+    },
 };
 use serde_json::json;
 use tokio::io::AsyncReadExt;
@@ -94,7 +96,7 @@ impl From<io::Error> for ReadFailure {
 /// Filesystem confinement is best-effort; see this module's sandbox limitations.
 pub struct LocalExecutor {
     id: ExecutorId,
-    tools: Vec<ToolDefinition>,
+    tools: Vec<(ToolDefinition, usize)>,
 }
 
 impl LocalExecutor {
@@ -102,7 +104,7 @@ impl LocalExecutor {
     pub fn new() -> Self {
         Self {
             id: ExecutorId::new(),
-            tools: vec![workspace::read_file()],
+            tools: vec![(workspace::read_file(), MAX_READ_OUTPUT_BYTES as usize)],
         }
     }
 
@@ -113,22 +115,22 @@ impl LocalExecutor {
         Self {
             id: ExecutorId::new(),
             tools: vec![
-                read,
-                workspace::list_directory(),
-                workspace::read_lines(),
-                workspace::search_text(),
+                (read, MAX_READ_OUTPUT_BYTES as usize),
+                (workspace::list_directory(), MAX_OBSERVATION_BYTES),
+                (workspace::read_lines(), MAX_OBSERVATION_BYTES),
+                (workspace::search_text(), MAX_OBSERVATION_BYTES),
             ],
         }
     }
 
-    /// Advertise only capabilities that are enabled for this executor.
-    pub fn definitions(&self) -> impl Iterator<Item = ToolDefinition> + '_ {
+    /// Enabled definitions and their compact JSON output limits, including errors.
+    pub fn capabilities(&self) -> impl Iterator<Item = (ToolDefinition, usize)> + '_ {
         self.tools.iter().cloned()
     }
 
     /// Use the advertised set for local routing and name reservation.
     pub fn supports(&self, name: &str) -> bool {
-        self.tools.iter().any(|tool| tool.name == name)
+        self.tools.iter().any(|(tool, _)| tool.name == name)
     }
 
     /// Return this instance's stable logical identity.
@@ -301,6 +303,47 @@ mod tests {
             Some(1)
         );
         Ok(serde_json::from_value(result.output["error"].clone())?)
+    }
+
+    #[test]
+    fn recoverable_failures_fit_even_the_smallest_bundled_budget() {
+        use ReadFailure::*;
+        for failure in [
+            InvalidArguments,
+            InvalidDirectoryArguments,
+            InvalidWindow,
+            InvalidSearch,
+            LineTooLarge,
+            NotDirectory,
+            OutsideWorkspace,
+            NotRegularFile,
+            InvalidUtf8,
+            TooLarge,
+            NotFound,
+            PermissionDenied,
+            Io,
+        ] {
+            assert!(failure.output().to_string().len() <= workspace::MAX_OBSERVATION_BYTES);
+        }
+    }
+
+    #[tokio::test]
+    async fn whole_file_reads_can_reach_the_exact_escaped_output_bound() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        tokio::fs::write(dir.path().join("sized"), vec![0; MAX_FILE_BYTES as usize]).await?;
+        for executor in [LocalExecutor::new(), LocalExecutor::with_discovery()] {
+            let result = executor
+                .execute(
+                    workspace(&dir)?,
+                    request(&executor, json!({"path":"sized"})),
+                )
+                .await?;
+            assert_eq!(
+                result.output.to_string().len() as u64,
+                workspace::MAX_READ_OUTPUT_BYTES
+            );
+        }
+        Ok(())
     }
 
     #[test]
