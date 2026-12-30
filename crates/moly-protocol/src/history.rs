@@ -12,6 +12,8 @@ use std::fmt;
 use uuid::Uuid;
 
 mod codec;
+pub(crate) use codec::{check_integer_tokens, decode_record, entry_size};
+pub(crate) use validation::{data as validate_entry_data, value_depth};
 #[cfg(test)]
 mod tests;
 mod validation;

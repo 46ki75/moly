@@ -52,6 +52,19 @@ Only test harnesses read these overrides. Python 3 is required for cross-languag
 Provider tests (`python3` on Unix, `python` on Windows). Missing executables or
 interpreters are failures, not skips; no external Python packages are required.
 
+## Session Store protocol
+
+Run `cargo test --locked -p moly-protocol --test store` with Python 3.9+
+(standard library). The [MSSP v1](../docs/session-store-protocol.md) suite
+exercises the public Rust codec and an [independent Python peer](session-store/peer.py)
+over actual pipes with synthetic data. It reassembles the branched golden tree,
+tests revision fences, retry identity, ownership changes and discovery, and
+checks malformed replies and size limits. The fixture is one volatile namespace
+per process with empty options and no credentials; it checks structural links,
+not every typed history rule or aggregate snapshot size. Rust validates the
+restored snapshot. This does not test a production transport, concurrent
+processes, persistent storage, live activation or a remote service.
+
 ## Session Store experiment
 
 The [design proposal](../docs/session-store.md) is not a production Store.
