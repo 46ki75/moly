@@ -15,5 +15,13 @@ moly-protocol.workspace = true
 uuid.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.5", features = ["fs", "process"] }
+serde.workspace = true
+sha2 = "0.10.9"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

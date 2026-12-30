@@ -1,9 +1,9 @@
-//! Shared black-box MSSP tests against a fresh volatile process per case.
+//! Shared black-box MSSP tests against a fresh process per case.
 use moly_protocol::{history::ConversationHistory, store};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    process::{Child, ChildStdin, ChildStdout, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -16,7 +16,18 @@ fn checked<T, E>(result: Result<T, E>, label: &'static str) -> T {
     result.unwrap_or_else(|_| panic!("{label}"))
 }
 
+pub(super) struct Fixture<Root = ()> {
+    pub command: Command,
+    pub root: Root,
+    pub namespace: &'static str,
+    pub options: Value,
+    pub durability: store::Durability,
+}
+
 struct Peer {
+    namespace: &'static str,
+    options: Value,
+    durability: store::Durability,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     id: u32,
@@ -66,7 +77,7 @@ impl Peer {
         let bytes = self.read_payload();
         let durability = match method {
             "initialize" | "store.configure" => None,
-            _ => Some(store::Durability::Volatile),
+            _ => Some(self.durability),
         };
         let decoded = request.decode_reply(&bytes, durability);
         let mut reply: Value = checked(serde_json::from_slice(&bytes), "reply JSON");
@@ -96,9 +107,20 @@ impl Peer {
         );
     }
 
+    fn configure(&mut self) -> Value {
+        let params = json!({"namespace":self.namespace,"options":self.options,"credential":null});
+        let expected = json!({"namespace":self.namespace,"durability":self.durability});
+        assert!(
+            self.call("store.configure", &params) == expected,
+            "configure"
+        );
+        params
+    }
+
     fn write(&mut self, method: &'static str, params: &Value, revision: &str) {
+        let durable = (self.durability == store::Durability::ProcessCrash).then_some(revision);
         let receipt = json!({"session_id":params["session_id"],"operation_id":params["operation_id"],
-                             "revision":revision,"durable_through":null});
+                             "revision":revision,"durable_through":durable});
         assert!(self.call(method, params) == receipt, "write receipt");
     }
 }
@@ -114,13 +136,7 @@ fn exercise(peer: &mut Peer) {
     peer.call("initialize", &initialize);
     peer.reject("initialize", &initialize, "already_initialized");
     peer.reject("store.list", &page, "not_configured");
-    let config = json!({"namespace":"fixture","options":{},"credential":null});
-    assert!(
-        peer.call("store.configure", &config)
-            == json!({"namespace":"fixture","durability":"volatile"}),
-        "configure"
-    );
-
+    let config = peer.configure();
     peer.reject("store.configure", &config, "already_configured");
     let golden = checked(ConversationHistory::from_jsonl(BRANCHED), "golden history");
     let id = golden.header.session_id;
@@ -405,10 +421,7 @@ fn known_methods_check_channel_phase_before_invalid_parameters() {
         peer.raw_rejection("initialize", &json!({}), Code::AlreadyInitialized);
         peer.raw_rejection("store.list", &json!({}), Code::NotConfigured);
         peer.raw_rejection("store.configure", &json!({}), Code::InvalidParams);
-        peer.call(
-            "store.configure",
-            &json!({"namespace":"fixture","options":{},"credential":null}),
-        );
+        peer.configure();
         peer.raw_rejection("store.configure", &json!({}), Code::AlreadyConfigured);
         peer.raw_rejection("store.list", &json!({}), Code::InvalidParams);
     });
@@ -439,10 +452,7 @@ fn owned(peer: &mut Peer) -> Value {
         "initialize",
         &json!({"protocol_version":1,"history_version":1}),
     );
-    peer.call(
-        "store.configure",
-        &json!({"namespace":"fixture","options":{},"credential":null}),
-    );
+    peer.configure();
     let header = BRANCHED.lines().next().expect("header");
     let id = checked(ConversationHistory::from_jsonl(BRANCHED), "fixture")
         .header
@@ -523,11 +533,18 @@ fn volatile_configuration_refuses_options_or_credentials_without_binding() {
             "initialize",
             &json!({"protocol_version":1,"history_version":1}),
         );
-        for (options, credential) in [
-            (json!({"unknown":true}), Value::Null),
-            (json!({}), json!("fixture")),
-        ] {
-            let config = json!({"namespace":"fixture","options":options,"credential":credential});
+        let mut unexpected = peer.options.clone();
+        unexpected["unknown"] = json!(true);
+        let mut invalid = vec![
+            (unexpected, Value::Null),
+            (peer.options.clone(), json!("fixture")),
+        ];
+        if peer.options != json!({}) {
+            invalid.push((json!({}), Value::Null));
+        }
+        for (options, credential) in invalid {
+            let config =
+                json!({"namespace":peer.namespace,"options":options,"credential":credential});
             peer.reject("store.configure", &config, "invalid_params");
             peer.reject(
                 "store.list",
@@ -535,11 +552,8 @@ fn volatile_configuration_refuses_options_or_credentials_without_binding() {
                 "not_configured",
             );
         }
-        let reply = peer.call(
-            "store.configure",
-            &json!({"namespace":"other","options":{},"credential":null}),
-        );
-        assert!(reply == json!({"namespace":"other","durability":"volatile"}));
+        peer.namespace = "other";
+        peer.configure();
     });
 }
 
@@ -660,7 +674,15 @@ fn peer_refuses_oversized_v1_encoding_before_publication() {
 }
 
 fn with_peer(exercise: impl FnOnce(&mut Peer) + Send + 'static) {
-    let child = super::peer()
+    // Keep the root on this thread until Reap has waited for the child, even on timeout.
+    let Fixture {
+        mut command,
+        root: _root,
+        namespace,
+        options,
+        durability,
+    } = super::peer();
+    let child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -671,6 +693,9 @@ fn with_peer(exercise: impl FnOnce(&mut Peer) + Send + 'static) {
     // Keep the deadline independent of both pipe directions, including EOF.
     let worker = thread::spawn(move || {
         let mut peer = Peer {
+            namespace,
+            options,
+            durability,
             input,
             output,
             id: 0,

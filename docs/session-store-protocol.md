@@ -12,7 +12,8 @@ MPP v2 and [conversation history v1](conversation-history.md) are unchanged.
 
 The executable Python stdio peer is a conformance fixture for synthetic inputs
 only. It does not establish crash durability or coordination across processes.
-There is no durable Store, Agent Server integration, or CLI save/resume yet.
+The separate Rust executable implements the modes below. There is no
+Agent Server integration or CLI save/resume yet.
 See the [Session Store proposal](session-store.md) for future product behavior.
 
 ## Volatile reference implementation
@@ -37,6 +38,74 @@ over these limits fail with `limit_exceeded`. Exact retries do not consume
 capacity. These are not memory or latency guarantees: the reference
 rebuilds and validates the entire proposed snapshot on each new commit,
 including all branches. Transient decoded values and indexes cost extra.
+
+## Linux JSONL implementation
+
+`moly-store --jsonl` speaks the same protocol. Bind with a null credential
+and options `{"root":"/absolute/path/to/private/directory"}`. No other
+options, ambient defaults or fallback. On other operating systems JSONL
+configuration is unsupported. Use a **dedicated**, trusted, stable,
+owner-only directory outside any tool-accessible workspace. The root must
+already exist. This is plaintext storage, potentially including source,
+prompts, tool data, Provider metadata and secrets embedded in content.
+No expiry or automatic cleanup of history. Never send authentication
+material as content. A killed process can leave private staging files.
+
+Scope: cooperating processes on the same Linux machine, local ext4 or
+tmpfs (while mounted), case-sensitive directories, working `openat2`,
+advisory locks, no-replace rename and file/directory synchronization.
+The Store checks filesystem type (ext-family magic or tmpfs); this alone
+cannot establish mount behavior. Keep directory names, ownership, modes
+and lock files stable. No network filesystems, hostile writers, external
+replacement or deletion, media errors, reboot or power-loss guarantee.
+The filesystem is responsible for preserving successfully synchronized
+data and previously written bytes when a process dies during append.
+
+The root and its namespace subdirectory must be owned by the effective
+user with mode 0700. The dedicated JSONL process sets umask 0077 and
+creates the namespace if absent. It never changes permissions on existing
+files or directories. Reject symlinks in the root path; resolve children
+relative to pinned descriptors without following symlinks or crossing
+mounts. Per-session `<uuid>.jsonl` journals
+and `<uuid>.lock` sidecars must be regular single-link files owned by the
+same user with mode 0600. The sidecar is stable, not a PID or stale flag.
+An independent exclusive advisory lock held until release or process
+exit fences claims across instances. EOF ends the service; the lock may
+outlive disconnection until the Store observes it or exits. Never steal it.
+A second nonblocking directory lock serializes transactions across the
+namespace. A busy transaction returns `unavailable`; a busy lifetime claim
+returns `in_use` on acquisition. Discovery and revision-pinned reads are
+allowed while someone else owns a session.
+
+The private format is not a portable snapshot or a requirement on other
+backends. Each LF-terminated line contains a typed record and the lowercase
+hex SHA-256 of the previous raw digest (initially 32 zero bytes) followed
+by the record's compact UTF-8 JSON bytes. Require the exact encoding.
+The version-1 creation record binds namespace, session, operation and
+original header. Each commit records the operation ID, base and new
+revisions, nullable head and exact entry strings, never a claim or RPC.
+The chain detects accidental changes, not a forged history or removal of
+a complete suffix. Validate the whole tree, operation sequence and **every**
+historical selection and size limit. Never infer the head from the last entry.
+
+For `process_crash`, synchronize staged creation before exclusive publication,
+then synchronize the directory. Append and synchronize a complete line
+per commit before replying. A full unacknowledged record may survive.
+Synchronize recovered data on acquisition and before duplicate receipts;
+a failed sync after possible publication is `uncertain`. No automatic
+repair. Ordinary operations on a torn journal return `corrupt`, including
+discovery of that journal. The scanner can verify a complete prefix, but
+v1 cannot report its boundary with a loss warning. Do **not** interpret
+failure as absence or try to append to the damaged file.
+
+In addition to the v1 limits, allow 100,000 commits per journal, 4 MiB
+per line before LF, 192 MiB per file and 100,000 directory entries
+including dot entries, sidecars and staging residue. Listing retains at
+most one page plus a lookahead and finishes a page after inspecting
+at least 32 MiB of journals, even if the requested count is higher.
+Each data read revalidates the selected journal; large histories can be
+slow or exceed a host deadline, particularly in debug builds. These are
+encoded limits, not peak-memory or latency guarantees.
 
 ## Version and channel
 
