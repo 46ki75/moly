@@ -1,4 +1,6 @@
 //! CLI-owned connection, configuration, and unmanaged Agent Server startup policy.
+mod profiles;
+
 use crate::{Error, ServerProfile, auth_state::AuthState};
 use moly_client::{
     Client, Events, FileWorkspace, GuardedTool,
@@ -22,6 +24,8 @@ pub(crate) struct Backend {
     session: Option<(SessionId, bool)>,
     endpoint: String,
     auth_state: Option<AuthState>,
+    // Only the configuring CLI may persist a named OAuth registration.
+    named_owner: Option<ResolvedConfig>,
 }
 
 impl Backend {
@@ -33,6 +37,7 @@ impl Backend {
             session: None,
             endpoint: endpoint.into(),
             auth_state: None,
+            named_owner: None,
         })
     }
 
@@ -88,13 +93,19 @@ impl Backend {
                 .ok_or(Error::InvalidConfig("missing credential scope"))?;
             rpc(self.client.put_secret(slot, &secret)).await?;
         }
+        let named_owner =
+            (resolved.auth_state.is_some() && profiles::selected()).then(|| config.clone());
         let snapshot = rpc(self.client.apply_config(current.revision, config)).await?;
+        self.named_owner = named_owner;
         self.auth_state = resolved.auth_state;
         Ok(snapshot)
     }
 
     /// Determine local ownership before auth; never adopt arbitrary Provider data.
     pub(crate) fn owns_auth_state(&mut self, snapshot: &ConfigSnapshot) -> Result<bool, Error> {
+        if profiles::selected() {
+            return Ok(self.named_owner.is_some() && self.named_owner == snapshot.config);
+        }
         // Invalid/unselected ambient policy cannot grant local persistence or
         // preempt authentication using an already configured authority.
         if std::env::var("MOLY_PROVIDER").ok().as_deref() != Some("openai-codex") {
@@ -104,7 +115,8 @@ impl Backend {
             return Ok(false);
         };
         if config.secret_ref.as_deref() != Some("cli-provider")
-            || config.provider.command != provider_command("openai-codex")?
+            || !provider_command("openai-codex")
+                .is_ok_and(|command| config.provider.command == command)
         {
             return Ok(false);
         }
@@ -171,7 +183,9 @@ impl Backend {
             return Ok(());
         }
         config.provider.options["registration"] = registration;
+        let named_owner = self.named_owner.as_ref().map(|_| config.clone());
         rpc(self.client.apply_config(current.revision, config)).await?;
+        self.named_owner = named_owner;
         Ok(())
     }
 
@@ -237,6 +251,9 @@ pub(crate) struct ResolvedProvider {
 }
 
 pub(crate) fn resolve_provider() -> Result<ResolvedProvider, Error> {
+    if let Some(name) = optional_env("MOLY_PROFILE")? {
+        return profiles::resolve(&name);
+    }
     let profile = optional_env("MOLY_PROVIDER")?.unwrap_or_else(|| "openai".into());
     let auth_state = if profile == "openai-codex" {
         Some(AuthState::resolve(true)?)
@@ -344,7 +361,11 @@ fn provider_config(profile: &str, state: Option<&AuthState>) -> Result<ProviderC
     })
 }
 fn provider_command(profile: &str) -> Result<ComponentCommand, Error> {
-    let executable = match std::env::var_os("MOLY_PROVIDER_EXECUTABLE") {
+    command_for(profile, std::env::var_os("MOLY_PROVIDER_EXECUTABLE"))
+}
+
+fn command_for(profile: &str, path: Option<std::ffi::OsString>) -> Result<ComponentCommand, Error> {
+    let executable = match path {
         Some(path) => std::path::PathBuf::from(path),
         None => std::env::current_exe()?.with_file_name(format!(
             "{}{}",
@@ -365,7 +386,11 @@ fn provider_command(profile: &str) -> Result<ComponentCommand, Error> {
         env.insert("SystemRoot".into(), root);
     }
     Ok(ComponentCommand {
-        executable: executable.to_string_lossy().into_owned(),
+        // A replacement character could name a different Provider.
+        executable: executable
+            .into_os_string()
+            .into_string()
+            .map_err(|_| Error::InvalidEnvironment("Provider executable path"))?,
         args: vec![],
         env,
     })
@@ -454,6 +479,7 @@ pub(crate) async fn spawn_server(profile: &ServerProfile) -> Result<String, Erro
     command
         .args(["--endpoint", &endpoint])
         .args(profile.server_args());
+    profiles::remove_from(&mut command);
     command
         // The unmanaged Server outlives this CLI. Supply keys only by secret.put.
         .env_remove("MOLY_API_KEY")

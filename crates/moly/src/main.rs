@@ -32,6 +32,10 @@ enum Error {
         "invalid_config: MOLY_PROVIDER must be openai, openai-x-api-key, opencode-go, or openai-codex"
     )]
     ProviderProfile,
+    #[error("invalid_config: {0}")]
+    Profile(#[from] moly_client::profile::Error),
+    #[error("invalid_secret: named credential missing or invalid")]
+    NamedCredential,
     #[error(
         "invalid_secret: openai-x-api-key requires a nonempty MOLY_API_KEY of visible ASCII characters without spaces"
     )]

@@ -416,6 +416,28 @@ def run_scenario(binary, scenario):
                         assert "MOLY_API_KEY" not in record["environment"]
                         assert record["environment"]["RUST_LOG"] == "off"
                 assert not any(Path(directory).glob("server*"))
+            elif scenario == "named-auth":
+                shutil.copy2(fixture.executable, isolated / "moly-provider-openai-codex")
+                state = Path(directory) / "named.json"
+                scope = dict(provider="openai-codex", sessionStore="ephemeral",
+                             credentialStore="memory", credentialRef="pilot")
+                cli = start(extra_env={
+                    "MOLY_PROFILE": "chat",
+                    "MOLY_PROFILES": json.dumps({"chat": dict(scope, model="chosen")}),
+                    "MOLY_PROFILE_BINDINGS": json.dumps({"chat": dict(scope, id="CHAT")}),
+                    "MOLY_PROFILE_AUTH_STATE_CHAT": str(state),
+                    "MOLY_PROFILE_KEY_CHAT": "must-not-be-sent",
+                    "MOLY_PROVIDER_EXECUTABLE": "/nonexistent/provider",
+                })
+                assert not state.exists()
+                request = auth(cli, fixture, "/auth", False)["params"]
+                assert request["credential"] is None
+                assert request["options"]["model"] == "chosen"
+                assert json.loads(state.read_text())["host_id"] == request["options"]["host_id"]
+                assert not (Path(directory) / "auth.json").exists()
+                assert not any(key.startswith("MOLY_") for record in fixture.records()
+                               for key in record.get("environment", {}))
+                cli.finish()
             elif scenario == "gateway":
                 cli = start(profile="openai-x-api-key")
                 step = turn(cli, fixture, "first")

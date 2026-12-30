@@ -313,8 +313,11 @@ checks are not a general secret detector. Secure state-file ACLs are not impleme
 on Windows, so initializing this managed profile currently requires Unix. Host identity and
 registration survive Agent Server restart; tokens do not, so login is required again.
 
-An already configured Agent Server always wins over ambient CLI configuration. Login and
-status can persist returned registration only when `MOLY_PROVIDER=openai-codex` is
+An already configured Agent Server always wins over ambient CLI configuration.
+With [named profiles](../../README.md#named-profiles), only the CLI that applied
+the original named OAuth configuration manages its registration, while that
+configuration still matches. Attaching does not confer that ownership.
+Without a named profile, login and status can persist returned registration only when `MOLY_PROVIDER=openai-codex` is
 explicitly selected and the managed local state, executable/arguments/environment,
 model, host ID, credential reference, and any existing registration match the
 configured profile. A missing local registration can be recovered, but conflicting

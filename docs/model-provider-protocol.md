@@ -301,7 +301,9 @@ Client-visible streaming. It does not embed the Codex agent or execute tools its
 Options are `{model, host_id, registration?}`: a nonblank model of at most 256 bytes,
 a stable canonical UUIDv4 `urn:uuid:` host ID, and optional nonsecret registration
 from a previous successful auth result. Model/issuer endpoints are not configurable
-in production. The CLI requires explicit `MOLY_MODEL` and `MOLY_AUTH_STATE_FILE`.
+in production. The environment-only CLI requires explicit `MOLY_MODEL` and
+`MOLY_AUTH_STATE_FILE`. [Named profiles](../README.md#named-profiles) use the
+catalog model and the host binding's own state location instead.
 
 Responses HTTP has a 60-second deadline, a 2-MiB stream limit, a 512-KiB per-event
 limit, and a 768-KiB normalized result limit, in addition to the shared 1-MiB STDIO

@@ -55,7 +55,7 @@ async fn unmanaged_server_does_not_inherit_the_cli_api_key() -> Result<(), TestE
     // Report presence only and exit before readiness; the CLI should recover.
     fs::write(
         &server,
-        "#!/bin/sh\nif [ \"${MOLY_API_KEY+x}\" ]; then echo inherited; else echo clean; fi > marker\n",
+        "#!/bin/sh\nif [ \"${MOLY_API_KEY+x}${MOLY_PROFILE_KEY_TEAM+x}${MOLY_PROFILE_BINDINGS+x}${MOLY_PROFILES+x}${MOLY_PROFILE+x}\" ]; then echo inherited; else echo clean; fi > marker\n",
     )?;
     fs::set_permissions(&server, fs::Permissions::from_mode(0o700))?;
     let mut child = tokio::process::Command::new(binary)
@@ -63,6 +63,10 @@ async fn unmanaged_server_does_not_inherit_the_cli_api_key() -> Result<(), TestE
         .env("TMPDIR", directory.path())
         .env("MOLY_PROVIDER", "openai-x-api-key")
         .env("MOLY_API_KEY", "synthetic-key")
+        .env("MOLY_PROFILE", "test")
+        .env("MOLY_PROFILE_KEY_TEAM", "synthetic-other")
+        .env("MOLY_PROFILE_BINDINGS", "{}")
+        .env("MOLY_PROFILES", "{}")
         .current_dir(directory.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
