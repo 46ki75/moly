@@ -5,6 +5,7 @@ import os
 import socket
 import sys
 from pathlib import Path
+from uuid import UUID
 
 
 FRAME = 4 * 1024 * 1024
@@ -71,6 +72,18 @@ def head_only(marker, attempt, session, claim):
     release(session, claim)
 
 
+def recovery_commit(session, claim, operation, ack, end):
+    # Rebuild the exact compact records from synthetic IDs, never a saved payload.
+    def record(identity, sequence, **data):
+        return json.dumps(dict(type="entry", id=identity, parent_id=uid(4), sequence=sequence,
+                               timestamp_ms=42, data=data), separators=(",", ":"))
+
+    entries = [record(ack, 6, kind="acknowledge", dispatch_id=uid(4)),
+               record(end, 7, kind="end", run_id=uid(1), disposition="interrupted")]
+    return dict(session_id=session, claim=claim, operation_id=operation,
+                base_revision="5", revision="7", head=end, entries=entries)
+
+
 def release(session, claim):
     rpc, params = receive("store.release")
     assert params == dict(session_id=session, claim=claim)
@@ -110,6 +123,7 @@ def main():
     retry = scenario in ("published", "later", "retry_refused", "rollback", "read_loss",
                          "cancel_after", "cancel_retry", "resume", "backfill",
                          "old_claim", "pin_head", "pin_count") and not rollback
+    recovery = scenario.startswith("recovery_")
     partial = scenario in ("partial_bytes", "partial_grant", "partial_ok")
     retry = retry or partial
     if scenario.startswith("page_"):
@@ -133,11 +147,29 @@ def main():
             revision, grant = "3", 6
             entries.append(json.dumps(dict(json.loads(start), id=uid(3),
                                            parent_id=uid(2), sequence=3)))
-    elif scenario == "pin_pair":
+    elif scenario == "pin_pair" or recovery:
         assistant = dict(kind="assistant", text=None,
                          tool_calls=[dict(id="c0", name="echo", arguments={})])
         entries.append(json.dumps(dict(end, data=assistant)))
         revision, head = "2", uid(2)
+        if recovery:
+            admit = dict(kind="admit", assistant_id=uid(2), max_output_bytes=[4])
+            dispatch = dict(kind="dispatch", assistant_id=uid(2), call_index=0)
+            for i, data in enumerate((admit, dispatch), 3):
+                entries.append(json.dumps(dict(end, id=uid(i), parent_id=uid(i - 1),
+                                               sequence=i, data=data)))
+            revision, head = "5", uid(4)  # Above the last entry sequence.
+            expected = None
+            if scenario == "recovery_last":
+                grant = 1
+            elif scenario == "recovery_empty":
+                grant = 0
+            elif scenario == "recovery_max":
+                revision = str(2**64 - 1)
+            elif attempt and scenario == "recovery_published":
+                expected = recovery_commit(session, claim, *marker.read_text().split())
+                entries.extend(expected["entries"])
+                revision, head, grant = expected["revision"], expected["head"], 7
     elif attempt == 1 and scenario == "pin_count":
         revision = "3"  # No room for the pending entry in this count.
     elif attempt and (retry or scenario in ("changed_pending", "changed_selection", "spent_twice")):
@@ -200,6 +232,23 @@ def main():
         return
     reply(rpc, offset=0, entries=entries, next_offset=None, **view)
 
+    if recovery:
+        if scenario in ("recovery_empty", "recovery_max", "recovery_stale") or (
+                attempt and expected is None):
+            return release(session, claim)
+        rpc, params = receive("store.commit")
+        if attempt:
+            assert params == expected
+        else:
+            ids = [params["operation_id"], *(json.loads(e)["id"] for e in params["entries"])]
+            assert all(str(UUID(i)) == i and i != claim for i in ids)
+            assert params == recovery_commit(session, claim, *ids)
+            if scenario != "recovery_last":
+                marker.write_text(" ".join(ids))
+                return  # Lost receipt.
+        reply(rpc, session_id=session, operation_id=params["operation_id"],
+              revision="7", durable_through="7")
+        return release(session, claim)
     if scenario in ("head_backfill", "head_later") or (scenario == "other_owner" and not attempt):
         return head_only(marker, attempt, session, claim)
     if attempt and not retry and scenario not in ("before", "refused", "idle", "cancel_before",

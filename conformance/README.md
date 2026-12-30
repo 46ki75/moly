@@ -124,8 +124,10 @@ The [scripted peer](session-store/owned_peer.py) simulates receipt loss
 and changes across processes; its durability echo is not a persistence
 test. On Linux, [JSONL cases](session-store/owned_linux.rs) use a disposable
 private root with the bundled binary next to the profile's `deps` directory
-or an explicit `MOLY_TEST_STORE_BIN` override. These cases exercise writes
-and reopening without activation, inference, tools or the CLI.
+or an explicit `MOLY_TEST_STORE_BIN` override. The writer cases exercise
+synthetic decisions on pinned inspections, acknowledgment and interrupted
+closure, including projection after reopening. They do not establish user
+consent or involve live activation, inference, tools or the CLI.
 
 ## Session Store experiment
 

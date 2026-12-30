@@ -10,7 +10,12 @@ use moly_protocol::{
     },
 };
 use moly_store_client::{Config, Error, StoreClient};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+pub(in crate::core) mod recovery;
 
 #[cfg(target_os = "linux")]
 #[path = "../../../../../conformance/session-store/owned_linux.rs"]
@@ -24,6 +29,10 @@ pub(in crate::core) enum Failure {
     Store(#[from] Error),
     #[error("recording refused: {0:?}")]
     Refused(Refusal),
+    #[error("saved session inspection is stale")]
+    StaleInspection,
+    #[error("recovery decision does not match saved evidence")]
+    InvalidRecovery,
     #[error("inconsistent saved session")]
     Inconsistent,
     #[error("saved session ownership unavailable")]
@@ -40,6 +49,8 @@ pub(in crate::core) enum Reconciled {
 }
 
 struct View {
+    // New on every installed view, even a reload at the same revision.
+    identity: Arc<()>,
     grant: Grant,
     entries: Vec<String>,
     recording: Recording,
@@ -49,6 +60,7 @@ impl View {
     fn new(grant: Grant, entries: Vec<String>) -> Result<Self, Failure> {
         let recording = Recording::load(&grant, &entries).map_err(|_| Inconsistent)?;
         Ok(Self {
+            identity: Arc::default(),
             grant,
             entries,
             recording,
@@ -239,6 +251,7 @@ impl Reload {
 
     fn finish(self, recording: Recording) -> View {
         View {
+            identity: Arc::default(),
             grant: self.grant,
             entries: self.entries,
             recording,
