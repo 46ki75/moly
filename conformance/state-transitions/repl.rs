@@ -19,6 +19,8 @@ mod cli_messages;
 mod editing;
 #[path = "interrupted.rs"]
 mod interrupted;
+#[path = "profiles.rs"]
+mod profiles;
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -50,7 +52,21 @@ impl Cli {
         directory: &std::path::Path,
         environment: &[(&str, V)],
     ) -> Result<Self, TestError> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_moly"));
+        Self::spawn_binary(
+            env!("CARGO_BIN_EXE_moly").as_ref(),
+            args,
+            directory,
+            environment,
+        )
+    }
+
+    fn spawn_binary<V: AsRef<std::ffi::OsStr>>(
+        binary: &std::path::Path,
+        args: &[&str],
+        directory: &std::path::Path,
+        environment: &[(&str, V)],
+    ) -> Result<Self, TestError> {
+        let mut command = Command::new(binary);
         command
             .args(args)
             .env_clear()

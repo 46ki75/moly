@@ -167,6 +167,18 @@ compare-and-swap revision, separate from per-session event sequences. The Agent 
 never searches for config files or expands environment variables. The CLI resolves
 environment overrides after the first user input requiring a backend. Secrets are
 sent separately to an in-memory generic store and referenced by key in config.
+
+For [named profiles](../README.md#named-profiles), the CLI first checks for
+an existing Server configuration. Otherwise the portable SDK matches logical
+settings to a trusted host binding. The CLI maps that bundle to a bundled
+Provider, volatile context and in-memory credential policy or rejects it.
+Neither the catalog nor a claim of authorization goes over IPC. The Server
+validates the same resolved v3 configuration as before, including Provider
+validation. There is no v3 Session Store field: the CLI cannot select a
+persistence backend. API keys and named OAuth use fresh slots for each setup,
+not portable credential labels. The unmanaged Server does not inherit
+`MOLY_PROFILE*`. Named selection never changes tool profiles or queue policy.
+
 Explicit [authentication](authentication.md) routes Provider interactions
 to the initiating Client. Providers own OAuth/refresh mechanics and replace opaque
 records through the MPP SDK's scoped host service; Core does not interpret tokens.

@@ -89,6 +89,12 @@ async fn auth_registration_is_private_and_credentials_are_cli_memory_only() -> R
 
 #[cfg(unix)]
 #[tokio::test]
+async fn direct_named_oauth_uses_only_the_bound_state() -> Result<(), TestError> {
+    scenario("named-auth").await
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn x_api_key_direct_keeps_the_credential_separate_from_gateway_options()
 -> Result<(), TestError> {
     scenario("gateway").await

@@ -23,13 +23,13 @@ struct Cli {
 }
 impl Cli {
     fn spawn(endpoint: &str, directory: &std::path::Path) -> Result<Self, TestError> {
-        Self::spawn_with_env(endpoint, directory, &[])
+        Self::spawn_with_env::<&str>(endpoint, directory, &[])
     }
 
-    fn spawn_with_env(
+    fn spawn_with_env<V: AsRef<std::ffi::OsStr>>(
         endpoint: &str,
         directory: &std::path::Path,
-        settings: &[(&str, &str)],
+        settings: &[(&str, V)],
     ) -> Result<Self, TestError> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_moly"))
             .args(["--connect", endpoint])
@@ -39,7 +39,7 @@ impl Cli {
             .env("MOLY_AUTH_STATE_FILE", directory.join("auth.json"))
             .env("MOLY_API_KEY", "must-never-be-sent\n")
             .env("RUST_LOG", "off")
-            .envs(settings.iter().copied())
+            .envs(settings.iter().map(|(name, value)| (*name, value)))
             .current_dir(directory)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -221,7 +221,7 @@ async fn racing_cli_configs_cannot_replace_each_others_api_keys() -> Result<(), 
         {
             let key = format!("fixture-key-{i}");
             let url = format!("https://gateway-{i}.invalid/v1/chat/completions");
-            let mut cli = Cli::spawn_with_env(
+            let mut cli = Cli::spawn_with_env::<&str>(
                 endpoint.to_str().ok_or("invalid endpoint")?,
                 directory.path(),
                 &[
@@ -268,6 +268,100 @@ async fn racing_cli_configs_cannot_replace_each_others_api_keys() -> Result<(), 
 }
 
 #[tokio::test]
+async fn named_oauth_owns_only_its_explicit_state_and_fresh_slot() -> Result<(), TestError> {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let directory = tempfile::tempdir()?;
+        let endpoint = directory.path().join("auth.sock");
+        let listener = UnixListener::bind(&endpoint)?;
+        let state = directory.path().join("named.json");
+        let start = || Cli::spawn_with_env(
+            endpoint.to_str().ok_or("invalid endpoint")?,
+            directory.path(),
+            &[
+                ("MOLY_PROFILE", "chat"),
+                ("MOLY_PROFILES", r#"{"chat":{"provider":"openai-codex","sessionStore":"ephemeral","credentialStore":"memory","credentialRef":"pilot","model":"named"}}"#),
+                ("MOLY_PROFILE_BINDINGS", r#"{"chat":{"provider":"openai-codex","sessionStore":"ephemeral","credentialStore":"memory","credentialRef":"pilot","id":"CHAT"}}"#),
+                ("MOLY_PROFILE_AUTH_STATE_CHAT", state.to_str().ok_or("invalid path")?),
+                ("MOLY_PROFILE_KEY_CHAT", "must-never-be-sent"),
+            ],
+        );
+        let mut cli = start()?;
+        cli.prompt().await?;
+        assert!(!state.exists());
+        cli.send("/auth\n").await?;
+        let (stream, _) = listener.accept().await?;
+        let (input, output) = stream.into_split();
+        let mut fake = Fake {input: BufReader::new(input), output};
+        fake.handshake(ServerId::new()).await?;
+        let (id, _) = fake.request("config.get").await?;
+        fake.respond(id, json!({"revision":0,"config":null})).await?;
+        let (id, config) = fake.request("config.validate").await?;
+        assert_eq!(config["provider"]["options"]["model"], "named");
+        assert!(config["secret_ref"].as_str().is_some_and(|slot| slot.starts_with("cli-oauth-")));
+        assert!(!config.to_string().contains("must-never-be-sent"));
+        fake.respond(id, Value::Null).await?;
+        let (id, apply) = fake.request("config.apply").await?;
+        assert!(apply["config"] == config);
+        let snapshot = json!({"revision":1,"config":config});
+        fake.respond(id, snapshot.clone()).await?;
+        let (id, auth) = fake.request("provider.auth").await?;
+        let registration = json!({"client_id":"named-client"});
+        fake.respond(id, status(auth["attempt_id"].clone(), Some(registration.clone()))).await?;
+        let (id, _) = fake.request("config.get").await?;
+        fake.respond(id, snapshot).await?;
+        let (id, update) = fake.request("config.apply").await?;
+        assert_eq!(update["base_revision"], 1);
+        assert!(update["config"]["provider"]["options"]["registration"] == registration);
+        fake.respond(id, json!({"revision":2,"config":update["config"]})).await?;
+        assert_eq!(cli.prompt().await?, "Authentication: signed in\nmoly> ");
+        let saved = std::fs::read(&state)?;
+        assert!(serde_json::from_slice::<Value>(&saved)?["registration"] == registration);
+
+        // A different slot is a different grant even with identical options.
+        let mut changed = update["config"].clone();
+        changed["secret_ref"] = json!("cli-oauth-foreign");
+        cli.send("/auth\n").await?;
+        foreign_auth(cli, fake, changed).await?;
+        assert!(std::fs::read(&state)? == saved);
+
+        // Even the exact original config does not confer local ownership
+        // on a newly attached named CLI.
+        let mut next = start()?;
+        next.prompt().await?;
+        next.send("/auth\n").await?;
+        let (stream, _) = listener.accept().await?;
+        let (input, output) = stream.into_split();
+        let mut fake = Fake {input: BufReader::new(input), output};
+        fake.handshake(ServerId::new()).await?;
+        foreign_auth(next, fake, update["config"].clone()).await?;
+        assert!(std::fs::read(&state)? == saved);
+        assert!(!directory.path().join("auth.json").exists());
+        Ok::<_,TestError>(())
+    }).await?
+}
+
+async fn foreign_auth(mut cli: Cli, mut fake: Fake, config: Value) -> Result<(), TestError> {
+    let (id, _) = fake.request("config.get").await?;
+    fake.respond(id, json!({"revision":3,"config":config}))
+        .await?;
+    let (id, auth) = fake.request("provider.auth").await?;
+    fake.respond(
+        id,
+        status(
+            auth["attempt_id"].clone(),
+            Some(json!({"client_id":"foreign"})),
+        ),
+    )
+    .await?;
+    tokio::select! {
+        _ = fake.next() => return Err("unexpected RPC after foreign auth".into()),
+        prompt = cli.prompt() => assert_eq!(prompt?, "Authentication: signed in\nmoly> "),
+    }
+    assert!(cli.finish(true).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn login_status_and_logout_are_lazy_first_operations_not_sessions() -> Result<(), TestError> {
     tokio::time::timeout(Duration::from_secs(10), async {
         for (text, operation) in [
@@ -301,7 +395,10 @@ async fn configured_unrelated_providers_never_supply_managed_local_registration(
 -> Result<(), TestError> {
     use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt};
     tokio::time::timeout(Duration::from_secs(10), async {
-        for (same_binary, conflicting_registration) in [(false, false), (true, false), (true, true)] {
+        use std::os::unix::ffi::OsStrExt;
+        for (same_binary, conflicting_registration, invalid_path) in [
+            (false, false, false), (true, false, false), (true, true, false), (true, false, true),
+        ] {
             let directory = tempfile::tempdir()?;
             let endpoint = directory.path().join("server.sock");
             let listener = UnixListener::bind(&endpoint)?;
@@ -309,7 +406,12 @@ async fn configured_unrelated_providers_never_supply_managed_local_registration(
             let mut local = json!({"host_id":"urn:uuid:00000000-0000-4000-8000-000000000001"});
             if conflicting_registration { local["registration"] = json!({"client_id":"saved-account"}); }
             OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(local.to_string().as_bytes())?;
-            let mut cli = Cli::spawn(endpoint.to_str().ok_or("invalid endpoint")?, directory.path())?;
+            let address = endpoint.to_str().ok_or("invalid endpoint")?;
+            let mut cli = if invalid_path {
+                Cli::spawn_with_env(address, directory.path(), &[("MOLY_PROVIDER_EXECUTABLE", std::ffi::OsStr::from_bytes(b"bad\xff"))])?
+            } else {
+                Cli::spawn(address, directory.path())?
+            };
             cli.prompt().await?;
             cli.send("/auth\n").await?;
             let (stream, _) = listener.accept().await?;

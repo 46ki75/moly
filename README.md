@@ -84,11 +84,57 @@ export MOLY_MODEL=gpt-4.1-mini
 For normal mode, build/install the CLI, Agent Server, and selected Provider side by
 side for automatic spawning; building only `moly` does not build the Agent Server or
 Provider. Direct mode requires only the CLI and selected Provider, not an Agent Server executable.
-The CLI resolves the bundled Provider path after first input; `MOLY_PROVIDER_EXECUTABLE` can select another
-executable. SDK callers can supply interpreter arguments and arbitrary Provider
+The CLI resolves the bundled Provider path after first input; without a named
+profile, `MOLY_PROVIDER_EXECUTABLE` can select another
+executable. The resolved executable path must be valid Unicode; lossy
+conversion could launch a different program. SDK callers can supply interpreter arguments and arbitrary Provider
 options. `--connect` needs only the CLI when the existing Agent Server is already
 configured; otherwise the Client must supply a Provider executable path usable on
 the Agent Server host.
+
+### Named profiles
+
+Select an entire configuration without a local file. For example, for a
+gateway that uses `X-API-Key`:
+
+```sh
+export MOLY_PROFILES='{"work":{"provider":"openai-x-api-key","model":"coding-model","sessionStore":"ephemeral","credentialStore":"memory","credentialRef":"team-key"}}'
+export MOLY_PROFILE_BINDINGS='{"work":{"id":"TEAM","provider":"openai-x-api-key","sessionStore":"ephemeral","credentialStore":"memory","credentialRef":"team-key"}}'
+export MOLY_PROFILE_ENDPOINT_TEAM=https://gateway.example/v1/chat/completions
+# Supply MOLY_PROFILE_KEY_TEAM securely, separately from both JSON objects.
+export MOLY_PROFILE=work
+./target/debug/moly
+```
+
+The [catalog](crates/moly-client/README.md#profile-catalog) is portable. The
+[allowlist](crates/moly-client/README.md#host-bindings) is **trusted host
+policy**, not something to accept from a project or the catalog. It pins
+the profile name, Provider, both store labels and optional credential reference
+to a host ID. Models may vary. Use a distinct ID per scope, uppercase it in
+variable names, and rotate or remove the corresponding settings before
+reusing an ID. Keep host policy, destinations and keys out of untrusted
+workspaces. Never put secrets in either JSON object.
+
+- An already configured Agent Server wins, even with malformed local settings.
+  Otherwise `MOLY_PROFILE` selects one entry. Unset it for the existing
+  environment-only behavior below. There is no implicit default entry.
+- A named profile ignores legacy Provider, model, executable, endpoint,
+  API key and auth-state overrides. Missing or invalid bindings are errors,
+  never permission to try another Provider or store.
+- Native profiles support only `sessionStore: "ephemeral"` and
+  `credentialStore: "memory"`: existing volatile context and host credential
+  slots, **not** a persistence backend. Direct mode remains tool-free and
+  never accesses an Agent Server or Session Store. Profiles grant no tools.
+- For the bundled `openai`, `openai-x-api-key` and `opencode-go` Providers,
+  set `MOLY_PROFILE_ENDPOINT_<ID>` explicitly (HTTPS for remote use). A
+  `credentialRef` requires a nonempty `MOLY_PROFILE_KEY_<ID>` of visible
+  ASCII characters without spaces (64 KiB maximum). Both the gateway and OpenCode Go require
+  a reference. Only `openai` can omit it for unauthenticated endpoints.
+- For the [OAuth pilot](#chatgpt-oauth-pilot), use `openai-codex`, a
+  credential reference and an absolute `MOLY_PROFILE_AUTH_STATE_<ID>` path
+  to separate, owner-only **nonsecret** registration state on Unix. No API
+  key is used. Only the configuring CLI manages this named state; attaching
+  does not adopt it. Tokens remain in memory.
 
 ### Direct mode
 
