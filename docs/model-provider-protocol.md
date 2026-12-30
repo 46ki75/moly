@@ -313,8 +313,8 @@ are accepted. Unsupported native features and replay formats fail explicitly.
 
 Client-visible streaming, usage accounting, native features, and generic continuation
 outcomes remain unimplemented.
-Session Store protocols, tree persistence, restoration, and CLI save/resume remain
-unimplemented. Session Store access remains Agent Server-only; direct CLI and the
+The [Session Store protocol](session-store-protocol.md) is independent of MPP.
+Runtime persistence, restoration and CLI save/resume remain unimplemented. Session Store access remains Agent Server-only; direct CLI and the
 MPP SDK have none. Normalized model context is not a substitute for the
 required append-only history format.
 

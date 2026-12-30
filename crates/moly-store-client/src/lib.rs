@@ -1,0 +1,187 @@
+//! Internal Agent Server host for a single explicitly configured MSSP channel.
+//!
+//! No configuration discovery, persistence policy, agentic loop or automatic
+//! restart. The host must reconcile any uncertain operation and fence work on
+//! ownership loss. Channel failure invalidates *all* claims held through it.
+//! Dropping a dispatched request retires the child; it does not roll back a write.
+use moly_protocol::{
+    history::FORMAT_VERSION,
+    model::ComponentCommand,
+    store::{Code, Command, Durability, PROTOCOL_VERSION, Reply, Request},
+};
+use serde_json::Value;
+use std::time::Duration;
+
+mod process;
+use process::Process;
+
+const HANDSHAKE: Duration = Duration::from_secs(3);
+const OPERATION: Duration = Duration::from_secs(10);
+
+/// Explicitly resolved trusted binding. Never derive it from stored history.
+pub struct Config {
+    /// Absolute executable, literal arguments and complete explicit environment.
+    pub command: ComponentCommand,
+    /// Logical namespace within this backend.
+    pub namespace: String,
+    /// Nonsecret, implementation-specific configuration object.
+    pub options: Value,
+    /// Require an exact acknowledgment; no downgrade or implicit persistence.
+    pub durability: Durability,
+}
+
+/// Redacted failures. No child output or configuration values are included.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum Error {
+    /// Invalid launch data or malformed configuration, rejected before launch.
+    #[error("invalid Session Store configuration")]
+    InvalidConfig,
+    /// Local validation failed before dispatch.
+    #[error("invalid Session Store request")]
+    InvalidRequest,
+    /// The child could not be started or the channel was lost.
+    #[error("Session Store unavailable")]
+    Unavailable,
+    /// Unrecognized handshake or policy mismatch.
+    #[error("incompatible Session Store")]
+    Incompatible,
+    /// No further work can use this channel.
+    #[error("Session Store channel closed")]
+    Closed,
+    /// A reply failed framing or semantic checks.
+    #[error("invalid Session Store reply")]
+    Protocol,
+    /// The child did not complete a non-write within the deadline.
+    #[error("Session Store timed out")]
+    Timeout,
+    /// Correlated error with a static code only.
+    #[error("Session Store rejected request: {0:?}")]
+    Rejected(Code),
+    /// The peer reported a refusal, but error frames (unlike receipts) do
+    /// not identify the operation. Preserve its verdict without inferring
+    /// nonpublication. Reacquire and reconcile before continuing.
+    #[error("unconfirmed Session Store write ({0:?}); reconcile before continuing")]
+    Unconfirmed(Code),
+    /// Publication is possible. Reconcile the original operation; never repeat effects.
+    #[error("Session Store outcome uncertain; reconcile before continuing")]
+    Uncertain,
+}
+
+/// One owned Store process. Only one operation may be outstanding at a time.
+pub struct StoreClient {
+    process: Option<Process>,
+    last_id: u32,
+    durability: Durability,
+}
+
+impl StoreClient {
+    /// Start an isolated child, negotiate, then bind the namespace. A Store
+    /// credential, if needed, is sent only after confirming the MSSP handshake.
+    /// The caller supplies a Store-only slot, never a Provider credential.
+    pub async fn launch(config: Config, credential: Option<String>) -> Result<Self, Error> {
+        let Config {
+            command,
+            namespace,
+            options,
+            durability,
+        } = config;
+        let init = Request::new(
+            1,
+            Command::Initialize {
+                protocol_version: PROTOCOL_VERSION,
+                history_version: FORMAT_VERSION,
+            },
+        )
+        .map_err(|_| Error::InvalidConfig)?;
+        let configure = Request::new(
+            2,
+            Command::Configure {
+                namespace,
+                options,
+                credential,
+            },
+        )
+        .map_err(|_| Error::InvalidConfig)?;
+        let setup = configure.encode().map_err(|_| Error::InvalidConfig)?;
+        let mut child = Process::spawn(&command)?;
+        child
+            .channel
+            .bind(&init, &configure, setup, durability)
+            .await?;
+        Ok(Self {
+            process: Some(child),
+            last_id: 2,
+            durability,
+        })
+    }
+
+    /// Exchange one data operation using this binding. Local validation errors
+    /// and ordinary non-write conflicts leave the channel usable. Any dispatched
+    /// write without a valid receipt retires the channel. Cancellation after
+    /// dispatch drops the child and is uncertain for writes.
+    /// Retain the exact original write and its operation ID until reconciled.
+    pub async fn request(&mut self, command: Command) -> Result<Reply, Error> {
+        if self.process.is_none() {
+            return Err(Error::Closed);
+        }
+        if matches!(
+            command,
+            Command::Initialize { .. } | Command::Configure { .. }
+        ) {
+            return Err(Error::InvalidRequest);
+        }
+        let Some(id) = self.last_id.checked_add(1) else {
+            self.process.take();
+            return Err(Error::Closed);
+        };
+        let call = Request::new(id, command).map_err(|_| Error::InvalidRequest)?;
+        let bytes = call.encode().map_err(|_| Error::InvalidRequest)?;
+
+        // Own both pipe halves across every await. If this future is dropped
+        // mid-frame, neither late replies nor partial writes can cross calls.
+        let mut child = self.process.take().ok_or(Error::Closed)?;
+        self.last_id = id;
+        let result = child
+            .channel
+            .exchange(&call, bytes, Some(self.durability), OPERATION)
+            .await;
+        match result {
+            Ok(_)
+            | Err(Error::Rejected(
+                Code::InvalidParams
+                | Code::NotFound
+                | Code::InUse
+                | Code::AlreadyExists
+                | Code::RevisionConflict
+                | Code::OperationConflict
+                | Code::LimitExceeded,
+            )) => {
+                self.process = Some(child);
+                result
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Wait for idle child exit, unsolicited output or stdout failure. Poll
+    /// alongside the host mailbox while idle. Dropping the pending monitor
+    /// is safe; completion permanently fences the binding. This cannot detect
+    /// a broken stdin alone (check on the next write) or an external lease
+    /// loss that a running Store has not signaled.
+    pub async fn wait_for_loss(&mut self) -> Error {
+        let Some(process) = self.process.as_mut() else {
+            return Error::Closed;
+        };
+        let error = process.wait_for_loss().await;
+        self.process.take();
+        error
+    }
+
+    /// Stop using the process and reap the direct child. This does not prove
+    /// release of a remote claim. Release explicitly before normal shutdown.
+    /// After retirement, returns [`Error::Closed`] rather than claiming that
+    /// best-effort cleanup on cancellation or failure has completed.
+    pub async fn close(mut self) -> Result<(), Error> {
+        self.process.take().ok_or(Error::Closed)?.stop().await
+    }
+}

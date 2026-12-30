@@ -20,8 +20,10 @@ Humans and agents must read this guide before changing code.
   launch/supervise a resolved Provider command; the Agent Client SDK never spawns
   processes. Neither SDK discovers configuration, owns UI/credential persistence,
   or runs an agentic loop. Direct CLI mode remains model-only chat/authentication,
-  without an agentic loop; Session Store access remains Agent Server-only and is
-  not implemented yet.
+  without an agentic loop. The internal `moly-store-client` owns private MSSP
+  transport and direct child supervision for future Agent Server use only.
+  It depends only on `moly-protocol` among project crates. Do not link it from
+  the CLI or either SDK. Runtime Store integration is not implemented yet.
 - Verify failures before fixing them; add deterministic, hermetic regression tests.
   No credentials or live providers in the ordinary test suite. OAuth fixtures must
   use local authorization/token/JWKS services; passing them is not live-service validation.
