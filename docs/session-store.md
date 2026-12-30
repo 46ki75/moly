@@ -1,0 +1,244 @@
+# Append-only Session Store proposal
+
+Status: **design and disposable experiments**, [#62](https://github.com/46ki75/moly/issues/62).
+Moly does not yet save or resume live sessions. Nothing here adds an RPC,
+changes a default or authorizes recording user data. The requirements are
+[§19](REQUIREMENTS.md#19-persistence) and [§25](REQUIREMENTS.md#25-model-provider-and-session-store-extension-surfaces).
+
+## What survives
+
+Adopt [Pi's tree model](https://github.com/earendil-works/pi/blob/v0.99.2/packages/coding-agent/docs/session-format.md),
+not its file format. The Agent Server assigns session and entry IDs, parent
+links, commit order and selected head. A new child never overwrites a sibling.
+Selecting an earlier head **without sending a message** is a commit too.
+Browsing is not selection. Serialize explicit execution-head changes through
+the Agent Server session mailbox. Reject them while a run, pending input or
+an unresolved write could still target the old head. A fork gets a new
+session ID and records its source. Neither operation changes workspace
+files; rollback belongs to version control.
+
+Keep three representations separate:
+
+- A **journal** records immutable changes, including selection changes.
+  Only the filesystem implementation needs to use files.
+- A **snapshot** exports a consistent tree or selected ancestry. Existing
+  [history v1](conversation-history.md) ends in exactly one selection record;
+  appending after it is invalid. It is neither a journal nor a runtime checkpoint.
+- **Model context** is derived by the Agent Server from the selected ancestry.
+  Compaction must add a summary and retained boundary, not erase the originals.
+  Historical tool definitions, paths and Provider identifiers grant no authority.
+
+### Which heads can continue?
+
+A valid selection is not permission to run inference. Allow inspection
+and export at any valid head. Initially start a new run after restoration,
+rewind or fork only at the virtual root or a verified between-run boundary,
+after deriving context and validating complete
+[tool batches](model-provider-protocol.md#model-semantics)
+and required Provider replay data. Do not infer a boundary from the last
+message type. Reject mid-run cuts and unknown boundaries until an explicit
+reconstruction policy exists. Never fill gaps with sibling results, invented
+replies or repeated calls. Rewinding or forking does not resolve uncertain
+effects.
+
+For example, in the [branched fixture](../conformance/history/branched.jsonl)
+entry 7 requests two tools. The path through 9 has only one result, even
+after reaching the assistant at 20. That is legal v1 history, not a replayable
+batch. The [Provider state rules](conversation-history.md#restoration-and-provider-sessions)
+also apply: a rewind cannot blindly reuse upstream state from a later turn.
+
+## One commit, one decision
+
+Proposed logical operation, independent of encoding:
+
+```text
+commit(session, claim, operation_id, expected_revision,
+       ordered_entries, selected_head, new_revision)
+  -> operation_id, committed_revision, durable_through
+```
+
+Scope the operation ID to one Store namespace and session. It is independent
+of an RPC ID, claim, connection or tool call. Serialize decisions per session:
+
+1. Require the current claim and a healthy Store. No mutation on unknown ownership.
+2. For an already committed operation ID, compare the **entire** original
+   change, including both revisions and the nullable head. An exact retry
+   returns the original revision even after later writes; different content
+   is an error. Retain this evidence across restart. Never infer durability
+   just from readable bytes.
+3. Otherwise require the current revision to equal the expected revision.
+   Validate the whole proposed change before writing. Entry sequences increase
+   above that revision and are covered by the strictly higher new revision.
+   Gaps are allowed. Check identities, parents, correlations and head against
+   the resulting tree. Empty entry lists allow a selection-only change,
+   including selecting the virtual root.
+4. Publish all entries and the selection together or none. Acknowledge only
+   after the promised synchronization. Track live and durable revisions
+   separately. A lost reply or write/sync failure after possible publication
+   is **uncertain**, not a rollback. Stop new work and reconcile under
+   ownership. A retry of a Store operation is never a retry of a tool.
+
+### First filesystem candidate
+
+Use one private UTF-8 JSONL journal per session plus a stable advisory lock
+file. Create the journal exclusively, sync its contents and containing
+directory before acknowledging creation. Never truncate an existing session
+as part of open. Use an independent open of the lock file per acquisition;
+hold the lock for the whole claim. Never replace or unlink that file while
+the namespace is in use. Lock contention means in use, other lock errors
+mean unknown, and an availability check is not an acquisition.
+
+A versioned header identifies the session and history format. Each following
+LF-terminated record commits one bounded change, including its head. The
+[experiment](../conformance/session-store/journal.py) chains checksums of
+fixture bytes to detect accidental edits. This does not authenticate writers
+or detect removal of a whole valid suffix. Indexes and caches are rebuildable.
+Define exact encoding, size limits and retry equality before standardizing;
+a maximum-size history record plus its envelope does **not** fit another
+same-size frame. Preflight before acceptance, including space for outcomes
+before dispatch. Reject unsupported sizes explicitly, never split a change
+into independently visible fragments.
+
+| Observation on open | Action |
+|---|---|
+| Complete valid commits | Rebuild identities, operation results and explicit selection. Synchronize recovered data before any new durable acknowledgment. |
+| Incomplete last line after a verified prefix | Report the last valid offset and revision, warn of possible loss and allow read-only inspection. No automatic truncation, append or activation. |
+| Missing/partial header, malformed complete line, broken chain, graph or revision | Fail closed. Never skip a bad middle record or present an empty conversation. |
+| Unknown version or unsupported data | Report incompatibility. Never rewrite the only copy on load. |
+
+Start with cooperating writers on a trusted, stable local Linux filesystem.
+Target process-crash recovery; a process kill does **not** simulate power
+loss. Sync each commit before acknowledgment. Network filesystems, hostile
+directory replacement and external deletion are outside this failure model.
+
+Use owner-only directories and files outside tool-accessible workspaces.
+Opt-in includes consent to retain prompts, source code, tool data and
+opaque replay metadata, potentially including secrets embedded in content.
+Keep authentication material, leases and launch configuration out of the
+history schema and exports. Do not log payloads. Treat saved data as
+untrusted: validate the entire loaded revision before activation and never
+derive commands, paths to open or access policy from it.
+
+## Replaceable boundary
+
+The Client resolves an explicitly trusted Store binding. The Agent Server
+alone supervises the child and invokes the independently versioned Session
+Store protocol through a private client crate ([§26](REQUIREMENTS.md#26-crate-boundaries)).
+The bundled filesystem Store, a per-instance in-memory Store and independent
+implementations must share the contract, not a Rust ABI. Memory cannot
+promise durability or coordination beyond its instance. Only the Agent
+Server decides what constitutes a live session. Direct mode stays model-only.
+
+Proposed first protocol: role/version handshake, bounded correlated JSONL
+requests and responses over supervised standard I/O, and the following
+operations. These are design names, not supported methods.
+
+| Group | Required behavior |
+|---|---|
+| Configure | Validate explicit namespace/options and supported history versions without model credentials. No ambient discovery. Keep any Store credential channel separate from Provider slots. |
+| List, inspect, read | Logical IDs, metadata and available/in-use/unknown status. Pin paged history and head to one revision; fail on stale or mismatched cursors. |
+| Create, acquire, release | Exclusive creation or atomic claim and consistent load; fresh claim per acquisition. Idempotent creation must not overwrite an existing session. |
+| Commit, reconcile | Implement the decision above. Distinguish missing, denied, unavailable, conflict, corrupt, unsupported and uncertain outcomes. |
+
+Keep Store configuration separately revisioned from Provider validation so
+history can be listed, read and restored without a working model. Pin the
+trusted Store binding and namespace for each saved session. Scope all
+lookups to that pair and the session ID; never route by ID alone. Changing
+a profile does not migrate history. No automatic fallback to ephemeral
+mode or a different binding.
+
+**Compatibility:** v3 can accept unknown configuration fields and ignore
+`session.create` parameters. Require distinct saved-session operations and
+an affirmative acknowledgment of the chosen binding, session and persistence
+policy. Reject unsupported peers before sending history or credentials. Legacy
+creation stays ephemeral. Reject legacy access by session ID alone.
+
+Give each new live actor a fresh activation ID, separate from the stable
+session ID and Store claim. Bind saved-session commands, subscriptions,
+events and queue snapshots to that activation. Preserve canonical ordering
+within it. Reject stale activations even if sequence numbers match. After
+reactivation, subscribe afresh and reconcile history and pending state;
+never carry over event or queue cursors. Reattaching to the same live actor
+does not reset them.
+
+A Client disconnect, including CLI exit, does not release ownership. The
+unmanaged Agent Server may still be running. Reuse its live actor on reopen;
+provide explicit idle close/release rather than stealing a claim. Refuse
+close with pending input or unsettled writes. Retire the activation, notify
+attached Clients and fence further work before release. A second Server
+reports in use while the claim is held. On loss of its parent channel,
+the Store child should stop accepting work, settle outstanding writes and
+exit. Never force-unlock an apparently orphaned claim.
+
+On Store death or uncertain ownership, stop initiating mutations and
+execution, fence late replies, and reacquire and reconcile before continuing.
+Previously dispatched effects may still finish. A restarted child cannot
+inherit authority from a prior RPC or a reused process ID.
+
+## Where saving changes the agent loop
+
+The [session mailbox](../crates/moly-server/src/core.rs), not the event stream,
+orders saving. Return asynchronous Store completions to that mailbox and
+match session, claim, operation and run before advancing. Service cancellation
+while a write is outstanding; a late acknowledgment cannot restart work.
+
+- Save user input before publishing acceptance or starting inference.
+  Include delivered steering; queued and held input is volatile. Do not
+  restore pending work, callbacks or subscriptions.
+- Record assistant output and tool requests incrementally. After existing
+  admission checks, durably record dispatch intent before allowing each
+  effect. Record a result only after current lease, correlation and bound
+  checks. Preserve v3 results as opaque, unclassified replies: even an
+  `error` field need not indicate a failure. A separate success or failure
+  classification would require an explicit Executor report. Intent without
+  a confirmed outcome means **outcome unknown**, even after cancellation.
+- Persist terminal disposition before reporting it or advancing the queue.
+  On failure or cancellation keep the raw evidence, but project only
+  accepted users from that run into subsequent model input, as
+  [v3 does today](protocol.md#steering-and-follow-ups).
+- Restoration itself must not call a model, execute tools, revive leases,
+  restart runs or reuse upstream state blindly. Preserve session identity;
+  future work needs fresh authority and a compatible Provider binding.
+  Report missing tools, attachments and replay data explicitly. Block
+  continuation of unresolved effects pending explicit reconciliation.
+
+### Cancellation races
+
+Choose exactly one terminal disposition in the mailbox **before** submitting
+the terminal write. If run cancellation wins, stop new dispatch immediately
+and settle earlier writes before recording cancellation. If a terminal
+decision already won, reject cancellation as too late, even if the Store
+reply is outstanding. Never publish a competing outcome. Until the chosen
+write is confirmed or reconciled, freeze context promotion and queue
+advancement. A crash without a committed terminal record leaves an
+interrupted run, not a completed or automatically resumable one.
+
+For saved sessions, reserve a queued message in the mailbox **before**
+submitting its acceptance write. Discard wins only before reservation.
+While reserved, expose delivery as unresolved and refuse discard rather
+than reporting success. A confirmed commit makes delivery irrevocable;
+publish it before any run cancellation terminal event, even if cancellation
+prevented inference. On definite noncommit hold the input for inspection;
+on uncertainty freeze progress until reconciliation. Do not resend. These
+intermediate states need a persistence-aware Client, not a new variant
+sent to old v3 peers.
+
+### History evolution
+
+History v1 cannot express all of this. For example, a tool may complete,
+a steer may be accepted, and the next model step may fail. The result belongs
+in history but not in the next turn's context; the steer belongs in both.
+A missing tool result alone cannot distinguish never dispatched from an
+effect whose reply was lost. Propose a new history version with run
+boundaries, dispatch attempts and terminal dispositions, not an implicit
+reinterpretation of v1. A checkpoint is separate again.
+
+## Before enabling real persistence
+
+Decide storage consent, supported durability and recovery policy, history
+evolution and interrupted-run handling with the owner. Then specify schemas
+and error/size bounds, test a non-Rust peer and an in-memory implementation,
+and run the same ownership, conflict, recovery and restoration suite against
+the filesystem backend. Only then expose opt-in saved sessions through the
+Agent Server and CLI. The [current probes](../conformance/README.md#session-store-experiment)
+exercise a candidate, not a conforming backend.

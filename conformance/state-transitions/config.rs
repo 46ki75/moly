@@ -82,6 +82,37 @@ async fn stale_revision_does_not_launch_its_selected_provider() -> Result {
     Ok(())
 }
 
+// A v3 success is not an acknowledgment of storage. A future Client must
+// require an explicit saved-session operation, not optional fields like these.
+#[tokio::test]
+async fn legacy_success_can_silently_drop_a_requested_store() -> Result {
+    let server = Server::new()?;
+    let (connection, _output) = Connection::new();
+    let expected = config("test-model")?;
+    let mut requested = serde_json::to_value(&expected)?;
+    requested["session_store"] = json!({"implementation":"unavailable"});
+    let applied = server
+        .request(
+            &connection,
+            "config.apply",
+            json!({"base_revision":0, "config":requested}),
+        )
+        .await?;
+    assert!(applied == json!({"revision":1, "config":expected}));
+    assert!(
+        applied
+            == server
+                .request(&connection, "config.get", Value::Null)
+                .await?
+    );
+    let created = server
+        .request(&connection, "session.create", json!({"persistent":true}))
+        .await?;
+    let session: SessionRef = serde_json::from_value(created.clone())?;
+    assert!(created == serde_json::to_value(session)?);
+    Ok(())
+}
+
 #[tokio::test]
 async fn core_without_local_executor_accepts_client_hosted_file_capability() -> Result {
     let server = Server::with_local_executor(None)?;

@@ -52,6 +52,23 @@ Only test harnesses read these overrides. Python 3 is required for cross-languag
 Provider tests (`python3` on Unix, `python` on Windows). Missing executables or
 interpreters are failures, not skips; no external Python packages are required.
 
+## Session Store experiment
+
+The [design proposal](../docs/session-store.md) is not a production Store.
+Run `cargo test --locked -p moly-protocol --test history journal::` with
+Python 3.9+ (standard library). The [Python fixture](session-store/journal.py)
+models a small checksummed journal over the existing synthetic branched tree.
+It checks every byte cut, corrupt records, exact and conflicting retries,
+ownership changes and stale revisions. Rust validates the projected history
+v1 snapshots, including a head-only return to the virtual root and back.
+
+On Linux the same command also runs the process test, or run it separately
+with `python3 -I conformance/session-store/journal.py filesystem`. It kills
+test writers at controlled append and sync boundaries and checks advisory
+lock contention and recovery in a private temporary directory. This tests
+process loss on the local filesystem, not power loss, remote locking,
+hostile writers, a real Store protocol or restoration of live work.
+
 ## Browser profiles
 
 `profiles/cases.json` supplies expected results to the native Client SDK test

@@ -145,6 +145,8 @@ routed through it. Direct CLI hosting provides only model-chat/authentication, n
 an agentic loop or access to Agent Server sessions, history, ToolRuns, or subscriptions.
 Session Store access remains Agent Server-only under [the requirements](REQUIREMENTS.md);
 Session Store integration, conversation persistence, and CLI save/resume are not implemented.
+The [append-only Store proposal](session-store.md) and its disposable
+experiments do not change the current ephemeral policy.
 
 Each Agent Server session actor alone commits its canonical sequence. Different sessions
 progress independently. Provider/executor tasks return results through that

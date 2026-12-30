@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 mod codec;
 #[path = "golden.rs"]
 mod golden;
+#[path = "journal.rs"]
+mod journal;
 #[path = "schema.rs"]
 mod schema;
 #[path = "semantics.rs"]
