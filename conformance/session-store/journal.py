@@ -48,6 +48,11 @@ class Conflict(Exception):
     pass
 
 
+def u64(value):
+    # bool is a subclass of int, and 0.0 compares equal to 0.
+    return type(value) is int and 0 <= value < 1 << 64
+
+
 class Journal:
     """Small in-memory oracle for one acquisition. Reopen never repairs bytes."""
 
@@ -74,11 +79,15 @@ class Journal:
         if owner is not self.owner or self.partial:
             raise Conflict("no write authority")
         key = op["op"]
+        if not isinstance(key, str) or not key:
+            raise ValueError("invalid operation identity")
         if key in self.seen:
             encoded, revision = self.seen[key]
             if encoded != encode(op):
                 raise Conflict("changed retry")
             return revision
+        if not u64(op["base"]) or not u64(op["revision"]) or not isinstance(op["entries"], list):
+            raise ValueError("invalid commit")
         if op["base"] != self.revision or op["revision"] <= self.revision:
             raise Conflict("stale revision")
         # Check structure before any mutation. The Rust history codec, not
@@ -86,14 +95,15 @@ class Journal:
         known = {entry["id"] for entry in self.entries}
         last = self.revision
         for entry in op["entries"]:
-            if not last < entry["sequence"] <= op["revision"]:
+            sequence = entry["sequence"]
+            if not u64(sequence) or not last < sequence <= op["revision"]:
                 raise ValueError("invalid sequence")
-            if entry["id"] in known or entry["id"] is None:
+            if not isinstance(entry["id"], str) or not entry["id"] or entry["id"] in known:
                 raise ValueError("invalid identity")
             if entry["parent_id"] is not None and entry["parent_id"] not in known:
                 raise ValueError("unresolved parent")
             known.add(entry["id"])
-            last = entry["sequence"]
+            last = sequence
         if op["head"] is not None and op["head"] not in known:
             raise ValueError("unresolved head")
         self.lines.append(line(self.lines[-1], op))
@@ -119,8 +129,25 @@ def reject(operation, error, reason=None):
 
 
 def invalid_changes():
-    # A caller may change nested data in its request after acknowledgment.
     journal = Journal(FIRST)
+    first = OPS[0]["entries"][0]
+    for update in (
+        {"base": False},
+        {"base": 0.0},
+        {"revision": 4.0},
+        {"revision": 1 << 64},
+        {"entries": [dict(first, sequence=True)], "head": first["id"]},
+        {"entries": [dict(first, sequence=1.0)], "head": first["id"]},
+        {"op": None},
+        {"entries": {}, "head": None},
+        {"entries": [dict(first, id=1)], "head": 1},
+    ):
+        invalid = {**OPS[0], **update}
+        reject(lambda: journal.commit(journal.owner, invalid), ValueError)
+        reject(lambda: Journal(FIRST + line(FIRST, invalid)), ValueError)
+        assert journal.lines == [FIRST] and not journal.seen
+
+    # A caller may change nested data in its request after acknowledgment.
     request = deepcopy(OPS[0])
     journal.commit(journal.owner, request)
     saved = b"".join(journal.lines)

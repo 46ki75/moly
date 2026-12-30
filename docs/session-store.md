@@ -169,10 +169,12 @@ while a write is outstanding; a late acknowledgment cannot restart work.
 - Record assistant output and tool requests incrementally. After existing
   admission checks, durably record dispatch intent before allowing each
   effect. Record a result only after current lease, correlation and bound
-  checks. Intent without a confirmed outcome means **outcome unknown**,
-  even after cancellation. Report known failures separately.
-- Persist terminal disposition before reporting success or advancing the
-  queue. On failure or cancellation keep the raw evidence, but project only
+  checks. Preserve v3 results as opaque, unclassified replies: even an
+  `error` field need not indicate a failure. A separate success or failure
+  classification would require an explicit Executor report. Intent without
+  a confirmed outcome means **outcome unknown**, even after cancellation.
+- Persist terminal disposition before reporting it or advancing the queue.
+  On failure or cancellation keep the raw evidence, but project only
   accepted users from that run into subsequent model input, as
   [v3 does today](protocol.md#steering-and-follow-ups).
 - Restoration itself must not call a model, execute tools, revive leases,
@@ -180,6 +182,17 @@ while a write is outstanding; a late acknowledgment cannot restart work.
   future work needs fresh authority and a compatible Provider binding.
   Report missing tools, attachments and replay data explicitly. Block
   continuation of unresolved effects pending explicit reconciliation.
+
+### Cancellation races
+
+Choose exactly one terminal disposition in the mailbox **before** submitting
+the terminal write. If run cancellation wins, stop new dispatch immediately
+and settle earlier writes before recording cancellation. If a terminal
+decision already won, reject cancellation as too late, even if the Store
+reply is outstanding. Never publish a competing outcome. Until the chosen
+write is confirmed or reconciled, freeze context promotion and queue
+advancement. A crash without a committed terminal record leaves an
+interrupted run, not a completed or automatically resumable one.
 
 For saved sessions, reserve a queued message in the mailbox **before**
 submitting its acceptance write. Discard wins only before reservation.
@@ -191,7 +204,9 @@ on uncertainty freeze progress until reconciliation. Do not resend. These
 intermediate states need a persistence-aware Client, not a new variant
 sent to old v3 peers.
 
-**History v1 cannot express all of this.** For example, a tool may complete,
+### History evolution
+
+History v1 cannot express all of this. For example, a tool may complete,
 a steer may be accepted, and the next model step may fail. The result belongs
 in history but not in the next turn's context; the steer belongs in both.
 A missing tool result alone cannot distinguish never dispatched from an
