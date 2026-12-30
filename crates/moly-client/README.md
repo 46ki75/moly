@@ -53,6 +53,27 @@ commands, history or upstream continuation IDs; validation cannot recognize a
 secret disguised as a model name. Parsing neither grants access to a backend
 nor checks that it exists. Do not forward the catalog as Provider options.
 
+Resolve one exact name only after choosing the input source. Do not merge
+individual settings from the environment or another entry. An explicit name
+that is invalid or unavailable is an error even if `default` exists.
+
+```rust
+use moly_client::profile::Catalog;
+
+# fn main() -> Result<(), moly_client::profile::Error> {
+# let input = r#"{"work":{"provider":"gateway","model":"family/model","sessionStore":"workspace","credentialStore":"account","credentialRef":"work-api-key"}}"#;
+let profiles = Catalog::parse(input)?;
+let selected = profiles.resolve("work")?;
+assert_eq!(selected.provider(), "gateway");
+assert_eq!(selected.credential_ref(), Some("work-api-key"));
+# Ok(())
+# }
+```
+
+A selection is a request, not a grant. Keep each credential reference scoped
+to its approved profile, Provider and credential store. Never interpret a
+label as a native command, URL, file, environment variable or global secret key.
+
 ## Connect and use a session
 
 The caller supplies a Tokio runtime with I/O and timers. `Client::connect` takes a
