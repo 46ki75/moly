@@ -15,7 +15,41 @@ pub(super) struct Registered {
 #[derive(Clone, Copy)]
 pub(super) struct Authority {
     pub(super) executor_id: ExecutorId,
-    pub(super) contract: Option<guarded::Contract>,
+    pub(super) output: OutputPolicy,
+}
+
+// A trusted local limit is not a Client's guarded registration. In
+// particular it cannot admit a mixed v3 mutation batch.
+#[derive(Clone, Copy)]
+pub(super) enum OutputPolicy {
+    Ordinary,
+    Guarded(guarded::Contract),
+    Bundled(usize),
+}
+
+impl OutputPolicy {
+    pub(super) fn bound(self) -> Option<usize> {
+        match self {
+            Self::Ordinary => None,
+            Self::Guarded(contract) => Some(contract.max_output_bytes),
+            Self::Bundled(limit) => Some(limit),
+        }
+    }
+
+    pub(super) fn check(self, output: &Value) -> Result<(), ProtocolError> {
+        if self
+            .bound()
+            .is_some_and(|limit| output.to_string().len() > limit)
+        {
+            let message = if matches!(self, Self::Bundled(_)) {
+                "bundled tool exceeded its output bound"
+            } else {
+                "guarded tool exceeded its output bound; outcome uncertain"
+            };
+            return Err(error("result_contract", message));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -31,12 +65,17 @@ impl Registry {
     pub(super) fn new(local: Option<&Arc<LocalExecutor>>) -> Self {
         let mut registry = Self::default();
         if let Some(executor) = local {
-            for (position, definition) in executor.definitions().enumerate() {
+            for (position, (definition, limit)) in executor.capabilities().enumerate() {
                 let route = Route::InProcess {
                     executor: executor.clone(),
                     position,
                 };
-                registry.insert(definition, executor.id(), None, route);
+                registry.insert(
+                    definition,
+                    executor.id(),
+                    OutputPolicy::Bundled(limit),
+                    route,
+                );
             }
         }
         registry
@@ -46,7 +85,7 @@ impl Registry {
         &mut self,
         definition: ToolDefinition,
         executor_id: ExecutorId,
-        contract: Option<guarded::Contract>,
+        output: OutputPolicy,
         route: Route,
     ) {
         self.entries.insert(
@@ -55,7 +94,7 @@ impl Registry {
                 definition,
                 authority: Authority {
                     executor_id,
-                    contract,
+                    output,
                 },
                 route,
             },
@@ -105,7 +144,7 @@ impl Registry {
             self.insert(
                 definition,
                 executor_id,
-                contract,
+                contract.map_or(OutputPolicy::Ordinary, OutputPolicy::Guarded),
                 Route::Client(connection.clone()),
             );
         }
@@ -180,6 +219,49 @@ impl Route {
 }
 
 #[test]
+fn only_bundled_routes_inherit_the_local_output_limits() -> Result<(), ProtocolError> {
+    use moly_protocol::workspace::{MAX_OBSERVATION_BYTES, MAX_READ_OUTPUT_BYTES};
+
+    let read = MAX_READ_OUTPUT_BYTES as usize;
+    for executor in [LocalExecutor::new(), LocalExecutor::with_discovery()] {
+        let local = Arc::new(executor);
+        let mut registry = Registry::new(Some(&local));
+        let (definitions, snapshot) = registry.snapshot();
+        for tool in &definitions {
+            let policy = snapshot[&tool.name].output;
+            let expected = match tool.name.as_str() {
+                "read_file" => read,
+                "list_directory" | "read_lines" | "search_text" => MAX_OBSERVATION_BYTES,
+                _ => panic!("unexpected bundled tool"),
+            };
+            assert!(matches!(policy, OutputPolicy::Bundled(n) if n == expected));
+            assert!(expected <= history::v2::MAX_OUTPUT_BYTES);
+        }
+        // Identical schemas and names from a different Executor carry no such authority.
+        let mut replacement = Registry::new(None);
+        let session = SessionId::new();
+        let (client, _rx) = Connection::new();
+        let params = json!({"session_id":session, "tools":definitions});
+        let first = replacement.register(client.clone(), params.clone(), false)?;
+        let (_, ordinary) = replacement.snapshot();
+        assert_eq!(ordinary.len(), definitions.len());
+        assert!(ordinary.values().all(|a| a.output.bound().is_none()));
+        let guarded = json!({"session_id":session,"tools":[{
+            "definition":workspace::read_file(), "effect":"read_only", "max_output_bytes":17
+        }]});
+        let second = replacement.register(client.clone(), guarded, true)?;
+        let (_, declared) = replacement.snapshot();
+        assert_ne!(first, second);
+        assert_eq!(declared["read_file"].output.bound(), Some(17));
+        replacement.register(client, params, false)?;
+        assert_eq!(replacement.snapshot().1["read_file"].output.bound(), None);
+        assert_eq!(declared["read_file"].output.bound(), Some(17));
+        assert_eq!(snapshot["read_file"].output.bound(), Some(read));
+    }
+    Ok(())
+}
+
+#[test]
 fn snapshot_keeps_executor_order_then_sorted_client_names() -> Result<(), ProtocolError> {
     let local = Arc::new(LocalExecutor::with_discovery());
     let mut registry = Registry::new(Some(&local));
@@ -189,11 +271,15 @@ fn snapshot_keeps_executor_order_then_sorted_client_names() -> Result<(), Protoc
     let params = json!({"session_id":SessionId::new(),"tools":tools});
     let hosted = registry.register(client, params, false)?;
     let (definitions, authorities) = registry.snapshot();
-    let mut expected: Vec<_> = local.definitions().map(|tool| tool.name).collect();
+    let mut expected: Vec<_> = local.capabilities().map(|(tool, _)| tool.name).collect();
     expected.extend(["alpha".into(), "zeta".into()]);
     assert!(definitions.into_iter().map(|tool| tool.name).eq(expected));
     assert_eq!(authorities["read_file"].executor_id, local.id());
     assert_eq!(authorities["alpha"].executor_id, hosted);
-    assert!(authorities.values().all(|tool| tool.contract.is_none()));
+    assert!(
+        authorities
+            .values()
+            .all(|tool| !matches!(tool.output, OutputPolicy::Guarded(_)))
+    );
     Ok(())
 }

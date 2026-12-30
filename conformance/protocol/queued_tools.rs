@@ -244,11 +244,65 @@ async fn closed_registration_is_not_advertised_while_disconnect_is_queued() -> R
 }
 
 #[tokio::test]
+async fn bundled_output_is_checked_after_lease_and_before_advancing() -> Result<(), TestError> {
+    // Inject completions synchronously, before any spawned worker can run.
+    for (extra, stale, failure) in [
+        ("", false, None),
+        ("x", false, Some("result_contract")),
+        ("x", true, Some("stale_tool_result")),
+    ] {
+        let (mut session, _rx) = session_fixture();
+        let (admin, _out) = Connection::new();
+        session.handle(
+            admin,
+            "run.start",
+            json!({"session_id":session.id,"message":"test"}),
+            config()?,
+        )?;
+        session.model_done(Ok(tool_step("read_file")));
+        let lease = session
+            .active
+            .as_ref()
+            .and_then(|a| a.expected.as_ref())
+            .ok_or("missing first assignment")?
+            .lease
+            .clone();
+        let mut returned = lease.clone();
+        if stale {
+            returned.executor_id = ExecutorId::new();
+        }
+        let output = json!({"content":"\0".repeat(workspace::MAX_FILE_BYTES as usize) + extra});
+        session.tool_done(
+            lease,
+            Ok(ToolResult {
+                lease: returned,
+                output,
+            }),
+        );
+        let mut events = session.events.iter().rev().map(|event| &event.kind);
+        if let Some(code) = failure {
+            assert!(
+                matches!(events.next(), Some(EventKind::RunFailed { error, .. }) if error.code == code)
+            );
+            assert!(matches!(events.next(), Some(EventKind::ToolStarted { .. })));
+            assert!(session.active.is_none());
+        } else {
+            assert!(matches!(events.next(), Some(EventKind::ToolStarted { .. })));
+            assert!(matches!(
+                events.next(),
+                Some(EventKind::ToolCompleted { .. })
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn unpolled_local_effect_is_fenced_on_cancel_or_shutdown() -> Result<(), TestError> {
     for fence in ["cancel", "shutdown", "live"] {
         let (mut session, mut rx) = session_fixture();
         let local = session.registry.entries["read_file"].authority;
-        assert!(local.contract.is_none());
+        assert!(matches!(local.output, OutputPolicy::Bundled(_)));
         let (admin, _out) = Connection::new();
         let run = session.handle(
             admin.clone(),

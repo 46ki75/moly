@@ -356,6 +356,13 @@ bound on the matching assignment before committing a result. Only a declared
 mutation triggers whole-batch admission; ordinary callbacks can still run
 before a failed continuation or on the last step.
 
+The bundled Executor supplies a compact output limit alongside each enabled
+definition, covering successes and recoverable errors. Core snapshots that
+limit independently of guarded Client contracts and checks it after the
+lease, before recording completion or advancing. Only the definition is
+model-visible. Neither ordinary Clients using matching names nor v3's
+guarded mutation admission can borrow these limits.
+
 The session actor serializes dispatch, so no other step can consume the
 reserved capacity. Core checks the next model request with maximum-size
 JSON values in every result slot and the SDK's offline `check_step`. A

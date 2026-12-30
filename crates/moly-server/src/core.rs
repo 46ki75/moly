@@ -22,7 +22,7 @@ mod messages;
 #[cfg(test)]
 mod reconstruction;
 mod registry;
-use registry::{Authority, Registry};
+use registry::{Authority, OutputPolicy, Registry};
 
 #[cfg(test)]
 #[path = "auth_tests.rs"]
@@ -505,7 +505,7 @@ enum Command {
 struct Assignment {
     lease: ToolLease,
     call_id: String,
-    max_output_bytes: Option<usize>,
+    output: OutputPolicy,
 }
 struct Active {
     id: RunId,
@@ -835,7 +835,7 @@ impl Session {
         active.expected = Some(Assignment {
             lease: lease.clone(),
             call_id: call.id,
-            max_output_bytes: authority.contract.map(|contract| contract.max_output_bytes),
+            output: authority.output,
         });
         let run = active.id;
         let workspace = active.config.workspace.clone();
@@ -866,7 +866,7 @@ impl Session {
         let Some(Assignment {
             lease: expected,
             call_id,
-            max_output_bytes,
+            output,
         }) = active.expected.take()
         else {
             return;
@@ -883,16 +883,11 @@ impl Session {
                 "stale_tool_result",
                 "executor returned mismatched lease",
             )),
-            Ok(result)
-                if max_output_bytes
-                    .is_some_and(|bound| result.output.to_string().len() > bound) =>
-            {
-                self.fail(error(
-                    "result_contract",
-                    "guarded tool exceeded its output bound; outcome uncertain",
-                ))
-            }
             Ok(result) => {
+                if let Err(error) = output.check(&result.output) {
+                    self.fail(error);
+                    return;
+                }
                 let run_id = active.id;
                 active.messages.push(ModelMessage::ToolResult {
                     call_id,

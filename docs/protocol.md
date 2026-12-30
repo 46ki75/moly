@@ -163,7 +163,7 @@ require continuation capacity. For example, a synthetic in-memory counter:
 
 If **any** requested call is a guarded mutation, the Agent Server must admit
 the whole batch **before the first** `tool_started`. It requires another model
-step (`step_limit`), a bound for every call (`unbounded_result` for ordinary
+step (`step_limit`), a guarded Client bound for every call (`unbounded_result` for ordinary
 or bundled siblings), and available matching registrations (`executor_lost`).
 The next MPP request must fit (`provider_request_too_large`), including
 history, assistant calls and replay, all maximum-size results with their
@@ -216,8 +216,12 @@ via `moly_client::protocol::workspace`. Validate actual inputs, not just the
 advertised schema: a single path is a nonempty string without NUL, and byte
 limits apply even when JSON Schema measures characters. A 64 KiB file may
 need **393,230 bytes** including JSON escaping and the `content` envelope.
-For guarded reads, include any error outputs in the bound as well. The
-bundled executor still does not declare a guarded bound to the Server.
+For guarded reads, include any error outputs in the bound as well.
+The bundled Executor supplies private output limits for its enabled tools:
+393,230 bytes for `read_file`, 16,384 for each discovery observation.
+The Agent Server checks them on the matching assignment. These limits are
+not guarded Client registrations and do not admit a mixed mutation batch.
+A Client using the same tool names or schemas inherits no bounds.
 
 The bundled `read_file` returns `{"content": string}` on success and the failure
 shape above for invalid arguments, path refusals, or read errors:

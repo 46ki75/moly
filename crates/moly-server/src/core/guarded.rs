@@ -76,10 +76,10 @@ impl Active {
         provider: &ModelProvider,
     ) -> Result<(), ProtocolError> {
         if !self.pending_tools.iter().any(|call| {
-            self.authorities
-                .get(&call.name)
-                .and_then(|tool| tool.contract)
-                .is_some_and(|contract| contract.effect == ToolEffect::Mutation)
+            matches!(
+                self.authorities.get(&call.name).map(|tool| tool.output),
+                Some(OutputPolicy::Guarded(contract)) if contract.effect == ToolEffect::Mutation
+            )
         }) {
             return Ok(());
         }
@@ -94,7 +94,7 @@ impl Active {
         for call in &self.pending_tools {
             let Some(Authority {
                 executor_id,
-                contract: Some(contract),
+                output: OutputPolicy::Guarded(contract),
             }) = self.authorities.get(&call.name)
             else {
                 return Err(error(
