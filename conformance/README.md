@@ -31,6 +31,11 @@ Keep this directory outside implementation archives.
   binary (`cargo test --locked -p moly-server --bin moly-server core::projection::`).
   They check candidate messages and session-wide blockers, not Provider
   replay, disk durability or runtime restoration.
+  Run `cargo test --locked -p moly-server --bin moly-server recording` for
+  [live-step previews](history/recording_live.rs), [recovery](history/recording_recovery.rs),
+  [size boundaries](history/recording_sizes.rs) and a preflighted batch.
+  These are offline capacity checks, not Agent Server persistence. The size
+  cases vary residual counters rather than building full 64 MiB snapshots.
 - `schemas/`: language-neutral Component and history contracts, including preserved
   Provider v1. History format versions are independent of MPP/Agent Server versions.
 - `traces/`: fixed-identity JSONL semantic fixtures, not production captures.

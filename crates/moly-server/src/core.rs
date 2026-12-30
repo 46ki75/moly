@@ -21,6 +21,8 @@ mod messages;
 // until saved-session activation can supply trusted, reconciled snapshots.
 #[cfg(test)]
 mod reconstruction;
+#[cfg(test)]
+mod recording;
 mod registry;
 use registry::{Authority, OutputPolicy, Registry};
 

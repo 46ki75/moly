@@ -55,6 +55,29 @@ and JSON-valued payloads to 64 nested edges. Unknown semantic records, malformed
 references, duplicate JSON keys, and lossy integer conversions fail explicitly.
 These are history limits, independent of MPP framing and Agent Server event replay.
 
+The [recording planner](../crates/moly-server/src/core/recording.rs) is also
+compiled only for conformance. Given an MSSP v2 grant and ordered v2 entries
+from a reconciled revision, it previews one new commit or checks room for
+inference. It validates the entire proposed tree and measures both original
+and compact records, including LFs and the replacement selection. Even an
+empty selection change spends a commit. This reference check revalidates
+the tree per change; it is not a runtime performance target.
+
+For the [remaining recording budget](session-store.md#recording-budget),
+assume one compact entry per future commit, consecutive revisions above
+the proposed revision and maximum-width timestamps. Before inference
+allow a full assistant record and the longest end. Admission may share
+the proposed commit with the first dispatch intent. Include every bounded
+result and check both ways to close an unanswered attempt.
+
+Explicit recovery needs only the remaining acknowledgment and/or
+interrupted closure. Check for sequence exhaustion before constructing
+the proposal: the two entries can share a commit but not a sequence. A hidden
+run can be closed without changing the selected head. This preview neither
+spends the grant nor establishes ownership, durability, fresh operation
+IDs, live authority or consent. After a write, advance or reconcile the
+view before checking more work.
+
 ## Dependency boundaries
 
 | Crate | Responsibility | Surface / stability | Allowed project dependencies |
@@ -382,7 +405,7 @@ including bundled limits for reads. A guarded mutation still requires guarded
 Client siblings. It separately sizes compact Client requests and responses
 with maximum-width IDs and generation. This assumes an already validated
 proposal; it cannot guarantee response shape, depth or peer encoding.
-The bounds are input to future storage planning, not a reservation,
+The bounds are input to the recording planner, not a reservation,
 a durable admission or permission to execute. No live session uses this path.
 
 The optional [in-memory Executor](../crates/moly-client/README.md#in-memory-editing)

@@ -179,6 +179,63 @@ fn ordered_saved_bounds_require_every_sibling_without_weakening_mutation_rules()
 }
 
 #[test]
+fn a_preflighted_bounded_proposal_can_still_lack_recording_capacity() -> TestResult {
+    use crate::core::recording::{Recording, Refusal};
+    use history::EntryId;
+    use store::{Availability, Claim, Grant, OperationId, Revision, Summary};
+
+    let (mut session, _client, effects) = fixture()?;
+    let bounds = plan(&mut session, &["small", "read_file"])?;
+    let active = session.active.as_ref().ok_or("fixture run")?;
+    let assistant = active.messages.last().ok_or("proposal")?;
+    let start = EntryId::new();
+    let proposal = EntryId::new();
+    let admission = EntryId::new();
+    let entries = [
+        json!({"type":"entry","id":start,"parent_id":null,"sequence":1,"timestamp_ms":0,
+            "data":{"kind":"start","text":"test"}})
+        .to_string(),
+        json!({"type":"entry","id":proposal,"parent_id":start,"sequence":2,"timestamp_ms":0,
+            "data":assistant})
+        .to_string(),
+    ];
+    let mut grant = Grant {
+        summary: Summary {
+            session_id: session.id,
+            revision: Revision(2),
+            head: Some(proposal),
+            count: 2,
+            availability: Availability::InUse,
+        },
+        claim: Claim(EntryId::new().0),
+        header: json!({"type":"session","session_id":session.id,"format_version":2,
+            "created_at_ms":0,"scope":"full_tree"})
+        .to_string(),
+        guaranteed_commits: 6,
+    };
+    let commit =
+        store::Command::Commit {
+            claim: grant.claim,
+            session_id: session.id,
+            base_revision: Revision(2),
+            revision: Revision(3),
+            head: Some(admission),
+            operation_id: OperationId(EntryId::new().0),
+            entries: vec![json!({
+            "type":"entry","id":admission,"parent_id":proposal,"sequence":3,"timestamp_ms":0,
+            "data":{"kind":"admit","assistant_id":proposal,"max_output_bytes":bounds}
+        }).to_string()],
+        };
+    for expected in [Err(Refusal::Capacity), Ok(())] {
+        let mut view = Recording::load(&grant, &entries).expect("valid proposal");
+        assert_eq!(view.check(&commit), expected);
+        grant.guaranteed_commits += 1;
+    }
+    assert!(active.expected.is_none() && effects.is_empty());
+    Ok(())
+}
+
+#[test]
 fn preflight_requires_the_complete_unassigned_proposal() -> TestResult {
     let (mut s, _client, effects) = fixture()?;
     for names in [&[][..], &["small"; 33][..]] {
