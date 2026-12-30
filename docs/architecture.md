@@ -78,6 +78,47 @@ spends the grant nor establishes ownership, durability, fresh operation
 IDs, live authority or consent. After a write, advance or reconcile the
 view before checking more work.
 
+### Private writer conformance
+
+The [Agent Server writer](../crates/moly-server/src/core/recording/owned.rs)
+uses a dedicated supervised Store process for **one existing session**, not
+a live activation. It requires MSSP v2, history v2 and `process_crash`. It
+acquires a fresh claim, pins page count and head to that grant, bounds the
+aggregate bytes, and validates the complete tree before accepting the view.
+It retains the original records for exact prefix comparison. Full reloads
+and validation here are reference checks, not a paging optimization.
+
+The writer previews each new commit and updates its view and remaining
+guarantee only on a matching durable receipt. Losing the channel fences
+the writer. An ambiguous write, including a dropped exchange, leaves its
+exact command pending. Explicit reconciliation launches the same binding,
+reacquires and compares immutable history:
+
+- With no outstanding write, reload the validated view without a retry.
+- For a pending write, reacquisition at the unchanged base rules out
+  publication. Never resend in that case, even if a read subsequently
+  fails and another owner writes. Still validate the full latest view.
+- Otherwise, at a higher revision require evidence consistent with the pending
+  change. Retry only the exact operation with the new claim and the **old
+  base**, which cannot publish now. Only a verified receipt confirms it.
+  Keep the latest acquired selection and grant, not the receipt revision.
+- A lost page or retry receipt leaves the writer fenced. Keep the latest
+  pin, observed heads, record bytes, selection sizes and sequence intervals
+  across attempts. Check each head against the prefix where it was selected,
+  not just the final tree. A contradictory view retires this writer.
+  Revision distance bounds possible spending; it never establishes capacity.
+  A new grant replaces the old one.
+  Check pending revision, head, count and grant constraints before reading
+  pages. Reject reuse of any claim observed by this writer, including on
+  failed attempts. This reference check retains one ID per acquisition
+  until the writer is dropped, not in the journal.
+
+No automatic restart, recreation, run continuation or tool retry. The
+host must monitor idle loss, keep the writer independent of run and
+Client lifetimes, and separately supply Store credentials. Pending commands
+do not survive loss of the Agent Server process. These checks cannot prove
+Store honesty, detect silent remote lease loss or validate user consent.
+
 ## Dependency boundaries
 
 | Crate | Responsibility | Surface / stability | Allowed project dependencies |
@@ -88,7 +129,7 @@ view before checking more work.
 | `moly-provider-client` | Common MPP host SDK; explicit Provider child supervision and private STDIO transport | SDK / experimental, unpublished | `moly-protocol` only |
 | `moly-store` | Bundled volatile and Linux JSONL Stores, private STDIO service | Protocol implementation / experimental, unpublished | Protocol only |
 | `moly-store-client` | Internal MSSP transport and explicitly selected Store process | Internal / experimental, unpublished | `moly-protocol` only |
-| `moly-server` | Agent Server executable; agentic-loop Core, credential authority, Provider host policy, executors, and Agent Server-side transport | Product / experimental, unpublished | `moly-protocol`, `moly-provider-client` |
+| `moly-server` | Agent Server executable; agentic-loop Core, credential authority, Provider host policy, executors, and Agent Server-side transport | Product / experimental, unpublished | `moly-protocol`, `moly-provider-client`; `moly-store-client` in tests only |
 | `moly-provider-openai` | Standalone STDIO Model Provider; Chat Completions HTTP | Protocol implementation / experimental, unpublished | Protocol only |
 | `moly-provider-openai-codex` | Standalone STDIO Provider; ChatGPT OAuth and Responses SSE | Protocol implementation / experimental, unpublished | Protocol only |
 
@@ -213,10 +254,11 @@ with cross-process claims and synchronized append-only commits. It
 requires an explicit private root and never falls back to memory. Both
 backends validate the full proposed snapshot in the negotiated format
 before publication, including v2 run order on unselected branches.
-Neither the CLI nor the Agent Server starts either mode yet.
+Neither the CLI nor the running Agent Server starts either mode yet.
 
-The internal `moly-store-client` is reserved for the Agent Server. No product
-links it yet. Unlike a one-shot Provider invocation, `StoreClient` keeps
+The internal `moly-store-client` is reserved for the Agent Server. The
+Agent Server links it only for conformance; no product binary uses it.
+Unlike a one-shot Provider invocation, `StoreClient` keeps
 the same explicitly launched process and binding across operations. The
 host supplies an absolute trusted executable (on Windows, an `.exe`),
 literal arguments, complete environment and separate Store credential.

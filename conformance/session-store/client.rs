@@ -7,11 +7,7 @@ use moly_protocol::{
 use moly_store_client::{Config, Error, StoreClient};
 use serde_json::json;
 use std::{env, future::Future, path::Path, process::Stdio, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
-    time::timeout,
-};
+use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
 
 #[path = "../support/provider_gate.rs"]
 mod gate;
@@ -24,27 +20,9 @@ async fn bounded(test: impl Future<Output = Test>) -> Test {
 
 mod interpreter;
 
-pub(super) async fn fixture(script: &str) -> Test<ComponentCommand> {
-    let executable = interpreter::executable().await?;
-    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../conformance/session-store")
-        .join(script)
-        .canonicalize()?;
-    Ok(ComponentCommand {
-        executable,
-        args: vec![
-            "-I".into(),
-            "-S".into(),
-            script.to_str().ok_or("non-UTF-8 fixture path")?.into(),
-        ],
-        env: [
-            ("STORE_EXPLICIT".into(), "fixture".into()),
-            #[cfg(windows)]
-            ("SystemRoot".into(), env::var("SystemRoot")?),
-        ]
-        .into(),
-    })
-}
+mod child;
+pub(super) use child::fixture;
+use child::{cancel, ready};
 
 async fn peer() -> Test<ComponentCommand> {
     let mut command = fixture("fault.py").await?;
@@ -426,26 +404,6 @@ async fn retirement_is_observable_without_risking_another_dispatch() -> Test {
         Ok(())
     })
     .await
-}
-
-async fn ready(listener: &TcpListener) -> Test<BufReader<TcpStream>> {
-    let (mut socket, _) = listener.accept().await?;
-    socket.write_all(b"?").await?;
-    assert!(socket.read_u8().await? == b'!');
-    Ok(BufReader::new(socket))
-}
-
-async fn cancel<T>(
-    operation: impl Future<Output = T>,
-    listener: &TcpListener,
-) -> Test<BufReader<TcpStream>> {
-    let mut operation = Box::pin(operation);
-    let child = tokio::select! {
-        _ = &mut operation => return Err("operation completed before cancellation gate".into()),
-        child = ready(listener) => child?,
-    };
-    drop(operation);
-    Ok(child)
 }
 
 #[tokio::test]

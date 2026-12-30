@@ -21,7 +21,8 @@ Humans and agents must read this guide before changing code.
   processes. Neither SDK discovers configuration, owns UI/credential persistence,
   or runs an agentic loop. Direct CLI mode remains model-only chat/authentication,
   without an agentic loop. The internal `moly-store-client` owns private MSSP
-  transport and direct child supervision for future Agent Server use only.
+  transport and direct child supervision. Only Agent Server conformance
+  links it today, as a dev-dependency.
   It depends only on `moly-protocol` among project crates. Do not link it from
   the CLI or either SDK. The bundled `moly-store` executable depends only on
   protocol among project crates. Runtime Store integration is not implemented yet.
@@ -59,8 +60,9 @@ fixtures launch `moly-server`, which owns its Providers; direct CLI/MPP SDK fixt
 host independent Provider processes without an Agent Server. Tests never import
 executable internals across roles. Python 3 is required for cross-language Provider
 conformance (no external Python packages). For direct test invocations, build Agent Server
-and Provider first, or set test-only `MOLY_TEST_SERVER_BIN` and
-`MOLY_TEST_PROVIDER_BIN` overrides (see [conformance](conformance/README.md)).
+and Provider first, plus `moly-store` for Linux Agent Server recording tests,
+or set test-only `MOLY_TEST_SERVER_BIN`, `MOLY_TEST_PROVIDER_BIN` and
+`MOLY_TEST_STORE_BIN` overrides (see [conformance](conformance/README.md)).
 
 Linux CI additionally checks the portable Client library and profile tests
 with `rustup target add wasm32-unknown-unknown` followed by
