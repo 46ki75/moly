@@ -12,6 +12,8 @@ use tokio::{
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
 };
 
+#[path = "cli_messages.rs"]
+mod cli_messages;
 #[cfg(target_os = "linux")]
 #[path = "editing.rs"]
 mod editing;

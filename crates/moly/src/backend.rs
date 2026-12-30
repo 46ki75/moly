@@ -36,6 +36,11 @@ impl Backend {
         })
     }
 
+    /// Queue commands need the existing conversation, never a new session.
+    pub(crate) fn current_session(&self) -> Option<SessionId> {
+        self.session.map(|(id, _)| id)
+    }
+
     pub(crate) async fn session(
         &mut self,
         workspace: Option<(&FileWorkspace, &str)>,
@@ -198,7 +203,7 @@ impl Backend {
 // The next model step launches the configured program again. Even a
 // symlink to the selected file would turn an edit into code execution.
 // Provider configuration and all indirect dependencies must stay trusted.
-async fn check_provider(path: &str, snapshot: &ConfigSnapshot) -> Result<(), Error> {
+pub(crate) async fn check_provider(path: &str, snapshot: &ConfigSnapshot) -> Result<(), Error> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;

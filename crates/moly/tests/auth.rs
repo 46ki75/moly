@@ -1,5 +1,9 @@
 //! CLI auth UX and ownership checks against a fake protocol Server, not live OAuth.
 #![cfg(unix)]
+
+// Share this suite's fake IPC Server and gated setup with command-race tests.
+#[path = "../../../conformance/state-transitions/queue_peer.rs"]
+mod queue_peer;
 use moly_client::protocol::{SERVER_VERSION, ServerId};
 use serde_json::{Value, json};
 use std::{process::Stdio, time::Duration};

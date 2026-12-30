@@ -80,6 +80,14 @@ A gated IPC peer holds back the run ID across Ctrl-C and checks exact
 cancellation and terminal event handling.
 None use live inference or execute edited content.
 
+[Queue command tests](../conformance/state-transitions/cli_messages.rs)
+exercise live input, explicit discard, held input, oversized messages and
+multiple Clients against a gated HTTP endpoint. The Linux editing suite also
+checks that steering follows a committed disposable edit and Ctrl-C holds
+pending work without rolling back the edit. [Gated Unix peer tests](../conformance/state-transitions/queue_peer.rs)
+withhold IPC acknowledgments to exercise early delivery, interrupted setup
+and cancellation during a live command. None of these use live inference.
+
 [Interrupted-run tests](../conformance/state-transitions/interrupted.rs)
 use in-memory markers to show why the CLI warns before repeating an action.
 A callback can act after a terminal cancellation, lose its reply, or return
