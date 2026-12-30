@@ -328,6 +328,17 @@ async fn local_refusals_preserve_the_channel_but_stale_ownership_and_bad_reads_d
             Err(Error::Unconfirmed(Code::StaleOwner))
         ));
         fenced(&mut client).await;
+        let mut client = launch(config(&peer, "release")).await?;
+        assert!(matches!(
+            client
+                .request(Command::Release {
+                    session_id: SessionId::new(),
+                    claim: Claim(SessionId::new().0)
+                })
+                .await,
+            Err(Error::Unconfirmed(Code::InvalidParams))
+        ));
+        fenced(&mut client).await;
         let mut client = launch(config(&peer, "bad_read")).await?;
         assert!(matches!(
             client.request(list(1)).await,
@@ -437,34 +448,39 @@ async fn closing_only_child_stdin_is_detected_on_send_not_by_the_idle_monitor() 
     .await
 }
 
-#[tokio::test]
-async fn idle_loss_is_observable_and_dropping_the_monitor_preserves_a_live_channel() -> Test {
-    bounded(async {
-        let peer = peer().await?;
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let mut binding = config(&peer, "idle_exit");
-        binding
-            .command
-            .args
-            .push(listener.local_addr()?.port().to_string());
-        let mut client = launch(binding).await?;
-        let mut child = ready(&listener).await?;
-        assert_eq!(client.wait_for_loss().await, Error::Unavailable);
-        gate::child_stopped(&mut child).await?;
-        fenced(&mut client).await;
-        let mut client = launch(config(&peer, "stale_owner")).await?;
-        tokio::select! {
-            biased;
-            _ = client.wait_for_loss()=>return Err("monitor ended prematurely".into()),
-            _ = std::future::ready(())=>(),
-        }
-        assert!(matches!(
-            client.request(commit()).await,
-            Err(Error::Unconfirmed(Code::StaleOwner))
-        ));
-        Ok(())
-    })
-    .await
+#[test]
+fn idle_loss_is_observable_and_dropping_the_monitor_preserves_a_live_channel() -> Test {
+    // Exercise the documented per-channel blocking-pool allowance, including
+    // Windows where a pending stdout read can outlive the monitor future.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(2)
+        .build()?
+        .block_on(bounded(async {
+            let peer = peer().await?;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let mut binding = config(&peer, "idle_exit");
+            binding
+                .command
+                .args
+                .push(listener.local_addr()?.port().to_string());
+            let mut client = launch(binding).await?;
+            let mut child = ready(&listener).await?;
+            assert_eq!(client.wait_for_loss().await, Error::Unavailable);
+            gate::child_stopped(&mut child).await?;
+            fenced(&mut client).await;
+            let mut client = launch(config(&peer, "stale_owner")).await?;
+            tokio::select! {
+                biased;
+                _ = client.wait_for_loss()=>return Err("monitor ended prematurely".into()),
+                _ = std::future::ready(())=>(),
+            }
+            assert!(matches!(
+                client.request(commit()).await,
+                Err(Error::Unconfirmed(Code::StaleOwner))
+            ));
+            Ok(())
+        }))
 }
 
 #[tokio::test]

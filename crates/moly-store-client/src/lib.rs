@@ -5,6 +5,14 @@
 //! ownership loss. Channel failure invalidates *all* claims held through it.
 //! Exchanges check and monitor the direct child even if its pipes survive.
 //! This is not a sandbox: a trusted Store must not delegate its channel.
+//!
+//! # Runtime requirements
+//!
+//! Enable Tokio I/O and timers. Windows child pipes run on the blocking
+//! pool. Reserve two workers per concurrent Store channel in addition to
+//! other blocking work: a pending stdout read (even after dropping an idle
+//! monitor) can occupy one while stdin needs another to make progress.
+//! A saturated pool can cause timeouts. The host owns runtime sizing.
 //! Dropping a dispatched request retires the child; it does not roll back a write.
 use moly_protocol::{
     history::FORMAT_VERSION,
@@ -60,12 +68,12 @@ pub enum Error {
     /// Correlated error with a static code only.
     #[error("Session Store rejected request: {0:?}")]
     Rejected(Code),
-    /// The peer reported a refusal, but error frames (unlike receipts) do
-    /// not identify the operation. Preserve its verdict without inferring
-    /// nonpublication. Reacquire and reconcile before continuing.
-    #[error("unconfirmed Session Store write ({0:?}); reconcile before continuing")]
+    /// An error frame lacks an operation ID or claim. Preserve the code
+    /// without inferring nonpublication or continued ownership. Reacquire
+    /// and reconcile before continuing.
+    #[error("unconfirmed Session Store change ({0:?}); reconcile before continuing")]
     Unconfirmed(Code),
-    /// Publication is possible. Reconcile the original operation; never repeat effects.
+    /// Publication or release is possible. Reconcile; never repeat effects.
     #[error("Session Store outcome uncertain; reconcile before continuing")]
     Uncertain,
 }
@@ -116,9 +124,10 @@ impl StoreClient {
     }
 
     /// Exchange one data operation using this binding. Local validation errors
-    /// and ordinary non-write conflicts leave the channel usable. Any dispatched
-    /// write without a valid receipt retires the channel. Cancellation after
-    /// dispatch drops the child and is uncertain for writes.
+    /// and ordinary read or acquisition conflicts leave the channel usable.
+    /// Only a successful acquisition grants a claim. A dispatched create,
+    /// commit or release without confirmation retires the channel. Cancellation
+    /// after dispatch drops the child; treat every claim as lost.
     /// Retain the exact original write and its operation ID until reconciled.
     pub async fn request(&mut self, command: Command) -> Result<Reply, Error> {
         if self.process.is_none() {

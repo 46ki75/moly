@@ -188,10 +188,15 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Channel<W, R> {
         };
         let result = self.supervisor.check().and(result);
         // Pending is not proof of an empty OS pipe. An error carries only
-        // the predictable RPC ID, never the operation ID of a successful
-        // receipt. Don't infer nonpublication from such a frame.
-        use moly_protocol::store::Command::{Commit, Create};
-        if dispatched && matches!(request.command(), Commit { .. } | Create { .. }) {
+        // the predictable RPC ID, not the operation or claim. Never infer
+        // nonpublication or continued ownership from such a frame.
+        use moly_protocol::store::Command::{Commit, Create, Release};
+        if dispatched
+            && matches!(
+                request.command(),
+                Commit { .. } | Create { .. } | Release { .. }
+            )
+        {
             match result {
                 Err(Error::Rejected(code)) => Err(Error::Unconfirmed(code)),
                 Err(_) => Err(Error::Uncertain),
@@ -345,26 +350,35 @@ mod tests {
                 entries: vec![],
             },
         )?;
-        let mut refusal = moly_protocol::store::encode_error(3, Code::InvalidParams)?;
-        refusal.push(b'\n');
-        let mut channel = Channel {
-            input: Vec::new(),
-            supervisor: Supervisor::InMemory,
-            output: BufReader::new(Delayed(true, &refusal)),
-        };
-        let result = channel
-            .exchange(
-                &call,
-                call.encode()?,
-                Some(Durability::ProcessCrash),
-                OPERATION,
-            )
-            .await;
-        assert!(!channel.input.is_empty());
-        assert!(
-            matches!(result, Err(Error::Unconfirmed(Code::InvalidParams))),
-            "accepted delayed refusal"
-        );
+        let release = Request::new(
+            3,
+            Call::Release {
+                session_id: SessionId::new(),
+                claim: Claim(SessionId::new().0),
+            },
+        )?;
+        for call in [call, release] {
+            let mut refusal = moly_protocol::store::encode_error(3, Code::InvalidParams)?;
+            refusal.push(b'\n');
+            let mut channel = Channel {
+                input: Vec::new(),
+                supervisor: Supervisor::InMemory,
+                output: BufReader::new(Delayed(true, &refusal)),
+            };
+            let result = channel
+                .exchange(
+                    &call,
+                    call.encode()?,
+                    Some(Durability::ProcessCrash),
+                    OPERATION,
+                )
+                .await;
+            assert!(!channel.input.is_empty());
+            assert!(
+                matches!(result, Err(Error::Unconfirmed(Code::InvalidParams))),
+                "accepted delayed refusal"
+            );
+        }
         Ok(())
     }
 

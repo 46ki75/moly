@@ -136,6 +136,8 @@ def main():
         gate().recv(1)
     elif SCENARIO in ("stale_owner", "revision_conflict"):
         reject(receive("store.commit")["id"], SCENARIO)
+    elif SCENARIO == "release":
+        reject(receive("store.release")["id"], "invalid_params")
     elif SCENARIO == "bad_read":
         send(response(receive("store.list")["id"], {}))
     else:
