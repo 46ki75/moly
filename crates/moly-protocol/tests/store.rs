@@ -4,7 +4,7 @@ mod codec;
 #[path = "../../../conformance/session-store/interop.rs"]
 mod interop;
 
-fn peer() -> std::process::Command {
+fn peer() -> interop::Fixture {
     use std::{path::Path, process::Command};
     let script =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/session-store/peer.py");
@@ -18,5 +18,11 @@ fn peer() -> std::process::Command {
         command.env("SystemRoot", root);
     }
     command.args(["-I", "-S"]).arg(script);
-    command
+    interop::Fixture {
+        command,
+        root: (),
+        namespace: "fixture",
+        options: serde_json::json!({}),
+        durability: moly_protocol::store::Durability::Volatile,
+    }
 }

@@ -1,5 +1,6 @@
 //! Reduced capacity rather than filling a whole instance in ordinary CI.
 use super::*;
+use moly_protocol::{history::EntryId, store::OperationId};
 
 #[test]
 fn capacity_is_shared_and_only_charged_for_new_successful_writes() -> Result<(), Code> {
@@ -32,7 +33,9 @@ fn capacity_is_shared_and_only_charged_for_new_successful_writes() -> Result<(),
     .to_string();
     assert_eq!(
         before,
-        MAX_RECORD_STORAGE - store.session(a)?.header.len() - store.session(b)?.header.len()
+        MAX_RECORD_STORAGE
+            - store.session(a)?.tree.header.len()
+            - store.session(b)?.tree.header.len()
     );
     store.capacity.bytes = entry.len();
     store.capacity.commits = 2;
@@ -62,7 +65,7 @@ fn capacity_is_shared_and_only_charged_for_new_successful_writes() -> Result<(),
         store.execute(&write(b, other, None, vec![entry])),
         Err(Code::LimitExceeded)
     ));
-    assert!(store.session(b)?.entries.is_empty());
+    assert!(store.session(b)?.tree.entries.is_empty());
     let select = write(b, other, None, vec![]);
     store.execute(&select)?;
     store.execute(&select)?;
@@ -80,7 +83,7 @@ fn capacity_is_shared_and_only_charged_for_new_successful_writes() -> Result<(),
         store.execute(&exhausted),
         Err(Code::LimitExceeded)
     ));
-    assert!(store.session(a)?.head == Some(id));
+    assert!(store.session(a)?.tree.head == Some(id));
     store.execute(&append)?;
     Ok(())
 }

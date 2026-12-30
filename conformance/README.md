@@ -70,7 +70,20 @@ Run `cargo test --locked -p moly-store` to exercise the same
 [volatile reference](../docs/session-store-protocol.md#volatile-reference-implementation).
 Unlike the Python fixture it validates the complete v1 snapshot before
 publishing a change. A reduced-capacity unit test checks instance-wide
-accounting and retries. Neither process provides durable storage.
+accounting and retries. Neither volatile process provides durable storage.
+
+On Linux the same command exercises the
+[JSONL mode](../docs/session-store-protocol.md#linux-jsonl-implementation)
+with the shared suite and a [real-process fixture](session-store/filesystem.py).
+Set `TMPDIR` to an absolute path on a supported local filesystem. The
+fixture uses Python 3.9+, `/proc` and `prlimit` to exhaust descriptors in a
+disposable Store child and verify that a failed lookup does not release ownership.
+Synthetic Store processes contend for ownership, read under another claim,
+lose replies, exit or die with claims outstanding, reopen histories, retry
+and reject corrupt files. Unit tests cover file and directory policies,
+publication and recovery sync errors, every byte cut of a small journal
+and invalid histories with correct checksums. These are not tests of
+power loss, hostile replacement, storage hardware or live Agent Server saving.
 
 Run `cargo test --locked -p moly-store-client` for the internal process host.
 These tests use the same volatile peer and an independent [fault script](session-store/fault.py).

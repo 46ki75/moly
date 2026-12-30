@@ -388,9 +388,10 @@ they are not proof of improvement, a release benchmark, or a portable guarantee.
 These checkpoints cover the Provider extension boundary, shared MPP host SDK, and
 limited direct CLI mode, and the separate history data contract, **not all of
 `REQUIREMENTS.md`**. The [experimental Store protocol](session-store-protocol.md)
-and internal process client have since been added. Runtime integration,
-persistent trees, cross-process ownership, restoration and Daemon behavior
-remain unimplemented.
+and internal process client have since been added. The separate
+[Store tests](../conformance/README.md#session-store-protocol) cover
+volatile and Linux filesystem storage, including cross-process claims.
+Runtime integration, restoration and Daemon behavior remain unimplemented.
 Client-visible streaming, usage accounting, durable credentials, remote OAuth
 callback routing, device-code login, and persistent Provider workers remain outside
 this slice. Upstream Responses SSE is consumed internally by the new Provider.

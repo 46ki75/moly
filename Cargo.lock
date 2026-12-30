@@ -744,7 +744,11 @@ name = "moly-store"
 version = "0.1.0"
 dependencies = [
  "moly-protocol",
+ "rustix",
+ "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "uuid",
 ]
 
