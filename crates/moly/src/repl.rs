@@ -26,6 +26,8 @@ URLs are presented for you to open; no browser is launched.
 The Agent Server manages the agentic loop (executable: moly-server).
 Tokens stay in host memory: Agent Server by default, CLI with --direct.
 --discover spawns an Agent Server with bounded read-only discovery in a trusted workspace.
+--edit <relative-path> lets the model read and edit one existing file under the current
+    directory without prompting (Linux only). Cancellation does not undo writes.
 --direct explicitly hosts MPP without an Agent Server: no tools, replay, or shared sessions.";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -111,8 +113,10 @@ pub(crate) fn input_lines() -> io::Result<mpsc::Receiver<io::Result<String>>> {
     Ok(receiver)
 }
 
-pub(crate) async fn run(mut endpoint: ServerTarget, first: First) -> Result<(), Error> {
+pub(crate) async fn run(mut target: ServerTarget, first: First) -> Result<(), Error> {
     let mut lines = input_lines()?;
+    let editing = target.profile.edit_path().is_some();
+    let mut workspace = None;
     let mut backend: Option<Backend> = None;
     let (mut line, operation) = match first {
         First::Message(message) => (message, None),
@@ -125,6 +129,17 @@ pub(crate) async fn run(mut endpoint: ServerTarget, first: First) -> Result<(), 
             Input::Quit => break,
             Input::New => {
                 let result = match backend.as_mut() {
+                    // A rejection can leave the old tools active; a later
+                    // unsubscribe failure can leave them retired. In either
+                    // case close instead of reusing a partially reset session.
+                    Some(backend) if editing => tokio::select! {
+                        biased;
+                        signal = tokio::signal::ctrl_c() => {
+                            signal?;
+                            return Err(Error::EditInterrupted);
+                        }
+                        result = backend.new_session() => Ok(result?),
+                    },
                     Some(backend) => backend.new_session().await,
                     None => Ok(()),
                 };
@@ -133,9 +148,11 @@ pub(crate) async fn run(mut endpoint: ServerTarget, first: First) -> Result<(), 
                 }
                 result
             }
-            Input::Message(message) => submit(&mut endpoint, &mut backend, message).await,
+            Input::Message(message) => {
+                submit(&mut target, &mut backend, &mut workspace, message).await
+            }
             Input::Auth(operation) => {
-                match authenticate(&mut endpoint, &mut backend, operation, &mut lines).await {
+                match authenticate(&mut target, &mut backend, operation, &mut lines).await {
                     Ok(true) => break,
                     Ok(false) => Ok(()),
                     Err(error) => Err(error),
@@ -149,6 +166,15 @@ pub(crate) async fn run(mut endpoint: ServerTarget, first: First) -> Result<(), 
         match result {
             // A timed-out command may already have committed. Never resubmit it.
             Err(error @ (Error::Timeout(_) | Error::Disconnected)) => return Err(error),
+            Err(Error::Client(moly_client::Error::Closed)) if editing => {
+                return Err(Error::Disconnected);
+            }
+            Err(
+                error @ (Error::Workspace(_)
+                | Error::EditProvider
+                | Error::GuardedTools(_)
+                | Error::EditInterrupted),
+            ) => return Err(error),
             Err(error) => eprintln!("error: {error}"),
             Ok(()) => {}
         }
@@ -183,30 +209,42 @@ pub(crate) async fn run(mut endpoint: ServerTarget, first: First) -> Result<(), 
 }
 
 async fn connect_backend<'a>(
-    endpoint: &mut ServerTarget,
+    target: &mut ServerTarget,
     backend: &'a mut Option<Backend>,
 ) -> Result<&'a mut Backend, Error> {
-    if let ServerTarget::Spawn { discover } = endpoint {
-        *endpoint = ServerTarget::Connect(spawn_server(*discover).await?);
+    if let Some(backend) = backend {
+        return Ok(backend);
     }
-    if let ServerTarget::Connect(address) = endpoint
-        && backend.is_none()
-    {
-        *backend = Some(Backend::connect(address).await?);
-    }
-    // Keep the connection after configuration errors; another Client may repair it.
-    // In particular, retrying setup must not spawn a second unmanaged Server.
-    Ok(backend.as_mut().expect("connection established"))
+    // Cache the address even if connection fails: retrying setup must not
+    // spawn a second unmanaged Server or change the selected profile.
+    let address = match &target.endpoint {
+        Some(address) => address,
+        None => target.endpoint.insert(spawn_server(&target.profile).await?),
+    };
+    Ok(backend.insert(Backend::connect(address).await?))
 }
 
 async fn authenticate(
-    endpoint: &mut ServerTarget,
+    target: &mut ServerTarget,
     backend: &mut Option<Backend>,
     operation: AuthOperation,
     lines: &mut mpsc::Receiver<io::Result<String>>,
 ) -> Result<bool, Error> {
-    let backend = connect_backend(endpoint, backend).await?;
-    let snapshot = backend.ensure_config().await?;
+    let editing = target.profile.edit_path().is_some();
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
+    let (backend, snapshot) = tokio::select! {
+        biased;
+        signal = &mut interrupt, if editing => {
+            signal?;
+            return Err(Error::EditInterrupted);
+        }
+        setup = async {
+            let backend = connect_backend(target, backend).await?;
+            let snapshot = backend.ensure_config().await?;
+            Ok::<_, Error>((backend, snapshot))
+        } => setup?,
+    };
     let owned = backend.owns_auth_state(&snapshot)?;
     let attempt_id = AuthAttemptId::new();
     let interaction = (operation == AuthOperation::Login)
@@ -232,7 +270,7 @@ async fn authenticate(
             // Human login uses the Server's auth deadline, NOT the 10-second RPC
             // helper. Cancellation leaves this future alive until its terminal reply.
             result = &mut auth => break result,
-            signal = tokio::signal::ctrl_c(), if !cancelling => {
+            signal = &mut interrupt, if !cancelling => {
                 signal?;
                 request_auth_cancel(&client, attempt_id).await?;
                 cancelling = true;
@@ -386,12 +424,39 @@ fn safe_auth_url(url: &str) -> bool {
 }
 
 async fn submit(
-    endpoint: &mut ServerTarget,
+    target: &mut ServerTarget,
     backend: &mut Option<Backend>,
+    workspace: &mut Option<moly_client::FileWorkspace>,
     message: &str,
 ) -> Result<(), Error> {
-    let backend = connect_backend(endpoint, backend).await?;
-    let session = backend.session().await?;
+    // Keep listening through run.start so a Ctrl-C while waiting for the
+    // run ID can still cancel that run once the Server acknowledges it.
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
+    let editing = target.profile.edit_path().is_some();
+    let setup = async {
+        // Pin once, before the first model turn. /new replaces the grant
+        // but must never grant access to a different inode at the same path.
+        if let Some(path) = target.profile.edit_path()
+            && workspace.is_none()
+        {
+            *workspace =
+                Some(moly_client::FileWorkspace::open(&std::env::current_dir()?, path).await?);
+        }
+        let backend = connect_backend(target, backend).await?;
+        let session = backend
+            .session(workspace.as_ref().zip(target.profile.edit_path()))
+            .await?;
+        Ok::<_, Error>((backend, session))
+    };
+    let (backend, session) = tokio::select! {
+        biased;
+        signal = &mut interrupt, if editing => {
+            signal?;
+            return Err(Error::EditInterrupted);
+        }
+        result = setup => result?,
+    };
     let run = rpc(backend.client.start_run(session, message.into())).await?;
     // A lease proves assignment, not execution. Even a completed tool can
     // leave effects behind if a later model step fails.
@@ -399,19 +464,17 @@ async fn submit(
     let mut cancel_requested = false;
     loop {
         tokio::select! {
-            signal = tokio::signal::ctrl_c() => {
+            signal = &mut interrupt, if !cancel_requested => {
                 signal?;
-                if !cancel_requested {
-                    match rpc(backend.client.cancel_run(session, run)).await {
-                        Ok(()) => {},
-                        // Completion may have won the race with Ctrl-C. Its terminal
-                        // event is still authoritative and must be drained normally.
-                        Err(Error::Client(moly_client::Error::Remote(error)))
-                            if error.code == "not_active" => {},
-                        Err(error) => return Err(error),
-                    }
-                    cancel_requested = true;
+                match rpc(backend.client.cancel_run(session, run)).await {
+                    Ok(()) => {},
+                    // Completion may have won the race with Ctrl-C. Its terminal
+                    // event is still authoritative and must be drained normally.
+                    Err(Error::Client(moly_client::Error::Remote(error)))
+                        if error.code == "not_active" => {},
+                    Err(error) => return Err(error),
                 }
+                cancel_requested = true;
             }
             event = backend.events.recv() => {
                 let event = event.ok_or(Error::Disconnected)?;

@@ -8,7 +8,16 @@ type TestError = Box<dyn Error + Send + Sync>;
 async fn script(args: &[&str], input: &[u8]) -> Result<std::process::Output, TestError> {
     tokio::time::timeout(Duration::from_secs(10), async {
         let directory = tempfile::tempdir()?;
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_moly"));
+        // These cases never require an unmanaged Server. Even if that
+        // regresses, do not leave one running or holding the stderr pipe.
+        let cli = std::path::Path::new(env!("CARGO_BIN_EXE_moly"));
+        let mut command = if args.first() == Some(&"--edit") && cfg!(target_os = "linux") {
+            let executable = directory.path().join("moly");
+            std::fs::copy(cli, &executable)?;
+            tokio::process::Command::new(executable)
+        } else {
+            tokio::process::Command::new(cli)
+        };
         command
             .args(args)
             .env_clear()
@@ -86,6 +95,43 @@ async fn discovery_is_a_lazy_standalone_option_only() -> Result<(), TestError> {
         &["--connect", "ignored", "--discover"],
     ] {
         assert_eq!(script(args, b"").await?.status.code(), Some(2));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn invalid_edit_selection_fails_before_spawning() -> Result<(), TestError> {
+    let output = script(&["--edit", "missing-private-sentinel"], b"hello\n/quit\n").await?;
+    assert_eq!(output.status.code(), Some(1));
+    let diagnostic = String::from_utf8(output.stderr)?;
+    assert!(diagnostic.contains("could not select the file"));
+    assert!(!diagnostic.contains("Spawned") && !diagnostic.contains("missing-private-sentinel"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn edit_is_lazy_and_does_not_echo_the_selection() -> Result<(), TestError> {
+    let path = "missing-private-sentinel";
+    let input: &[u8] = if cfg!(target_os = "linux") {
+        b"/help\n/new\n/quit\n"
+    } else {
+        b""
+    };
+    let output = script(&["--edit", path], input).await?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(!stdout.contains(path) && !stderr.contains(path));
+    if cfg!(target_os = "linux") {
+        assert!(output.status.success());
+        assert!(stdout.contains("--edit <relative-path>"));
+        assert_eq!(stdout.matches("moly> ").count(), 3);
+        assert!(stderr.contains("without prompting") && stderr.contains("cancellation"));
+        assert!(!stderr.contains("Server") && !stderr.contains("error:"));
+    } else {
+        assert_eq!(output.status.code(), Some(2));
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("only on Linux"));
     }
     Ok(())
 }

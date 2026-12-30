@@ -14,6 +14,14 @@ enum Error {
     Client(#[from] moly_client::Error),
     #[error(transparent)]
     Provider(#[from] moly_provider_client::protocol::ProtocolError),
+    #[error("could not select the file for --edit: {0}")]
+    Workspace(#[from] moly_client::FileWorkspaceError),
+    #[error("could not update guarded file tools; closing the connection")]
+    GuardedTools(#[source] moly_client::Error),
+    #[error("cannot verify that the selected file is distinct from the Provider executable")]
+    EditProvider,
+    #[error("file session change interrupted; closing the connection")]
+    EditInterrupted,
     #[error("Agent Server request timed out; outcome is unknown; no automatic retry")]
     Timeout(#[from] tokio::time::error::Elapsed),
     #[error("could not start moly-server; build/install both binaries or use --connect")]
@@ -38,9 +46,32 @@ enum Error {
     Disconnected,
 }
 
-enum ServerTarget {
-    Spawn { discover: bool },
-    Connect(String),
+struct ServerTarget {
+    endpoint: Option<String>,
+    profile: ServerProfile,
+}
+
+enum ServerProfile {
+    Default,
+    Discover,
+    Edit(String),
+}
+
+impl ServerProfile {
+    fn edit_path(&self) -> Option<&str> {
+        match self {
+            Self::Edit(path) => Some(path),
+            Self::Default | Self::Discover => None,
+        }
+    }
+
+    fn server_args(&self) -> &'static [&'static str] {
+        match self {
+            Self::Default => &[],
+            Self::Discover => &["--discover"],
+            Self::Edit(_) => &["--tools", "none"],
+        }
+    }
 }
 
 enum Mode {
@@ -48,23 +79,47 @@ enum Mode {
     Direct,
 }
 
-const USAGE: &str = "usage: moly [--connect <local endpoint> | --discover | --direct]";
+const USAGE: &str =
+    "usage: moly [--connect <local endpoint> | --discover | --direct | --edit <relative-path>]";
+const UNSUPPORTED_EDIT: &str = "--edit is supported only on Linux";
+
+fn parse_args(args: &[String]) -> Result<Option<Mode>, &'static str> {
+    let (endpoint, profile) = match args {
+        [] => (None, ServerProfile::Default),
+        [flag] if flag == "--discover" => (None, ServerProfile::Discover),
+        [flag] if flag == "--direct" => return Ok(Some(Mode::Direct)),
+        [flag, endpoint] if flag == "--connect" => (Some(endpoint.clone()), ServerProfile::Default),
+        [flag, path]
+            if flag == "--edit"
+                && !path.is_empty()
+                && !path.starts_with('-')
+                && std::path::Path::new(path).is_relative() =>
+        {
+            if !cfg!(target_os = "linux") {
+                return Err(UNSUPPORTED_EDIT);
+            }
+            (None, ServerProfile::Edit(path.clone()))
+        }
+        [flag] if matches!(flag.as_str(), "--help" | "-h") => return Ok(None),
+        _ => return Err(USAGE),
+    };
+    Ok(Some(Mode::Server(ServerTarget { endpoint, profile })))
+}
 
 fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    let mode = match args.as_slice() {
-        [] => Mode::Server(ServerTarget::Spawn { discover: false }),
-        [flag] if flag == "--discover" => Mode::Server(ServerTarget::Spawn { discover: true }),
-        [flag] if flag == "--direct" => Mode::Direct,
-        [flag, endpoint] if flag == "--connect" => {
-            Mode::Server(ServerTarget::Connect(endpoint.clone()))
-        }
-        [flag] if matches!(flag.as_str(), "--help" | "-h") => {
+    // Do not let a non-Unicode path panic and print the offending argument.
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect::<Result<Vec<_>, _>>();
+    let mode = match args.as_deref().map_err(|_| USAGE).and_then(parse_args) {
+        Ok(Some(mode)) => mode,
+        Ok(None) => {
             println!("{USAGE}\n\n{}", repl::HELP);
             return ExitCode::SUCCESS;
         }
-        _ => {
-            eprintln!("{USAGE}\nTry --help for REPL commands.");
+        Err(message) => {
+            eprintln!("{message}\nTry --help for REPL commands.");
             return ExitCode::from(2);
         }
     };
@@ -78,6 +133,15 @@ fn main() -> ExitCode {
 }
 
 fn start(mode: Mode) -> Result<(), Error> {
+    if let Mode::Server(target) = &mode
+        && target.profile.edit_path().is_some()
+    {
+        eprintln!(
+            "Warning: --edit can expose the file path and contents to the model. \
+             The file may change without prompting, even after cancellation. \
+             Stop other writers and keep a backup."
+        );
+    }
     let Some(first) = repl::first_message()? else {
         return Ok(());
     };
@@ -90,8 +154,79 @@ fn start(mode: Mode) -> Result<(), Error> {
         .build()?
         .block_on(async move {
             match mode {
-                Mode::Server(endpoint) => repl::run(endpoint, first).await,
+                Mode::Server(target) => repl::run(target, first).await,
                 Mode::Direct => direct::run(first).await,
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Option<Mode>, &'static str> {
+        parse_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn edit_requires_one_relative_path_and_no_other_mode() {
+        for args in [
+            &["--edit"][..],
+            &["--edit", ""],
+            &["--edit", "--edit"],
+            &["--edit", "--direct"],
+            &["--edit", "--discover"],
+            &["--edit", "--connect"],
+            &["--edit", "a", "b"],
+            &["--edit", "a", "--edit", "b"],
+            &["--edit", "a", "--discover"],
+            &["--discover", "--edit", "a"],
+            &["--edit", "a", "--direct"],
+            &["--direct", "--edit", "a"],
+            &["--edit", "a", "--connect", "s"],
+            &["--connect", "s", "--edit", "a"],
+        ] {
+            assert!(matches!(parse(args), Err(USAGE)), "{args:?}");
+        }
+        #[cfg(unix)]
+        assert!(matches!(parse(&["--edit", "/absolute"]), Err(USAGE)));
+    }
+
+    #[test]
+    fn other_modes_never_select_a_file() {
+        for (args, endpoint, options) in [
+            (&[][..], None, &[][..]),
+            (&["--discover"], None, &["--discover"]),
+            (&["--connect", "address"], Some("address"), &[]),
+            (&["--connect", "--edit"], Some("--edit"), &[]),
+        ] {
+            let Ok(Some(Mode::Server(target))) = parse(args) else {
+                panic!("expected server mode");
+            };
+            assert_eq!(target.endpoint.as_deref(), endpoint);
+            assert_eq!(target.profile.server_args(), options);
+            assert_eq!(target.profile.edit_path(), None);
+        }
+        assert!(matches!(parse(&["--direct"]), Ok(Some(Mode::Direct))));
+        assert!(matches!(parse(&["--help"]), Ok(None)));
+    }
+
+    #[test]
+    fn editing_is_linux_only_and_never_passes_the_selection_to_the_server() {
+        let path = "folder/ draft λ ";
+        let mode = parse(&["--edit", path]);
+        if cfg!(target_os = "linux") {
+            let Ok(Some(Mode::Server(ServerTarget {
+                endpoint: None,
+                profile,
+            }))) = mode
+            else {
+                panic!("editing requires a fresh server");
+            };
+            assert_eq!(profile.server_args(), ["--tools", "none"]);
+            assert_eq!(profile.edit_path(), Some(path));
+        } else {
+            assert!(matches!(mode, Err(UNSUPPORTED_EDIT)));
+        }
+    }
 }

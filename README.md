@@ -33,7 +33,8 @@ terminology aliases Agent Server.
   a local `read_file` tool. Opt in to [bounded discovery](#bounded-workspace-discovery) with `--discover`.
 - For SDK hosts: [guarded in-memory editing](crates/moly-client/README.md#in-memory-editing)
   or [selected-file editing on Linux](crates/moly-client/README.md#selected-file-editing)
-  for one existing document. No CLI editor or shell tool.
+  for one existing document. The CLI can [opt in with `--edit`](#editing-one-file).
+  No shell tool.
 - Independent [conversation history v1](docs/conversation-history.md) schema and
   pure JSONL snapshot validation; stable session IDs, branches, and opaque replay data.
 - No Session Store, runtime save/resume, Daemon, scheduler, or remote gateway yet.
@@ -256,6 +257,45 @@ Listings and search results may be incomplete. Git ignore rules are **not**
 enforced. Filenames as well as contents can reach the model; exclusions do not detect secrets
 or protect against concurrent filesystem changes. Use external isolation for
 untrusted workspaces.
+
+### Editing one file
+
+On **Linux**, in a trusted local workspace with no competing writers:
+
+```sh
+./target/debug/moly --edit src/lib.rs
+```
+
+This permits the model to **read and change that existing file without
+prompting**. Only select a file you can disclose to the model and have a
+way to restore. The relative path appears in the tool schemas. Review the
+actual diff before using the result. There is no automatic backup, shell,
+test execution, creation tool or multi-file editing. Omitting `--edit`
+does not grant this access.
+
+- Use one visible relative path, not an option, under the current directory.
+  No symlinks, hard links, hidden names or mount crossings. Use a regular
+  owner-writable UTF-8 file up to 64 KiB. See [selection requirements and
+  metadata limits](crates/moly-client/README.md#selected-file-editing).
+- Keep the Provider and all of its dependencies outside the editable
+  selection. The CLI rejects the configured Provider executable itself
+  (even through an alias), but cannot identify imported modules, startup
+  files or other consumers of your changes. Do not reconfigure the Server
+  while editing. Stop automatic build, reload and execution hooks.
+- Close other editors or ensure every writer uses the same exclusive parent
+  directory lock. An atomic replacement **can overwrite a concurrent save**
+  by a writer that ignores this lock. File owner, group and mode are
+  preserved; inode and timestamps change.
+- This exclusive mode starts a fresh [unmanaged Server](#startup-and-connections)
+  with `--tools none`. The CLI pins the file on the first model message
+  and registers only guarded `read_file` and `edit_file`. Trust all local
+  peers: another Client can start a run in an authorized session. Do not
+  combine with `--discover`, `--connect` or `--direct`.
+- `/new` retires the old grant, not an edit already in flight. A new
+  session uses the same selection, never a different file moved into its
+  place. Inspect external replacements before explicitly restarting.
+  **Cancellation, timeout and missing replies are not rollback.** Verify
+  disk state and rule out pending writes before repeating a request.
 
 ## REPL
 

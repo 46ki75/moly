@@ -322,6 +322,22 @@ or daemon discovery. Explicitly stop the process when finished; its printed PID 
 shutdown command on disconnect. Spawned Agent Servers use a separate process group
 so terminal Ctrl-C reaches the CLI's cancellation handler, not the Agent Server.
 
+### Selected-file CLI mode
+
+On Linux, `--edit <relative-path>` chooses the physical Client Executor
+instead of a Server-local tool profile. The CLI starts a fresh Server
+with `--tools none`. It pins the selection on the first model message,
+not on local commands or authentication. The CLI compares file identity
+against the configured Provider executable before registration and on
+subsequent model turns. This assumes trusted peers, stable configuration
+and no indirect execution of the file. Registration must be confirmed
+before starting a run. The CLI installs no approval hook. `/new` first
+retires the old registration with an empty guarded replacement, then
+unsubscribes. The next conversation reuses the selection, not the old
+executor ID. Selection, registration or retirement failure closes the
+connection instead of falling back. A Server interrupted during startup
+is not intentionally left unmanaged before readiness.
+
 ### Explicit direct mode
 
 `moly --direct` is opt-in and incompatible with `--connect`; there is no fallback

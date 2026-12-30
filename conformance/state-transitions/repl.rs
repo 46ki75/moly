@@ -12,6 +12,9 @@ use tokio::{
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
 };
 
+#[cfg(target_os = "linux")]
+#[path = "editing.rs"]
+mod editing;
 #[path = "interrupted.rs"]
 mod interrupted;
 
@@ -55,6 +58,10 @@ impl Cli {
         if let Some(root) = std::env::var_os("SystemRoot") {
             command.env("SystemRoot", root);
         }
+        Self::launch(&mut command)
+    }
+
+    fn launch(command: &mut Command) -> Result<Self, TestError> {
         let mut child = command.spawn()?;
         Ok(Self {
             stdin: child.stdin.take(),

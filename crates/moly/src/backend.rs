@@ -1,7 +1,7 @@
 //! CLI-owned connection, configuration, and unmanaged Agent Server startup policy.
-use crate::{Error, auth_state::AuthState};
+use crate::{Error, ServerProfile, auth_state::AuthState};
 use moly_client::{
-    Client, Events,
+    Client, Events, FileWorkspace, GuardedTool,
     protocol::{
         self, ConfigSnapshot, ResolvedConfig, SessionId,
         model::{ComponentCommand, ProviderConfig},
@@ -19,7 +19,7 @@ pub(crate) async fn rpc<T>(
 pub(crate) struct Backend {
     pub(crate) client: Client,
     pub(crate) events: Events,
-    session: Option<SessionId>,
+    session: Option<(SessionId, bool)>,
     endpoint: String,
     auth_state: Option<AuthState>,
 }
@@ -36,14 +36,25 @@ impl Backend {
         })
     }
 
-    pub(crate) async fn session(&mut self) -> Result<SessionId, Error> {
-        if let Some(session) = self.session {
+    pub(crate) async fn session(
+        &mut self,
+        workspace: Option<(&FileWorkspace, &str)>,
+    ) -> Result<SessionId, Error> {
+        if workspace.is_some() || self.session.is_none() {
+            let snapshot = self.ensure_config().await?;
+            if let Some((_, path)) = workspace {
+                check_provider(path, &snapshot).await?;
+            }
+        }
+        if let Some((session, _)) = self.session {
             return Ok(session);
         }
-        self.ensure_config().await?;
         let session = rpc(self.client.create_session()).await?;
         rpc(self.client.subscribe(session, 0)).await?;
-        self.session = Some(session);
+        if let Some((workspace, _)) = workspace {
+            self.set_file_tools(session, workspace.tools()).await?;
+        }
+        self.session = Some((session, workspace.is_some()));
         eprintln!(
             "Agent Server {} at {}; session {session}",
             self.client.server_id(),
@@ -159,13 +170,50 @@ impl Backend {
         Ok(())
     }
 
+    async fn set_file_tools(
+        &self,
+        session: SessionId,
+        tools: Vec<GuardedTool>,
+    ) -> Result<(), Error> {
+        match rpc(self.client.register_guarded_tools(session, tools)).await {
+            Ok(_) => Ok(()),
+            Err(Error::Client(error)) => Err(Error::GuardedTools(error)),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) async fn new_session(&mut self) -> Result<(), Error> {
-        if let Some(session) = self.session {
+        if let Some((session, has_file_tools)) = self.session {
+            if has_file_tools {
+                // Unsubscribing alone leaves callbacks callable.
+                self.set_file_tools(session, Vec::new()).await?;
+            }
             rpc(self.client.unsubscribe(session)).await?;
             self.session = None;
         }
         Ok(())
     }
+}
+
+// The next model step launches the configured program again. Even a
+// symlink to the selected file would turn an edit into code execution.
+// Provider configuration and all indirect dependencies must stay trusted.
+async fn check_provider(path: &str, snapshot: &ConfigSnapshot) -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let config = snapshot.config.as_ref().ok_or(Error::EditProvider)?;
+        let program = &config.provider.command.executable;
+        let (selected, provider) =
+            tokio::try_join!(tokio::fs::metadata(path), tokio::fs::metadata(program))
+                .map_err(|_| Error::EditProvider)?;
+        if (selected.dev(), selected.ino()) != (provider.dev(), provider.ino()) {
+            return Ok(());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (path, snapshot);
+    Err(Error::EditProvider)
 }
 
 impl Drop for Backend {
@@ -350,24 +398,57 @@ fn provider_options(
     Ok(options)
 }
 
-pub(crate) async fn spawn_server(discover: bool) -> Result<String, Error> {
+// Ownership transfers only after readiness. A canceled edit-mode setup
+// must not abandon an unreported process in a separate process group.
+struct StartingServer {
+    child: tokio::process::Child,
+    pending_endpoint: Option<String>,
+}
+
+impl Drop for StartingServer {
+    fn drop(&mut self) {
+        if let Some(_endpoint) = &self.pending_endpoint {
+            let _ = self.child.start_kill();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                let path = std::path::Path::new(_endpoint);
+                if path
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.file_type().is_socket())
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+                if let Some(directory) = path.parent() {
+                    let _ = std::fs::remove_dir(directory);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn spawn_server(profile: &ServerProfile) -> Result<String, Error> {
     let identity = protocol::ConnectionId::new();
     #[cfg(unix)]
     let endpoint = {
         use std::os::unix::fs::DirBuilderExt;
         let directory = std::env::temp_dir().join(format!("moly-{identity}"));
+        let path = directory
+            .join("server.sock")
+            .into_os_string()
+            .into_string()
+            .map_err(|_| Error::InvalidEnvironment("temporary directory"))?;
         std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
-        directory.join("server.sock").to_string_lossy().into_owned()
+        path
     };
     #[cfg(windows)]
     let endpoint = format!("moly-{identity}");
     let binary = std::env::current_exe()?
         .with_file_name(format!("moly-server{}", std::env::consts::EXE_SUFFIX));
     let mut command = tokio::process::Command::new(binary);
-    command.args(["--endpoint", &endpoint]);
-    if discover {
-        command.arg("--discover");
-    }
+    command
+        .args(["--endpoint", &endpoint])
+        .args(profile.server_args());
     command
         // The unmanaged Server outlives this CLI. Supply keys only by secret.put.
         .env_remove("MOLY_API_KEY")
@@ -382,28 +463,36 @@ pub(crate) async fn spawn_server(discover: bool) -> Result<String, Error> {
     // https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags
     #[cfg(windows)]
     command.creation_flags(0x0000_0200);
-    let mut child = command.spawn().map_err(|error| {
+    let child = command.spawn().map_err(|error| {
         #[cfg(unix)]
         if let Some(directory) = std::path::Path::new(&endpoint).parent() {
             let _ = std::fs::remove_dir(directory);
         }
         Error::Spawn(error)
     })?;
-    let output = child.stdout.take().expect("stdout was configured as piped");
+    let mut server = StartingServer {
+        child,
+        pending_endpoint: Some(endpoint),
+    };
+    let output = server
+        .child
+        .stdout
+        .take()
+        .expect("stdout was configured as piped");
     let mut reader = tokio::io::BufReader::new(output).lines();
     let ready = tokio::time::timeout(Duration::from_secs(10), reader.next_line()).await;
     let valid = matches!(&ready, Ok(Ok(Some(line))) if serde_json::from_str::<serde_json::Value>(line).ok()
         .is_some_and(|value| value.get("ready") == Some(&serde_json::Value::Bool(true))));
     if !valid {
-        child.kill().await?;
+        server.child.kill().await?;
         return Err(Error::Readiness);
     }
     // Diagnostic only: protocol identity/discovery never relies on this PID.
-    if let Some(pid) = child.id() {
+    if let Some(pid) = server.child.id() {
         eprintln!("Spawned unmanaged Agent Server pid={pid}");
     }
     // Explicitly unmanaged: closing the CLI does not terminate the Server.
-    Ok(endpoint)
+    server.pending_endpoint.take().ok_or(Error::Readiness)
 }
 
 #[cfg(test)]
