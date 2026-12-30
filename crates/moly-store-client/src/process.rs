@@ -537,8 +537,10 @@ mod tests {
             let mut peer = python(
                 r#"
 import sys
+sys.stdout.reconfigure(newline="\r\n")  # Exercise Windows text mode everywhere.
 sys.stdin.buffer.readline()
-print('{"version":1,"type":"response","id":3,"result":{"sessions":[],"next_after":null}}', flush=True)
+sys.stdout.buffer.write(b'{"version":1,"type":"response","id":3,"result":{"sessions":[],"next_after":null}}\n')
+sys.stdout.buffer.flush()
 sys.stdin.buffer.read()
 "#,
             )?;
