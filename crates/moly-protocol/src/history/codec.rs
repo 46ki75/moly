@@ -69,6 +69,20 @@ where
 }
 
 pub(super) fn decode(input: &str) -> Result<ConversationHistory, HistoryError> {
+    let (header, entries, selection) = decode_snapshot(input, FORMAT_VERSION)?;
+    let history = ConversationHistory {
+        header,
+        entries,
+        selection,
+    };
+    history.validate()?;
+    Ok(history)
+}
+
+pub(super) fn decode_snapshot<E: DeserializeOwned>(
+    input: &str,
+    version: u16,
+) -> Result<(SessionHeader, Vec<E>, Selection), HistoryError> {
     if input.len() > MAX_SNAPSHOT_BYTES {
         return Err(HistoryError::LimitExceeded);
     }
@@ -79,30 +93,32 @@ pub(super) fn decode(input: &str) -> Result<ConversationHistory, HistoryError> {
     let mut entries = Vec::new();
     let mut selection = None;
     for line in input.split_terminator('\n') {
-        match decode_record(line)? {
-            HistoryRecord::Session(value) if header.is_none() => header = Some(value),
-            HistoryRecord::Entry(value) if header.is_some() && selection.is_none() => {
+        match decode_line(line, version)? {
+            Record::Session(value) if header.is_none() => header = Some(value),
+            Record::Entry(value) if header.is_some() && selection.is_none() => {
                 if entries.len() == MAX_ENTRIES {
                     return Err(HistoryError::LimitExceeded);
                 }
                 entries.push(value);
             }
-            HistoryRecord::Selection(value) if header.is_some() && selection.is_none() => {
+            Record::Selection(value) if header.is_some() && selection.is_none() => {
                 selection = Some(value);
             }
             _ => return Err(HistoryError::IncompleteSnapshot),
         }
     }
-    let history = ConversationHistory {
-        header: header.ok_or(HistoryError::IncompleteSnapshot)?,
+    Ok((
+        header.ok_or(HistoryError::IncompleteSnapshot)?,
         entries,
-        selection: selection.ok_or(HistoryError::IncompleteSnapshot)?,
-    };
-    history.validate()?;
-    Ok(history)
+        selection.ok_or(HistoryError::IncompleteSnapshot)?,
+    ))
 }
 
 pub(crate) fn decode_record(line: &str) -> Result<HistoryRecord, HistoryError> {
+    decode_line(line, FORMAT_VERSION)
+}
+
+fn decode_line<T: DeserializeOwned>(line: &str, expected: u16) -> Result<T, HistoryError> {
     if line.len() > MAX_RECORD_BYTES {
         return Err(HistoryError::LimitExceeded);
     }
@@ -119,7 +135,7 @@ pub(crate) fn decode_record(line: &str) -> Result<HistoryRecord, HistoryError> {
     }
     if kind == "session"
         && let Some(version) = value.get("format_version").and_then(Value::as_u64)
-        && version != u64::from(FORMAT_VERSION)
+        && version != u64::from(expected)
     {
         return Err(HistoryError::UnsupportedVersion);
     }
@@ -171,13 +187,26 @@ pub(crate) fn check_integer_tokens(line: &str) -> Result<(), HistoryError> {
     Ok(())
 }
 
-// Borrow records during encoding so a large opaque Provider value is never cloned.
-#[derive(Serialize)]
+// Only the entry payload differs. Decode owned records and encode borrowed
+// records so validation never clones large opaque Provider data.
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum RecordRef<'a> {
-    Session(&'a SessionHeader),
-    Entry(&'a HistoryEntry),
-    Selection(&'a Selection),
+enum Record<H, E, S> {
+    Session(H),
+    Entry(E),
+    Selection(S),
+}
+
+type RecordRef<'a, E> = Record<&'a SessionHeader, &'a E, &'a Selection>;
+
+fn records<'a, E: 'a>(
+    header: &'a SessionHeader,
+    entries: impl IntoIterator<Item = &'a E>,
+    selection: &'a Selection,
+) -> impl Iterator<Item = RecordRef<'a, E>> {
+    std::iter::once(Record::Session(header))
+        .chain(entries.into_iter().map(Record::Entry))
+        .chain(std::iter::once(Record::Selection(selection)))
 }
 
 struct RecordSize(usize);
@@ -194,23 +223,24 @@ impl io::Write for RecordSize {
     }
 }
 
-fn record_size(record: RecordRef<'_>) -> Result<usize, HistoryError> {
+pub(super) fn compact_size(record: &impl Serialize) -> Result<usize, HistoryError> {
     let mut size = RecordSize(0);
-    serde_json::to_writer(&mut size, &record).map_err(|_| HistoryError::LimitExceeded)?;
+    serde_json::to_writer(&mut size, record).map_err(|_| HistoryError::LimitExceeded)?;
     Ok(size.0)
 }
 
 pub(crate) fn entry_size(entry: &HistoryEntry) -> Result<usize, HistoryError> {
-    record_size(RecordRef::Entry(entry))
+    compact_size(&RecordRef::Entry(entry))
 }
 
-pub(super) fn check_sizes(history: &ConversationHistory) -> Result<(), HistoryError> {
+pub(super) fn check_sizes<E: Serialize>(
+    header: &SessionHeader,
+    entries: &[E],
+    selection: &Selection,
+) -> Result<(), HistoryError> {
     let mut total = 0usize;
-    for record in std::iter::once(RecordRef::Session(&history.header))
-        .chain(history.entries.iter().map(RecordRef::Entry))
-        .chain(std::iter::once(RecordRef::Selection(&history.selection)))
-    {
-        total = total.saturating_add(record_size(record)? + 1);
+    for record in records(header, entries, selection) {
+        total = total.saturating_add(compact_size(&record)? + 1);
         if total > MAX_SNAPSHOT_BYTES {
             return Err(HistoryError::LimitExceeded);
         }
@@ -222,11 +252,16 @@ pub(super) fn encode(history: &ConversationHistory) -> Result<String, HistoryErr
     history.validate()?;
     let mut entries: Vec<_> = history.entries.iter().collect();
     entries.sort_unstable_by_key(|entry| entry.sequence);
+    encode_sorted(&history.header, entries, &history.selection)
+}
+
+pub(super) fn encode_sorted<E: Serialize>(
+    header: &SessionHeader,
+    entries: Vec<&E>,
+    selection: &Selection,
+) -> Result<String, HistoryError> {
     let mut output = String::new();
-    for record in std::iter::once(RecordRef::Session(&history.header))
-        .chain(entries.into_iter().map(RecordRef::Entry))
-        .chain(std::iter::once(RecordRef::Selection(&history.selection)))
-    {
+    for record in records(header, entries, selection) {
         let line = serde_json::to_string(&record).map_err(|_| HistoryError::InvalidRecord)?;
         output.push_str(&line);
         output.push('\n');

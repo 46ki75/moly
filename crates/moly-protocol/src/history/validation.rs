@@ -28,22 +28,42 @@ pub(crate) fn value_depth(value: &Value) -> Result<(), HistoryError> {
     Ok(())
 }
 
+pub(super) fn assistant(
+    text: &Option<String>,
+    tool_calls: &[ToolCall],
+    metadata: &Option<ProviderData>,
+    attribution: &Option<Attribution>,
+) -> Result<(), HistoryError> {
+    for call in tool_calls {
+        value_depth(&call.arguments)?;
+    }
+    if let Some(metadata) = metadata {
+        value_depth(&metadata.value)?;
+    }
+
+    let mut ids = BTreeSet::new();
+    if (text.is_some() || !tool_calls.is_empty())
+        && tool_calls.iter().all(|call| {
+            nonblank(&call.id)
+                && nonblank(&call.name)
+                && call.arguments.is_object()
+                && ids.insert(&call.id)
+        })
+        && provider_data(metadata)
+        && attribution.as_ref().is_none_or(|value| {
+            nonblank(&value.provider) && nonblank(&value.binding) && nonblank(&value.model)
+        })
+    {
+        Ok(())
+    } else {
+        Err(HistoryError::InvalidData)
+    }
+}
+
 pub(crate) fn data(entry: &HistoryEntry) -> Result<(), HistoryError> {
     // Check caller-constructed values before serialization: Serde's encoder has
     // no recursion limit, and successful exports must remain decodable.
     match &entry.data {
-        EntryData::Assistant {
-            tool_calls,
-            metadata,
-            ..
-        } => {
-            for call in tool_calls {
-                value_depth(&call.arguments)?;
-            }
-            if let Some(metadata) = metadata {
-                value_depth(&metadata.value)?;
-            }
-        }
         EntryData::ToolResult { output, .. } => value_depth(output)?,
         EntryData::Tools { tools } => {
             for tool in tools {
@@ -65,18 +85,7 @@ pub(crate) fn data(entry: &HistoryEntry) -> Result<(), HistoryError> {
             metadata,
             attribution,
         } => {
-            let mut ids = BTreeSet::new();
-            (text.is_some() || !tool_calls.is_empty())
-                && tool_calls.iter().all(|call| {
-                    nonblank(&call.id)
-                        && nonblank(&call.name)
-                        && call.arguments.is_object()
-                        && ids.insert(&call.id)
-                })
-                && provider_data(metadata)
-                && attribution.as_ref().is_none_or(|value| {
-                    nonblank(&value.provider) && nonblank(&value.binding) && nonblank(&value.model)
-                })
+            return assistant(text, tool_calls, metadata, attribution);
         }
         EntryData::ToolResult {
             assistant_id,
@@ -100,22 +109,32 @@ pub(crate) fn data(entry: &HistoryEntry) -> Result<(), HistoryError> {
     }
 }
 
-pub(super) fn validate(history: &ConversationHistory) -> Result<Index<'_>, HistoryError> {
-    if history.header.format_version != FORMAT_VERSION {
+pub(super) fn check_header(
+    header: &SessionHeader,
+    version: u16,
+    count: usize,
+) -> Result<(), HistoryError> {
+    if header.format_version != version {
         return Err(HistoryError::UnsupportedVersion);
     }
-    if history.entries.len() > MAX_ENTRIES {
+    if count > MAX_ENTRIES {
         return Err(HistoryError::LimitExceeded);
     }
-    if history.header.session_id.0.is_nil()
-        || history.header.forked_from.as_ref().is_some_and(|origin| {
+    if header.session_id.0.is_nil()
+        || header.forked_from.as_ref().is_some_and(|origin| {
             origin.session_id.0.is_nil()
-                || origin.session_id == history.header.session_id
+                || origin.session_id == header.session_id
                 || origin.entry_id.is_some_and(|id| id.0.is_nil())
         })
     {
         return Err(HistoryError::InvalidIdentity);
     }
+
+    Ok(())
+}
+
+pub(super) fn validate(history: &ConversationHistory) -> Result<Index<'_>, HistoryError> {
+    check_header(&history.header, FORMAT_VERSION, history.entries.len())?;
     let mut entries = BTreeMap::new();
     let mut sequences = BTreeSet::new();
     let mut children: BTreeMap<Option<EntryId>, Vec<EntryId>> = BTreeMap::new();
@@ -227,7 +246,7 @@ pub(super) fn validate(history: &ConversationHistory) -> Result<Index<'_>, Histo
             return Err(HistoryError::InvalidReference);
         }
     }
-    codec::check_sizes(history)?;
+    codec::check_sizes(&history.header, &history.entries, &history.selection)?;
     Ok(index)
 }
 

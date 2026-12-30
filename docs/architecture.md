@@ -20,7 +20,11 @@ versioned data contract in `moly-protocol::history`, not MPP or an Agent Server
 runtime checkpoint. Pure JSONL codecs/validation preserve session IDs, typed entry
 ancestry, selected heads, and opaque Provider replay/continuation data. They do not
 activate sessions, reconstruct model context, persist credentials, or execute work.
-There is still no runtime save/resume or direct-mode persistence.
+[History v2](conversation-history-v2.md) adds a separate full-tree validator
+in `moly-protocol::history::v2`. It checks run order, bounded admission and
+attempt correlation across branches. Inspection reports unfinished runs and
+unacknowledged dispatches independently of the selected path. Neither version
+implements runtime save/resume or direct-mode persistence.
 
 The experimental [Moly Session Store Protocol (MSSP) v1](session-store-protocol.md)
 defines a separate boundary. `moly-protocol::store` checks individual payloads
@@ -39,7 +43,7 @@ These are history limits, independent of MPP framing and Agent Server event repl
 
 | Crate | Responsibility | Surface / stability | Allowed project dependencies |
 | --- | --- | --- | --- |
-| `moly-protocol` | IDs, Component payloads, history DTOs and pure validation | Envelope v1, Agent Server v3, MPP v2, MSSP v1, history v1 (independent) | None |
+| `moly-protocol` | IDs, Component payloads, history DTOs and pure validation | Envelope v1, Agent Server v3, MPP v2, MSSP v1, history v1/v2 (independent) | None |
 | `moly` | CLI executable; lazy backend selection, config resolution, UI, local direct context | Product / experimental, unpublished | `moly-client`, `moly-provider-client` |
 | `moly-client` | Agent Client SDK; public headless Agent Server API, private transport and callback dispatcher | SDK / experimental, unpublished | `moly-protocol` only |
 | `moly-provider-client` | Common MPP host SDK; explicit Provider child supervision and private STDIO transport | SDK / experimental, unpublished | `moly-protocol` only |

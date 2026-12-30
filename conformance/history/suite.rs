@@ -8,6 +8,12 @@ mod codec;
 mod golden;
 #[path = "journal.rs"]
 mod journal;
+#[path = "run_codec.rs"]
+mod run_codec;
+#[path = "run_schema.rs"]
+mod run_schema;
+#[path = "runs.rs"]
+mod runs;
 #[path = "schema.rs"]
 mod schema;
 #[path = "semantics.rs"]
