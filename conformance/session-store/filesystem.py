@@ -29,6 +29,21 @@ JOURNAL = SESSION["session_id"] + ".jsonl"
 TIMEOUT = 10
 
 
+def creation(session, version):
+    header = json.dumps(dict(json.loads(HEADER), format_version=version, **session))
+    return dict(CREATE, header=header, **session)
+
+
+def entry(sequence, identity, parent, kind, **fields):
+    return json.dumps(dict(type="entry", id=identity, parent_id=parent, sequence=sequence,
+                           timestamp_ms=0, data=dict(kind=kind, **fields)))
+
+
+V2_SESSION = dict(session_id=str(UUID(int=10)))
+V2_CREATE = creation(V2_SESSION, 2)
+START = entry(1, HEAD, None, "start", text="fixture")
+
+
 def deadline(signum, frame):
     raise TimeoutError
 
@@ -74,7 +89,7 @@ class Peer:
 
     def write(self, method, params):
         revision = params.get("revision", "0")
-        receipt = dict(**SESSION, operation_id=params["operation_id"],
+        receipt = dict(session_id=params["session_id"], operation_id=params["operation_id"],
                        revision=revision, durable_through=revision)
         assert self.call(method, params) == receipt
 
@@ -98,14 +113,14 @@ def summary(revision):
 
 
 @contextmanager
-def store(root, namespace="fixture", *, umask=-1):
+def store(root, namespace="fixture", *, umask=-1, history_version=1):
     child = subprocess.Popen([sys.argv[1], "--jsonl"], env={}, cwd=root, umask=umask,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL)
     with child.stdin, child.stdout:
         try:
             peer = Peer(child)
-            versions = dict(protocol_version=1, history_version=1)
+            versions = dict(protocol_version=1, history_version=history_version)
             assert peer.call("initialize", versions) == dict(role="session_store", **versions)
             config = dict(namespace=namespace, options=dict(root=str(root)), credential=None)
             binding = dict(namespace=namespace, durability="process_crash")
@@ -146,6 +161,45 @@ def contention(root):
         # Closing stdin without release must also relinquish ownership.
         assert first.acquire("2") not in (claim, fresh)
         first.call("release", dict(**SESSION, claim=fresh), "stale_owner")
+
+
+def mixed_versions(root):
+    directory = root / "fixture"
+    with store(root) as v1, store(root, history_version=2) as v2:
+        v1.write("create", CREATE)
+        v2.write("create", V2_CREATE)
+        first = v1.acquire("0")
+        second = v2.call("acquire", V2_SESSION)["claim"]
+        v1.write("commit", dict(APPEND, claim=first))
+        v2.write("commit", dict(APPEND, claim=second, entries=[START], **V2_SESSION))
+        before = {path: path.read_bytes() for path in directory.iterdir()}
+
+        for foreign, version, session, claim in [
+            (v2, 2, SESSION, first), (v1, 1, V2_SESSION, second),
+        ]:
+            collision = creation(session, version)
+            foreign.call("create", collision, "unsupported")
+            foreign.call("create", dict(collision, operation_id=str(UUID(int=6))), "unsupported")
+            foreign.call("list", dict(LIST, limit=2), "unsupported")
+            foreign.call("inspect", session, "unsupported")
+            foreign.call("read", dict(READ, **session), "unsupported")
+            foreign.call("acquire", session, "unsupported")
+            foreign.call("commit", dict(REWIND, claim=claim, **session), "stale_owner")
+            foreign.call("release", dict(**session, claim=claim), "stale_owner")
+
+        # Failed discovery must preserve both the channel's claim and the OS lock.
+        for owner, version, session, claim, foreign in [
+            (v1, 1, SESSION, first, v2), (v2, 2, V2_SESSION, second, v1),
+        ]:
+            with store(root, history_version=version) as contender:
+                contender.call("acquire", session, "in_use")
+                released = owner.call("release", dict(**session, claim=claim))
+                assert released == dict(**session, released=True)
+                foreign.call("acquire", session, "unsupported")
+                acquired = contender.call("acquire", session)
+                assert acquired["header"] == creation(session, version)["header"]
+                assert acquired["claim"] != claim
+    assert {path: path.read_bytes() for path in directory.iterdir()} == before
 
 
 def inherited_umask(root):
@@ -235,6 +289,79 @@ def recovery(root):
     assert journal.read_bytes() == before
 
 
+def v2_recovery(root):
+    journal = root / "fixture" / (V2_SESSION["session_id"] + ".jsonl")
+    assistant, admit, dispatch, ack, end, branch = (str(UUID(int=n)) for n in range(11, 17))
+    call = dict(id="call", name="echo", arguments={})
+    pending = [
+        START,
+        entry(2, assistant, HEAD, "assistant", text=None, tool_calls=[call]),
+        entry(3, admit, assistant, "admit", assistant_id=assistant, max_output_bytes=[4]),
+        entry(4, dispatch, admit, "dispatch", assistant_id=assistant, call_index=0),
+    ]
+
+    def change(base, revision, head, entries):
+        return dict(**V2_SESSION, operation_id=str(UUID(int=100 + revision)),
+                    base_revision=str(base), revision=str(revision), head=head, entries=entries)
+
+    def acquire(peer, revision, head, entries):
+        result = peer.call("acquire", V2_SESSION)
+        view = dict(**V2_SESSION, revision=revision, head=head, count=len(entries))
+        assert result["header"] == V2_CREATE["header"]
+        assert result["summary"] == dict(**view, availability="in_use")
+        page = peer.call("read", dict(**V2_SESSION, revision=revision, offset=0, limit=8))
+        assert page == dict(**view, offset=0, entries=entries, next_offset=None)
+        return result["claim"]
+
+    intent = change(0, 4, dispatch, pending)
+    rewind = change(4, 5, None, [])
+    acknowledgment = entry(6, ack, dispatch, "acknowledge", dispatch_id=dispatch)
+    interrupted = entry(7, end, dispatch, "end", run_id=HEAD, disposition="interrupted")
+    acknowledge = change(5, 6, dispatch, [acknowledgment])
+    close = change(6, 7, end, [interrupted])
+    start = change(7, 8, branch, [entry(8, branch, None, "start", text="next")])
+    with store(root, history_version=2) as writer:
+        writer.write("create", V2_CREATE)
+        claim = acquire(writer, "0", None, [])
+        writer.call("commit", dict(intent, claim=claim), lose_reply=True)
+
+    before = journal.read_bytes()
+    with store(root, history_version=2) as successor:
+        fresh = acquire(successor, "4", dispatch, pending)
+        assert fresh != claim
+        successor.call("commit", dict(intent, claim=claim), "stale_owner")
+        successor.write("commit", dict(intent, claim=fresh))
+        changed = dict(intent, claim=fresh, entries=pending[:-1] + [pending[-1] + " "])
+        successor.call("commit", changed, "operation_conflict")
+        successor.call("commit", dict(start, base_revision="4", claim=fresh), "invalid_params")
+        assert journal.read_bytes() == before
+
+        # Selection is legal, but cannot hide the attempt or close the run.
+        successor.write("commit", dict(rewind, claim=fresh))
+        successor.call("commit", dict(start, base_revision="5", claim=fresh), "invalid_params")
+        successor.call("commit", dict(close, base_revision="5", claim=fresh), "invalid_params")
+        # Failure can close the run, but the unanswered attempt still blocks a new one.
+        failed = entry(7, end, dispatch, "end", run_id=HEAD, disposition="failed")
+        bypass = change(5, 8, branch, [failed] + start["entries"])
+        successor.call("commit", dict(bypass, claim=fresh), "invalid_params")
+        successor.write("commit", dict(acknowledge, claim=fresh))
+        successor.call("commit", dict(start, base_revision="6", claim=fresh), "invalid_params")
+        successor.write("commit", dict(close, claim=fresh))
+        successor.write("commit", dict(start, claim=fresh))
+
+    before = journal.read_bytes()
+    with store(root, history_version=2) as restarted:
+        changes = [intent, rewind, acknowledge, close, start]
+        entries = [record for change_set in changes for record in change_set["entries"]]
+        current = acquire(restarted, "8", branch, entries)
+        assert current not in (claim, fresh)
+        restarted.write("create", V2_CREATE)
+        for params in changes:
+            restarted.write("commit", dict(params, claim=current))
+        restarted.call("commit", dict(changed, claim=current), "operation_conflict")
+    assert journal.read_bytes() == before
+
+
 def corruption(root):
     # Splice two otherwise valid histories differing only in the first commit ID.
     for namespace, op in [("fixture", APPEND["operation_id"]), ("other", str(UUID(int=7)))]:
@@ -263,7 +390,8 @@ if __name__ == "__main__":
     if not __debug__ or len(sys.argv) != 3:
         raise SystemExit("Expected assertions, a Store executable and a test directory")
     signal.signal(signal.SIGALRM, deadline)
-    for case in (contention, inherited_umask, descriptor_pressure, isolation, recovery, corruption):
+    for case in (contention, inherited_umask, descriptor_pressure, isolation, recovery, corruption,
+                 mixed_versions, v2_recovery):
         try:
             with tempfile.TemporaryDirectory(dir=sys.argv[2]) as directory:
                 case(Path(directory))

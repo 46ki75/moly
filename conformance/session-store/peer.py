@@ -1,9 +1,10 @@
 """Disposable MSSP v1 peer for synthetic interoperability tests only.
 
-One channel, one volatile namespace. Check the fixture's record structure and
-links here; Rust owns full history v1 typed-content validation.
+One channel, one volatile namespace. Check v1 structural links and v2 run
+evidence, not every v1 typed field or the aggregate snapshot byte limit.
 """
 
+import copy
 import json
 import math
 import re
@@ -13,6 +14,7 @@ import uuid
 
 FRAME = 4 * 1024 * 1024
 PAGE = 1024 * 1024
+MAX_OUTPUT = PAGE - 512
 MAX_U64 = (1 << 64) - 1
 PARAMS = {
     "initialize": "protocol_version history_version",
@@ -24,6 +26,16 @@ PARAMS = {
     "store.release": "session_id claim",
     "store.read": "session_id revision offset limit",
     "store.commit": "session_id claim operation_id base_revision revision head entries",
+}
+V2_FIELDS = {
+    "start": "kind text",
+    "steer": "kind text",
+    "assistant": "kind text tool_calls metadata attribution",
+    "admit": "kind assistant_id max_output_bytes",
+    "dispatch": "kind assistant_id call_index",
+    "tool_result": "kind dispatch_id output",
+    "end": "kind run_id disposition",
+    "acknowledge": "kind dispatch_id",
 }
 
 
@@ -118,7 +130,7 @@ def record(text):
 
 def float_adjustment(value):
     # Both use shortest binary64 round trips, but Python pads one-digit
-    # exponents, and writes 1e-05 where the v1 codec writes 0.00001.
+    # exponents, and writes 1e-05 where the history codec writes 0.00001.
     if isinstance(value, float):
         mantissa, _, exponent = repr(value).partition("e")
         if exponent == "-05":
@@ -132,21 +144,22 @@ def float_adjustment(value):
     return 0
 
 
-def check_size(obj):
-    # The v1 projection writes missing optional fields as explicit nulls.
-    # Keep the original record string, not this size-check representation.
+def check_size(obj, limit=PAGE):
+    # Fill optional fields on decoded records only. Keep the original strings.
     try:
         encoded = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
-        require(len(encoded) + float_adjustment(obj) <= PAGE)
+        size = len(encoded) + float_adjustment(obj)
+        require(size <= limit)
+        return size
     except (UnicodeError, ValueError, RecursionError):
         raise Failure("invalid_params") from None
 
 
-def check_header(text, session_id):
+def check_header(text, session_id, history):
     header, _ = record(text)
     required = {"type", "format_version", "session_id", "created_at_ms", "scope"}
     require(required <= header.keys() <= required | {"name", "workspace", "forked_from"})
-    require(header["type"] == "session" and integer(header["format_version"], 1, 1))
+    require(header["type"] == "session" and integer(header["format_version"], history, history))
     require(header["session_id"] == session_id and header["scope"] == "full_tree")
     require(integer(header["created_at_ms"]))
     for key in ("name", "workspace"):
@@ -163,23 +176,14 @@ def check_header(text, session_id):
     check_size(header)
 
 
-def entry_links(entry, last, end):
-    require(entry.keys() == {"type", "id", "parent_id", "sequence", "timestamp_ms", "data"})
-    require(entry["type"] == "entry" and integer(entry["timestamp_ms"]))
-    require(integer(entry["sequence"], last + 1, end))
-    key, parent, data = entry["id"], entry["parent_id"], entry["data"]
-    identity(key)
-    if parent is not None:
-        identity(parent)
-    require(isinstance(data, dict) and data.get("kind") in (
+def v1_links(data):
+    require(data.get("kind") in (
         "user", "assistant", "tool_result", "system_prompt", "tools", "provider_state", "session_metadata",
     ))
 
     # Only retain links needed to resolve results on this branch, not payloads.
     calls, result = set(), None
     if data["kind"] == "assistant":
-        data.setdefault("metadata", None)
-        data.setdefault("attribution", None)
         require(isinstance(data.get("tool_calls"), list))
         for call in data["tool_calls"]:
             require(isinstance(call, dict) and isinstance(call.get("id"), str))
@@ -189,11 +193,76 @@ def entry_links(entry, last, end):
         assistant, call = data.get("assistant_id"), data.get("call_id")
         require(isinstance(assistant, str) and isinstance(call, str))
         result = (assistant, call)
-    check_size(entry)
-    return key, parent, calls, result
+    return calls, result
 
 
-def batch(params):
+def nonblank(value):
+    # Python counts four extra C0 separators as Unicode whitespace.
+    require(isinstance(value, str) and re.search(r"\S|[\x1c-\x1f]", value))
+
+
+def check_payload(value, depth=0):
+    require(depth <= 64)
+    if isinstance(value, (dict, list)):
+        children = value.values() if isinstance(value, dict) else value
+        for item in children:
+            check_payload(item, depth + 1)
+
+
+def check_assistant(data):
+    text, calls = data["text"], data["tool_calls"]
+    require(isinstance(calls, list) and len(calls) <= 32)
+    require(isinstance(text, str) or (text is None and calls))
+    ids = set()
+    for call in calls:
+        require(isinstance(call, dict) and call.keys() == {"id", "name", "arguments"})
+        nonblank(call["id"])
+        nonblank(call["name"])
+        require(call["id"] not in ids and isinstance(call["arguments"], dict))
+        ids.add(call["id"])
+        check_payload(call["arguments"])
+    metadata = data["metadata"]
+    if metadata is not None:
+        require(isinstance(metadata, dict) and metadata.keys() == {"format", "value"})
+        nonblank(metadata["format"])
+        check_payload(metadata["value"])
+    attribution = data["attribution"]
+    if attribution is not None:
+        require(isinstance(attribution, dict) and attribution.keys() == {"provider", "binding", "model"})
+        for value in attribution.values():
+            nonblank(value)
+
+
+def v2_fields(key, parent, data):
+    kind = data.get("kind")
+    require(isinstance(kind, str) and kind in V2_FIELDS)
+    require(data.keys() == set(V2_FIELDS[kind].split()))
+    require(key != parent and (kind == "start" or parent is not None))
+    if kind in ("start", "steer"):
+        text = data["text"]
+        require(isinstance(text, str) and 1 <= len(text.encode()) <= 65536)
+    elif kind == "assistant":
+        check_assistant(data)
+    elif kind == "admit":
+        bounds = data["max_output_bytes"]
+        require(data["assistant_id"] == parent and isinstance(bounds, list) and 1 <= len(bounds) <= 32)
+        require(all(integer(bound, 1, MAX_OUTPUT) for bound in bounds))
+    elif kind == "dispatch":
+        identity(data["assistant_id"])
+        require(data["assistant_id"] not in (key, parent) and integer(data["call_index"], 0, 31))
+    elif kind in ("tool_result", "acknowledge"):
+        require(data["dispatch_id"] == parent)
+        if kind == "tool_result":
+            check_payload(data["output"])
+            return check_size(data["output"], MAX_OUTPUT)
+    elif kind == "end":
+        identity(data["run_id"])
+        require(data["disposition"] in ("completed", "failed", "cancelled", "interrupted"))
+        require(data["run_id"] != key and (data["disposition"] != "completed" or data["run_id"] != parent))
+    return None
+
+
+def batch(params, history):
     last = revision(params["base_revision"])
     end = revision(params["revision"])
     require(end > last)
@@ -206,21 +275,100 @@ def batch(params):
         entry, length = record(text)
         size += length
         require(size <= PAGE)
-        key, parent, calls, result = entry_links(entry, last, end)
-        require(key not in links)
-        links[key] = (parent, calls, result)
+        require(entry.keys() == {"type", "id", "parent_id", "sequence", "timestamp_ms", "data"})
+        require(entry["type"] == "entry" and integer(entry["timestamp_ms"]))
+        require(integer(entry["sequence"], last + 1, end))
+        key, parent, data = entry["id"], entry["parent_id"], entry["data"]
+        identity(key)
+        if parent is not None:
+            identity(parent)
+        require(key not in links and isinstance(data, dict))
+        if data.get("kind") == "assistant":
+            data.setdefault("metadata", None)
+            data.setdefault("attribution", None)
+        if history == 2:
+            evidence = (data, v2_fields(key, parent, data))
+        else:
+            evidence = v1_links(data)
+        links[key] = (parent, evidence)
+        check_size(entry)
         last = entry["sequence"]
     return links
 
 
+class RunOrder:
+    """Session-wide v2 evidence in sequence order, independent of selection."""
+
+    def __init__(self):
+        self.run = self.tip = self.pending = None
+        self.phase = self.assistant = None
+        self.count = self.index = 0
+        self.bounds = ()
+
+    def advance(self, graph, key, parent, data, output_size):
+        kind = data["kind"]
+        if kind == "start":
+            require(self.run is None and self.pending is None)
+            require(parent is None or graph[parent] == "end")
+            self.run = self.tip = key
+            self.phase = "model"
+            return
+        if kind == "acknowledge":
+            # A leaf, not a result or a new tip, even after failed closure.
+            require(parent == self.pending)
+            self.pending = None
+            self.phase = "acknowledged"
+            return
+
+        require(self.run is not None and parent == self.tip)
+        if kind == "end":
+            require(data["run_id"] == self.run)
+            disposition = data["disposition"]
+            if disposition == "completed":
+                require(self.phase == "answer")
+            elif disposition == "interrupted":
+                require(self.pending is None)
+            else:
+                require(self.phase != "acknowledged")
+            # Failure and cancellation leave an unanswered attempt pending.
+            self.run = None
+            return
+        if kind == "assistant":
+            require(self.phase in ("model", "after_batch"))
+            self.assistant = key
+            self.count = len(data["tool_calls"])
+            self.phase = "proposed" if self.count else "answer"
+        elif kind == "admit":
+            require(self.phase == "proposed" and len(data["max_output_bytes"]) == self.count)
+            self.bounds = tuple(data["max_output_bytes"])
+            self.index = 0
+            self.phase = "ready"
+        elif kind == "dispatch":
+            require(self.phase == "ready" and data["assistant_id"] == self.assistant)
+            require(data["call_index"] == self.index)
+            self.pending = key
+            self.phase = "dispatched"
+        elif kind == "tool_result":
+            require(self.phase == "dispatched")
+            require(output_size <= self.bounds[self.index], "limit_exceeded")
+            self.pending = None
+            self.index += 1
+            self.phase = "after_batch" if self.index == self.count else "ready"
+        elif kind == "steer":
+            require(self.phase == "after_batch")
+            self.phase = "model"
+        self.tip = key
+
+
 class Session:
-    def __init__(self, session_id, header):
+    def __init__(self, session_id, header, history):
         self.session_id = session_id
         self.header = header
         self.revision = "0"
         self.head = self.claim = None
         self.entries = []
         self.graph = {}
+        self.runs = RunOrder() if history == 2 else None
         self.operations = {}
 
     def summary(self):
@@ -245,10 +393,18 @@ class Session:
     def commit(self, params, links):
         require(params["base_revision"] == self.revision, "revision_conflict")
         entries, head = params["entries"], params["head"]
-        require(len(self.entries) + len(entries) <= 100000)
+        require(len(self.entries) + len(entries) <= 100000, "limit_exceeded")
+        # Stage both indexes until every new entry and the selection pass.
         graph = self.graph.copy()
-        for key, (parent, calls, result) in links.items():
+        runs = copy.copy(self.runs)
+        for key, (parent, evidence) in links.items():
             require(key not in graph and (parent is None or parent in graph))
+            if runs is not None:
+                data, output_size = evidence
+                runs.advance(graph, key, parent, data, output_size)
+                graph[key] = data["kind"]
+                continue
+            calls, result = evidence
             if result is not None:
                 assistant, call = result
                 ancestor = parent
@@ -258,22 +414,24 @@ class Session:
                 require(ancestor == assistant and call in graph[assistant][1])
             graph[key] = (parent, calls, result)
         require(head is None or head in graph)
-        self.graph = graph
+        self.graph, self.runs = graph, runs
         self.entries.extend(entries)
         self.head, self.revision = head, params["revision"]
 
 
 class Store:
-    def __init__(self):
-        self.initialized = self.configured = False
+    def __init__(self, v1_only=False):
+        self.supported = (1,) if v1_only else (1, 2)
+        self.history = None
+        self.configured = False
         self.sessions = {}
 
     def request(self, method, params):
         require(method in PARAMS, "unknown_method")
         if method == "initialize":
-            require(not self.initialized, "already_initialized")
+            require(self.history is None, "already_initialized")
         else:
-            require(self.initialized, "not_initialized")
+            require(self.history is not None, "not_initialized")
             if method == "store.configure":
                 require(not self.configured, "already_configured")
             else:
@@ -281,8 +439,9 @@ class Store:
         require(params.keys() == set(PARAMS[method].split()))
         if method == "initialize":
             require(all(integer(v, 0, 65535) for v in params.values()))
-            require(all(v == 1 for v in params.values()), "incompatible_version")
-            self.initialized = True
+            require(params["protocol_version"] == 1 and params["history_version"] in self.supported,
+                    "incompatible_version")
+            self.history = params["history_version"]
             return dict(role="session_store", **params)
         if method == "store.configure":
             name = params["namespace"]
@@ -308,8 +467,8 @@ class Store:
             revision(params["revision"])
             require(integer(params["offset"], 0, 100000))
         if method == "store.create":
-            check_header(params["header"], sid)
-        links = batch(params) if method == "store.commit" else None
+            check_header(params["header"], sid, self.history)
+        links = batch(params, self.history) if method == "store.commit" else None
         session = self.sessions.get(sid)
         require(session is not None or method == "store.create", "not_found")
         if method == "store.acquire":
@@ -338,7 +497,7 @@ class Store:
             return receipt
         if method == "store.create":
             require(session is None, "already_exists")
-            session = Session(sid, params["header"])
+            session = Session(sid, params["header"], self.history)
             self.sessions[sid] = session
         else:
             session.commit(params, links)
@@ -348,7 +507,9 @@ class Store:
 
 
 def main():
-    store = Store()
+    if sys.argv[1:] not in ([], ["--v1-only"]):
+        raise SystemExit(2)
+    store = Store(v1_only="--v1-only" in sys.argv[1:])
     previous = 0
     while True:
         line = sys.stdin.buffer.readline(FRAME + 1)

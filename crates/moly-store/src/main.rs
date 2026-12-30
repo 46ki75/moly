@@ -1,6 +1,7 @@
 //! Bundled MSSP v1 Stores. Mode selection is explicit; no fallback.
 use moly_protocol::store::{
-    Code, Command, Durability, Error, MAX_FRAME_BYTES, Phase, Reply, Request, encode_error,
+    Code, Command, Durability, Error, HistoryVersion, MAX_FRAME_BYTES, Phase, Reply, Request,
+    encode_error,
 };
 use std::{
     env,
@@ -16,7 +17,7 @@ mod memory;
 mod tree;
 
 enum Backend {
-    Memory(memory::Memory),
+    Memory(Option<memory::Memory>),
     Jsonl {
         #[cfg(target_os = "linux")]
         store: Option<files::Files>,
@@ -31,10 +32,18 @@ impl Backend {
         }
     }
 
-    fn configure(&mut self, namespace: &str, options: &serde_json::Value) -> Result<(), Code> {
+    fn configure(
+        &mut self,
+        history: HistoryVersion,
+        namespace: &str,
+        options: &serde_json::Value,
+    ) -> Result<(), Code> {
         let params = options.as_object().ok_or(Code::InvalidParams)?;
         match self {
-            Self::Memory(_) if params.is_empty() => Ok(()),
+            Self::Memory(store) if params.is_empty() => {
+                *store = Some(memory::Memory::new(history));
+                Ok(())
+            }
             Self::Memory(_) => Err(Code::InvalidParams),
             #[cfg(target_os = "linux")]
             Self::Jsonl { store } => {
@@ -42,7 +51,7 @@ impl Backend {
                     .as_str()
                     .filter(|s| params.len() == 1 && !s.contains('\0'))
                     .ok_or(Code::InvalidParams)?;
-                *store = Some(files::Files::bind(root.as_ref(), namespace)?);
+                *store = Some(files::Files::bind(root.as_ref(), namespace, history)?);
                 Ok(())
             }
             #[cfg(not(target_os = "linux"))]
@@ -57,7 +66,7 @@ impl Backend {
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let backend = match (args.next().as_deref().and_then(|s| s.to_str()), args.next()) {
-        (Some("--memory"), None) => Backend::Memory(memory::Memory::default()),
+        (Some("--memory"), None) => Backend::Memory(None),
         (Some("--jsonl"), None) => {
             // This dedicated process creates only private directories and
             // files. An inherited owner mask could strand a read-only lock.
@@ -82,7 +91,7 @@ fn main() -> ExitCode {
 fn serve(mut backend: Backend, mut input: impl BufRead, mut output: impl Write) -> Result<(), ()> {
     // The process and channel have the same lifetime: one binding, one
     // namespace, no child processes, background work or inherited sessions.
-    let mut phase = Phase::New;
+    let mut negotiated = None;
     let mut previous = 0;
     let mut line = Vec::new();
     loop {
@@ -95,13 +104,21 @@ fn serve(mut backend: Backend, mut input: impl BufRead, mut output: impl Write) 
         if line.pop() != Some(b'\n') {
             return Ok(());
         }
-        let (id, reply) = match Request::decode_in(&line, phase, previous) {
+        let request = match negotiated {
+            None => Request::decode_initial(&line, previous),
+            Some((history, phase)) => Request::decode_for(history, &line, phase, previous),
+        };
+        let (id, reply) = match request {
             Ok(call) => {
-                let result = dispatch(&mut backend, call.command());
+                let result = dispatch(&mut backend, &call);
                 if let Ok(reply) = &result {
                     match reply {
-                        Reply::Initialized { .. } => phase = Phase::Initialized,
-                        Reply::Configured { .. } => phase = Phase::Configured,
+                        Reply::Initialized { .. } => {
+                            negotiated = Some((call.history_version(), Phase::Initialized))
+                        }
+                        Reply::Configured { .. } => {
+                            negotiated = Some((call.history_version(), Phase::Configured))
+                        }
                         _ => {}
                     }
                 }
@@ -132,13 +149,17 @@ fn jsonl_cannot_bind_on_unsupported_platforms() {
         options: serde_json::json!({"root":"/fixture"}),
         credential: None,
     };
-    assert!(matches!(
-        dispatch(&mut Backend::Jsonl {}, &request),
-        Err(Code::Unsupported)
-    ));
+    for history in [HistoryVersion::V1, HistoryVersion::V2] {
+        let call = Request::new_for(history, 2, request.clone()).expect("valid configure");
+        assert!(matches!(
+            dispatch(&mut Backend::Jsonl {}, &call),
+            Err(Code::Unsupported)
+        ));
+    }
 }
 
-fn dispatch(backend: &mut Backend, command: &Command) -> Result<Reply, Code> {
+fn dispatch(backend: &mut Backend, call: &Request) -> Result<Reply, Code> {
+    let command = call.command();
     match command {
         Command::Initialize {
             protocol_version,
@@ -156,17 +177,17 @@ fn dispatch(backend: &mut Backend, command: &Command) -> Result<Reply, Code> {
             if credential.is_some() {
                 return Err(Code::InvalidParams);
             }
-            backend.configure(namespace, options)?;
+            backend.configure(call.history_version(), namespace, options)?;
             Ok(Reply::Configured {
                 namespace: namespace.clone(),
                 durability: backend.durability(),
             })
         }
         _ => match backend {
-            Backend::Memory(memory) => memory.execute(command),
+            Backend::Memory(Some(memory)) => memory.execute(command),
             #[cfg(target_os = "linux")]
             Backend::Jsonl { store: Some(files) } => files.execute(command),
-            Backend::Jsonl { .. } => Err(Code::NotConfigured),
+            Backend::Memory(None) | Backend::Jsonl { .. } => Err(Code::NotConfigured),
         },
     }
 }

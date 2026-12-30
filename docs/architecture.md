@@ -39,8 +39,9 @@ authority, Provider binding, credentials or queue state are derived from it.
 The experimental [Moly Session Store Protocol (MSSP) v1](session-store-protocol.md)
 defines a separate boundary. `moly-protocol::store` checks individual payloads
 (up to 4 MiB excluding LF) and correlates replies, not transport, channel
-state or ownership. The codec and process client can pin history v1 or v2
-for a whole channel. The bundled Stores still negotiate only history v1.
+state or ownership. The codec, process client and both bundled Stores
+pin history v1 or v2 for a whole channel. A mismatched stored format
+fails explicitly, including during discovery; no migration or fallback.
 Commits and pages carry at most 64 entry strings totaling at most 1 MiB decoded. Full-tree validation still requires
 the session header, all pages and selection. Frame limits bound encoded bytes,
 not intermediate JSON allocations.
@@ -183,7 +184,8 @@ cannot recover it. The same binary with `--jsonl` implements a separate
 [private Linux journal](session-store-protocol.md#linux-jsonl-implementation)
 with cross-process claims and synchronized append-only commits. It
 requires an explicit private root and never falls back to memory. Both
-backends validate the full proposed v1 snapshot before publication.
+backends validate the full proposed snapshot in the negotiated format
+before publication, including v2 run order on unselected branches.
 Neither the CLI nor the Agent Server starts either mode yet.
 
 The internal `moly-store-client` is reserved for the Agent Server. No product

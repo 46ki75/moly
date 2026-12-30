@@ -64,18 +64,18 @@ exercises the public Rust codec and an [independent Python peer](session-store/p
 over actual pipes with synthetic data. It reassembles the branched golden tree,
 tests revision fences, retry identity, ownership changes and discovery, and
 checks malformed replies and size limits. The fixture is one volatile namespace
-per process with empty options and no credentials; it checks structural links,
-not every typed history rule or aggregate snapshot size. Rust validates the
-restored snapshot. [Negotiation cases](session-store/negotiation.rs) check
-both history versions through the Rust codec; the Python reference and
-bundled Stores currently implement history v1 only. This does not test
-a production transport, concurrent
+per process with empty options and no credentials. It checks v1 structural links
+and v2 run order and bounds, not every typed v1 rule or aggregate snapshot size.
+[Negotiation cases](session-store/negotiation.rs) check both history versions
+through the Rust codec. [Run cases](session-store/run_interop.rs) exercise
+cross-commit evidence, per-call capacity, acknowledgment, interrupted closure,
+selection and exact paged reads. The Python peer does not test concurrent
 processes, persistent storage, live activation or a remote service.
 
 Run `cargo test --locked -p moly-store` to exercise the same
 [process suite](session-store/interop.rs) against the bundled Rust
 [volatile reference](../docs/session-store-protocol.md#volatile-reference-implementation).
-Unlike the Python fixture it validates the complete v1 snapshot before
+Unlike the Python fixture it validates the complete negotiated snapshot before
 publishing a change. A reduced-capacity unit test checks instance-wide
 accounting and retries. Neither volatile process provides durable storage.
 
@@ -87,8 +87,10 @@ fixture uses Python 3.9+, `/proc` and `prlimit` to exhaust descriptors in a
 disposable Store child and verify that a failed lookup does not release ownership.
 Synthetic Store processes contend for ownership, read under another claim,
 lose replies, exit or die with claims outstanding, reopen histories, retry
-and reject corrupt files. Unit tests cover file and directory policies,
-publication and recovery sync errors, every byte cut of a small journal
+and reject corrupt files. Mixed-version cases check identity and claim isolation;
+v2 recovery preserves unanswered attempts across restart and rewind.
+Unit tests cover file and directory policies, publication and recovery sync
+errors, every byte cut of a small journal in each format
 and invalid histories with correct checksums. These are not tests of
 power loss, hostile replacement, storage hardware or live Agent Server saving.
 

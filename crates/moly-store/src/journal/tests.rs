@@ -7,7 +7,11 @@ const NODE: EntryId = EntryId(Uuid::from_u128(2));
 const CREATE: OperationId = OperationId(Uuid::from_u128(3));
 
 fn create() -> Record {
-    let header = json!({"type":"session","format_version":1,"scope":"full_tree",
+    create_for(HistoryVersion::V1)
+}
+
+fn create_for(history: HistoryVersion) -> Record {
+    let header = json!({"type":"session","format_version":history.number(),"scope":"full_tree",
         "session_id":ID,"created_at_ms":u64::MAX})
     .to_string();
     Record::Create {
@@ -46,6 +50,21 @@ fn change(
 fn append() -> Record {
     change(4, 0, 4, Some(NODE), Some(2))
 }
+fn first_entry(history: HistoryVersion) -> Record {
+    if history == HistoryVersion::V1 {
+        return append();
+    }
+    let mut record = change(4, 0, 4, Some(NODE), None);
+    let Record::Commit(ref mut write) = record else {
+        unreachable!()
+    };
+    write.entries.push(
+        json!({"type":"entry","id":NODE,"parent_id":null,
+        "sequence":2,"timestamp_ms":0,"data":{"kind":"start","text":"λ"}})
+        .to_string(),
+    );
+    record
+}
 fn rewind() -> Record {
     change(5, 4, 8, None, None)
 }
@@ -64,7 +83,14 @@ fn bytes(records: impl IntoIterator<Item = Record>) -> Result<Vec<u8>, Code> {
 #[test]
 fn every_byte_cut_recovers_only_complete_commits_and_never_serves_a_torn_tail() -> Result<(), Code>
 {
-    let data = bytes([create(), append(), rewind()])?;
+    for history in [HistoryVersion::V1, HistoryVersion::V2] {
+        verify_cuts(history)?;
+    }
+    Ok(())
+}
+
+fn verify_cuts(history: HistoryVersion) -> Result<(), Code> {
+    let data = bytes([create_for(history), first_entry(history), rewind()])?;
     let mut boundaries = data
         .iter()
         .enumerate()
@@ -75,12 +101,12 @@ fn every_byte_cut_recovers_only_complete_commits_and_never_serves_a_torn_tail() 
         let input = &data[..len];
         if len < header {
             assert!(matches!(
-                scan(input, "a", ID, MAX_SNAPSHOT_BYTES),
+                scan(input, "a", ID, history, MAX_SNAPSHOT_BYTES),
                 Err(Code::Corrupt)
             ));
             continue;
         }
-        let (j, complete) = scan(input, "a", ID, MAX_SNAPSHOT_BYTES)?;
+        let (j, complete) = scan(input, "a", ID, history, MAX_SNAPSHOT_BYTES)?;
         let (end, rev, head) = if len == data.len() {
             (len, 8, None)
         } else if len >= first {
@@ -92,9 +118,9 @@ fn every_byte_cut_recovers_only_complete_commits_and_never_serves_a_torn_tail() 
         assert!(j.tree.revision == Revision(rev) && j.tree.head == head);
         assert_eq!(complete, len == end);
         if complete {
-            load(input, "a", ID)?;
+            load(input, "a", ID, history)?;
         } else {
-            assert!(matches!(load(input, "a", ID), Err(Code::Corrupt)))
+            assert!(matches!(load(input, "a", ID, history), Err(Code::Corrupt)))
         }
     }
     Ok(())
@@ -105,34 +131,63 @@ fn historical_size_bound_applies_to_both_encodings() -> Result<(), Code> {
     // Rewinding shortens the final selection, hiding an oversized earlier
     // projection. Omitted nulls make compact encoding larger; whitespace
     // reverses that relation. Exercise the same scanner with a small budget.
-    for padded in [false, true] {
-        let mut creation = create();
-        let Record::Create { header, .. } = &mut creation else {
-            unreachable!()
-        };
-        if padded {
-            header.push_str(&" ".repeat(128));
+    for history in [HistoryVersion::V1, HistoryVersion::V2] {
+        for padded in [false, true] {
+            let mut creation = create_for(history);
+            let Record::Create { header, .. } = &mut creation else {
+                unreachable!()
+            };
+            if padded {
+                header.push_str(&" ".repeat(128));
+            }
+            let data = bytes([creation, first_entry(history), rewind()])?;
+            let tree = load(data.as_slice(), "a", ID, history)?.tree;
+            let compact = match tree.validate(&[], Some(NODE), Revision(4))? {
+                Snapshot::V1(h) => h.to_jsonl(),
+                Snapshot::V2(h) => h.to_jsonl(),
+            }
+            .expect("valid selection")
+            .len();
+            let original = tree.header.len()
+                + tree.entries[0].len()
+                + selection(Some(NODE), Revision(4))?.len()
+                + 3;
+            assert!(if padded {
+                original > compact
+            } else {
+                compact > original
+            });
+            let limit = original.max(compact);
+            scan(data.as_slice(), "a", ID, history, limit)?;
+            assert!(matches!(
+                scan(data.as_slice(), "a", ID, history, limit - 1),
+                Err(Code::Corrupt)
+            ));
         }
-        let data = bytes([creation, append(), rewind()])?;
-        let tree = load(data.as_slice(), "a", ID)?.tree;
-        let at_entry = tree.validate(&[], Some(NODE), Revision(4))?;
-        let compact = at_entry.to_jsonl().expect("valid selection").len();
-        let original = tree.header.len()
-            + tree.entries[0].len()
-            + selection(Some(NODE), Revision(4))?.len()
-            + 3;
-        assert!(if padded {
-            original > compact
-        } else {
-            compact > original
-        });
-        let limit = original.max(compact);
-        scan(data.as_slice(), "a", ID, limit)?;
-        assert!(matches!(
-            scan(data.as_slice(), "a", ID, limit - 1),
-            Err(Code::Corrupt)
-        ));
     }
+    Ok(())
+}
+
+#[test]
+fn rechecksummed_root_selection_cannot_hide_an_unfinished_run() -> Result<(), Code> {
+    let history = HistoryVersion::V2;
+    // Both starts are individually valid. The second one violates run
+    // order even though neither start is visible from the selected root.
+    let mut second = change(5, 4, 8, None, None);
+    let Record::Commit(ref mut write) = second else {
+        unreachable!()
+    };
+    write.entries.push(
+        json!({"type":"entry","id":EntryId(Uuid::from_u128(6)),
+        "parent_id":null, "sequence":5,"timestamp_ms":0,
+        "data":{"kind":"start","text":"next"}})
+        .to_string(),
+    );
+    let data = bytes([create_for(history), first_entry(history), second])?;
+    assert!(matches!(
+        load(data.as_slice(), "a", ID, history),
+        Err(Code::Corrupt)
+    ));
     Ok(())
 }
 
@@ -165,7 +220,7 @@ fn verify_each_cut_even_if_the_final_projection_would_be_valid() -> Result<(), C
         vec![create(), create()],
     ] {
         assert!(matches!(
-            load(bytes(records)?.as_slice(), "a", ID),
+            load(bytes(records)?.as_slice(), "a", ID, HistoryVersion::V1),
             Err(Code::Corrupt)
         ));
     }
@@ -173,19 +228,25 @@ fn verify_each_cut_even_if_the_final_projection_would_be_valid() -> Result<(), C
     let header = data.iter().position(|b| *b == b'\n').expect("header") + 1;
     data[header + 1] = b'?';
     data.pop();
-    assert!(matches!(load(data.as_slice(), "a", ID), Err(Code::Corrupt)));
+    assert!(matches!(
+        load(data.as_slice(), "a", ID, HistoryVersion::V1),
+        Err(Code::Corrupt)
+    ));
     let mut future = create();
     if let Record::Create { version, .. } = &mut future {
         *version += 1;
     }
     assert!(matches!(
-        load(bytes([future])?.as_slice(), "a", ID),
+        load(bytes([future])?.as_slice(), "a", ID, HistoryVersion::V1),
         Err(Code::Unsupported)
     ));
     let data = bytes([create()])?;
-    assert!(matches!(load(data.as_slice(), "b", ID), Err(Code::Corrupt)));
     assert!(matches!(
-        load(data.as_slice(), "a", SessionId::new()),
+        load(data.as_slice(), "b", ID, HistoryVersion::V1),
+        Err(Code::Corrupt)
+    ));
+    assert!(matches!(
+        load(data.as_slice(), "a", SessionId::new(), HistoryVersion::V1),
         Err(Code::Corrupt)
     ));
     Ok(())
