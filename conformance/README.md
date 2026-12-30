@@ -129,6 +129,13 @@ synthetic decisions on pinned inspections, acknowledgment and interrupted
 closure, including projection after reopening. They do not establish user
 consent or involve live activation, inference, tools or the CLI.
 
+The same command exercises [saved turn cancellation](session-store/mailbox.rs).
+A [scripted child](session-store/mailbox.py) holds individual receipts or
+loses replies. [Linux cases](session-store/mailbox_linux.rs) check the
+private mailbox against real JSONL processes, including early cancellation,
+identity exhaustion, activation changes, scheduling and restored context.
+Model completions and submission IDs are synthetic, not live IPC.
+
 ## Session Store experiment
 
 The [design proposal](../docs/session-store.md) is not a production Store.

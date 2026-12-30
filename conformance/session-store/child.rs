@@ -29,14 +29,14 @@ pub(crate) async fn fixture(script: &str) -> Test<ComponentCommand> {
     })
 }
 
-pub(super) async fn ready(listener: &TcpListener) -> Test<BufReader<TcpStream>> {
+pub(crate) async fn ready(listener: &TcpListener) -> Test<BufReader<TcpStream>> {
     let (mut socket, _) = listener.accept().await?;
     socket.write_all(b"?").await?;
     assert!(socket.read_u8().await? == b'!');
     Ok(BufReader::new(socket))
 }
 
-pub(super) async fn cancel<T>(
+pub(crate) async fn cancel<T>(
     operation: impl Future<Output = T>,
     listener: &TcpListener,
 ) -> Test<BufReader<TcpStream>> {

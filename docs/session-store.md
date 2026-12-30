@@ -6,6 +6,7 @@ below are design targets, not supported commands. See the
 [saving decisions](https://github.com/46ki75/moly/issues/62#issuecomment-8212652623),
 [run recovery and tool decisions](https://github.com/46ki75/moly/issues/68#issuecomment-8218242873),
 [capacity decisions](https://github.com/46ki75/moly/issues/68#issuecomment-8222490745),
+[cancellation decisions](https://github.com/46ki75/moly/issues/68#issuecomment-8237018438),
 and requirements [§19](REQUIREMENTS.md#19-persistence) and
 [§25](REQUIREMENTS.md#25-model-provider-and-session-store-extension-surfaces).
 
@@ -291,6 +292,24 @@ cannot fit. Do not bypass the blocker by changing branches, fabricating
 evidence, deleting data or silently migrating it.
 
 ### Cancellation races
+
+Address a saved start by a Client-generated, single-use submission ID
+within one connection and activation. The Client need not wait for a run
+ID to cancel. An earlier cancellation blocks that exact start, not the
+current run or a different Client's submission. Reject new identities on
+exhaustion; do not evict an earlier cancellation. Disconnecting does not
+cancel a reserved or accepted turn. A lost reply does not prove cancellation.
+
+Reservation is not acceptance. If cancellation wins during the start
+write, settle it. Publish committed input before the cancellation terminal
+event, without starting inference. Do not report a run or terminal event for
+an input that was never committed.
+
+For a final answer, cancellation can win during validation. **Acceptance
+by the mailbox after preflight of both the answer and closure** freezes
+completion, not arrival of the model reply or a Store receipt. Cancellation
+may be too late before the answer is visible. Save the answer then the
+completed end; publish the answer only after confirming the end.
 
 Choose exactly one terminal disposition in the mailbox **before** submitting
 the terminal write. If run cancellation wins, stop new dispatch immediately

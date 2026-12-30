@@ -16,7 +16,7 @@ use std::{path::Path, time::Duration};
 use tokio::{net::TcpListener, time::timeout};
 
 #[path = "child.rs"]
-mod child;
+pub(super) mod child;
 #[path = "../support/provider_gate.rs"]
 mod gate;
 

@@ -15,6 +15,7 @@ use std::{
     sync::Arc,
 };
 
+pub(in crate::core) mod mailbox;
 pub(in crate::core) mod recovery;
 
 #[cfg(target_os = "linux")]
@@ -29,6 +30,8 @@ pub(in crate::core) enum Failure {
     Store(#[from] Error),
     #[error("recording refused: {0:?}")]
     Refused(Refusal),
+    #[error("saved session recording worker stopped")]
+    WorkerLost,
     #[error("saved session inspection is stale")]
     StaleInspection,
     #[error("recovery decision does not match saved evidence")]
@@ -46,6 +49,13 @@ pub(in crate::core) enum Reconciled {
     Reloaded,
     NotPublished,
     Published,
+}
+
+// A preflight may finish before the mailbox accepts the proposal.
+// Bind the exact one-use command to this installation, not just its revision.
+struct Proposal {
+    view: Arc<()>,
+    command: Command,
 }
 
 struct View {
@@ -339,6 +349,15 @@ impl Writer {
         head: Option<EntryId>,
         entries: Vec<String>,
     ) -> Result<(), Failure> {
+        let command = self.proposal(head, entries)?;
+        self.publish(command).await
+    }
+
+    fn proposal(
+        &mut self,
+        head: Option<EntryId>,
+        entries: Vec<String>,
+    ) -> Result<Proposal, Failure> {
         if self.is_fenced() {
             return Err(Fenced);
         }
@@ -359,7 +378,21 @@ impl Writer {
             entries,
         };
         self.view.recording.check(&command).map_err(Refused)?;
+        Ok(Proposal {
+            view: self.view.identity.clone(),
+            command,
+        })
+    }
 
+    async fn publish(&mut self, proposal: Proposal) -> Result<(), Failure> {
+        if !Arc::ptr_eq(&self.view.identity, &proposal.view) {
+            return Err(Inconsistent);
+        }
+        let command = proposal.command;
+        let Command::Commit { head, revision, .. } = command else {
+            return Err(Inconsistent);
+        };
+        let grant = &self.view.grant;
         // Take the channel before awaiting. Cancellation fences it even if
         // the child published and only its receipt was lost.
         let mut client = self.client.take().ok_or(Fenced)?;
