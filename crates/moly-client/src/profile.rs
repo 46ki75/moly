@@ -15,6 +15,12 @@ pub enum Error {
     /// Not a nonempty, unambiguous catalog of well-formed profiles.
     #[error("invalid profile catalog")]
     InvalidCatalog,
+    /// The selected name is not a logical identifier.
+    #[error("invalid profile name")]
+    InvalidName,
+    /// No profile has this exact name.
+    #[error("unknown profile")]
+    UnknownProfile,
 }
 
 /// A validated collection of profiles keyed by case-sensitive logical name.
@@ -30,6 +36,49 @@ struct Profile {
     credential_store: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     credential_ref: Option<String>,
+}
+
+/// One complete, immutable selection from a catalog. This is **not** a
+/// capability: the host must separately authorize and bind the requested
+/// implementations and credential scope.
+#[derive(Clone, Copy, Serialize)]
+pub struct Selection<'a> {
+    name: &'a str,
+    #[serde(flatten)]
+    profile: &'a Profile,
+}
+
+impl<'a> Selection<'a> {
+    /// Exact catalog key.
+    pub fn name(self) -> &'a str {
+        self.name
+    }
+
+    /// Logical Provider name, never a path or command.
+    pub fn provider(self) -> &'a str {
+        &self.profile.provider
+    }
+
+    /// Provider model identifier, preserved verbatim.
+    pub fn model(self) -> &'a str {
+        &self.profile.model
+    }
+
+    /// Requested session storage policy.
+    pub fn session_store(self) -> &'a str {
+        &self.profile.session_store
+    }
+
+    /// Requested credential storage policy.
+    pub fn credential_store(self) -> &'a str {
+        &self.profile.credential_store
+    }
+
+    /// Logical credential label, not a secret, environment variable or
+    /// globally addressable slot. Absence must not select an ambient key.
+    pub fn credential_ref(self) -> Option<&'a str> {
+        self.profile.credential_ref.as_deref()
+    }
 }
 
 impl Catalog {
@@ -70,6 +119,16 @@ impl Catalog {
             profiles.insert(name, profile);
         }
         Ok(Self(profiles))
+    }
+
+    /// Resolve exactly one name from explicit data. No fallback, expansion,
+    /// inheritance or cross-profile merging takes place.
+    pub fn resolve(&self, name: &str) -> Result<Selection<'_>, Error> {
+        if !valid_name(name) {
+            return Err(Error::InvalidName);
+        }
+        let (name, profile) = self.0.get_key_value(name).ok_or(Error::UnknownProfile)?;
+        Ok(Selection { name, profile })
     }
 
     /// List the available names in byte order, independent of JSON field order.

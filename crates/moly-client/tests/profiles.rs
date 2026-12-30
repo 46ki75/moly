@@ -27,6 +27,50 @@ fn catalogs_are_strict_named_objects() -> Result<(), Error> {
 }
 
 #[test]
+fn resolve_only_the_requested_profile_without_inheriting_a_credential() -> Result<(), Error> {
+    let local = r#"{"provider":"other","model":"model-B","sessionStore":"volatile","credentialStore":"memory"}"#;
+    for input in [
+        format!(r#"{{"work":{WORK},"Work":{local}}}"#),
+        format!(r#"{{"Work":{local},"work":{WORK}}}"#),
+    ] {
+        let profiles = Catalog::parse(&input)?;
+        let a = profiles.resolve("work")?;
+        assert_eq!(a.name(), "work");
+        assert_eq!(a.model(), "family/model:λ");
+        assert_eq!(a.provider(), "gateway");
+        assert_eq!(a.session_store(), "workspace");
+        assert_eq!(a.credential_store(), "account");
+        assert_eq!(a.credential_ref(), Some("work-api-key"));
+        let b = profiles.resolve("Work")?;
+        assert_eq!(b.name(), "Work");
+        assert_eq!(b.model(), "model-B");
+        assert_eq!(b.provider(), "other");
+        assert_eq!(b.session_store(), "volatile");
+        assert_eq!(b.credential_store(), "memory");
+        assert_eq!(b.credential_ref(), None);
+        assert_eq!(
+            a.credential_ref(),
+            profiles.resolve("work")?.credential_ref()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_selection_never_guesses_a_default_or_echoes_bad_input() -> Result<(), Error> {
+    let profiles = Catalog::parse(&format!(r#"{{"default":{WORK}}}"#))?;
+    for name in ["", " default", "default\n", "../default", &"x".repeat(65)] {
+        assert!(matches!(profiles.resolve(name), Err(Error::InvalidName)));
+    }
+    let Err(error) = profiles.resolve("private-sentinel") else {
+        panic!("unknown profile accepted")
+    };
+    assert_eq!(error, Error::UnknownProfile);
+    assert!(!error.to_string().contains("private-sentinel"));
+    Ok(())
+}
+
+#[test]
 fn reject_unscoped_state_authority_and_ambiguous_fields() {
     for field in [
         r#""oauthToken":"canary""#,
