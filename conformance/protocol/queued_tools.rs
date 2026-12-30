@@ -208,6 +208,7 @@ fn session_fixture() -> (Session, mpsc::Receiver<Command>) {
             subscribers: HashMap::new(),
             registry: Registry::new(Some(&Arc::new(LocalExecutor::new()))),
             messages: Vec::new(),
+            queue: Default::default(),
             active: None,
             provider: Arc::new(ModelProvider),
             secrets: SecretStore::default(),

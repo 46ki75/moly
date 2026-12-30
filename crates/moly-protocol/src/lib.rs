@@ -5,8 +5,10 @@ pub mod auth;
 pub mod history;
 mod json;
 pub use json::decode_agent_json;
+mod messages;
 /// Moly Provider Protocol (MPP) and provider-neutral model context.
 pub mod model;
+pub use messages::*;
 pub mod workspace;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -61,6 +63,10 @@ identity!(
 identity!(
     AuthAttemptId,
     "Host-scoped authentication attempt; Agent Server-routed attempts belong to a Client connection."
+);
+identity!(
+    MessageId,
+    "Agent Server-issued identity of a submitted session message."
 );
 identity!(ModelCallId, "One host-authorized inference step.");
 identity!(

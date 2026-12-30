@@ -9,7 +9,7 @@ mod tests;
 mod transport;
 
 pub use client::{
-    Client, Error, Events, GuardedTool, Interaction, Preparation, Tool, ToolApproval,
+    Client, Error, Events, GuardedTool, Interaction, Preparation, Tool, ToolApproval, Update,
 };
 pub use file::{FileWorkspace, FileWorkspaceError};
 pub use memory::{MemorySnapshot, MemoryWorkspace, WorkspaceError};

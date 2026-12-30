@@ -146,6 +146,16 @@ mailbox; they do not mutate authoritative conversation state. One active run per
 supported. Completion, failure, and cancellation are terminal. A cancelled run's
 late completions cannot mutate a replacement run.
 
+The same mailbox orders [steering and follow-ups](protocol.md#steering-and-follow-ups).
+Pending input is session-owned across disconnects: at most 16 messages and
+128 KiB of text, including held input. Each eligible entry pins its send-time
+configuration for a possible new run (not a credential or tool lease). At a
+tool-batch boundary Core preflights at most one steering addition with the
+MPP SDK; it never interrupts a call or invalidates guarded admission. Normal
+completion can start another run; cancellation and failure only hold input.
+A distinct live receipt stream and 64-transition suffix keep queue state
+out of canonical event replay and older Clients' closed event enum.
+
 A run pins resolved config at acceptance. Agent Server config updates use a global
 compare-and-swap revision, separate from per-session event sequences. The Agent Server
 never searches for config files or expands environment variables. The CLI resolves

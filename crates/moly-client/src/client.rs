@@ -201,17 +201,37 @@ impl Drop for Registering<'_> {
 /// [`Client::close`] explicitly to break callback ownership cycles.
 #[derive(Clone)]
 pub struct Client(Arc<Inner>);
-/// Bounded canonical event stream for every session subscribed on this connection.
+/// One item from the ordered, multiplexed subscription stream.
+#[derive(Debug)]
+pub enum Update {
+    /// Canonical event with session sequence and bounded replay.
+    Session(SessionEvent),
+    /// Live queue change. Use [`Client::list_pending`] to reconcile missed changes.
+    Message(MessageReceipt),
+}
+
+/// Bounded event stream for every session subscribed on this connection.
 ///
 /// Keep and drain this receiver while subscribed. Overflow or delivery to a dropped
 /// receiver closes the connection instead of silently losing events. Track each
 /// session's last sequence and reconnect explicitly to request retained replay.
-pub struct Events(mpsc::Receiver<SessionEvent>);
+pub struct Events(mpsc::Receiver<Update>);
 impl Events {
     /// Receive the next canonical event; `None` means the connection's dispatcher
     /// has stopped and buffered events have been drained. Canceling this receive
-    /// future does not consume an event.
+    /// future does not consume a canonical event. Skips live queue receipts.
     pub async fn recv(&mut self) -> Option<SessionEvent> {
+        loop {
+            if let Update::Session(event) = self.recv_update().await? {
+                return Some(event);
+            }
+        }
+    }
+
+    /// Receive canonical events and live queue receipts in arrival order.
+    /// Use instead of [`Self::recv`] when tracking messages. Receipts may
+    /// arrive before the sending RPC returns and are not replayed by subscribe.
+    pub async fn recv_update(&mut self) -> Option<Update> {
         self.0.recv().await
     }
 }
@@ -432,11 +452,15 @@ impl Client {
                     Some(_) = requests.join_next(), if !requests.is_empty() => {},
                     incoming = inbox.recv() => match incoming {
                         None => break,
-                        Some(Incoming::Event { event, params }) if event == "session.event" => {
-                            let Ok(event) = serde_json::from_value(params) else { break; };
-                            if events_tx.try_send(event).is_err() { break; }
+                        Some(Incoming::Event { event, params }) => {
+                            let update = match event.as_str() {
+                                "session.event" => serde_json::from_value(params).map(Update::Session),
+                                "message.event" => serde_json::from_value(params).map(Update::Message),
+                                _ => continue,
+                            };
+                            let Ok(update) = update else { break; };
+                            if events_tx.try_send(update).is_err() { break; }
                         }
-                        Some(Incoming::Event { .. }) => {},
                         Some(Incoming::Request { id, method, params }) => {
                             if requests.len() >= 128 { break; }
                             let peer = dispatcher.clone();
@@ -692,6 +716,64 @@ impl Client {
             .await?
             .run_id)
     }
+    /// Submit steering or a separate follow-up. Idle untargeted input starts
+    /// immediately. A lost acknowledgment is ambiguous; never blindly resend.
+    /// Older Servers return `unknown_method`; there is no fallback to run.start.
+    pub async fn send_message(&self, request: MessageSend) -> Result<MessageReceipt, Error> {
+        let session = request.session_id;
+        let targeted = request.expected_run_id.is_some();
+        let receipt: MessageReceipt = self.request("message.send", request).await?;
+        // Targeted sends require an active run, so cannot deliver immediately.
+        let accepted = match receipt.state {
+            MessageState::Queued => true,
+            MessageState::Delivered { .. } => !targeted,
+            _ => false,
+        };
+        if receipt.session_id != session || !accepted {
+            return Err(Error::Frame("invalid message acknowledgment"));
+        }
+        Ok(receipt)
+    }
+
+    /// Inspect eligible and held input and recent queue transitions atomically.
+    /// After cancellation or failure, explicitly discard held input and submit
+    /// a fresh request only if further work is intended.
+    pub async fn list_pending(&self, session_id: SessionId) -> Result<PendingMessages, Error> {
+        let snapshot: PendingMessages = self
+            .request("message.list_pending", SessionRef { session_id })
+            .await?;
+        // Never advance a reconciliation cursor past missing or foreign receipts.
+        let expected = (1..=snapshot.revision)
+            .rev()
+            .take(RETAINED_MESSAGE_RECEIPTS);
+        let revisions = snapshot
+            .recent
+            .iter()
+            .rev()
+            .map(|r| (r.session_id, r.revision));
+        if !revisions.eq(expected.map(|n| (session_id, n))) {
+            return Err(Error::Frame("inconsistent message receipt history"));
+        }
+        Ok(snapshot)
+    }
+
+    /// Discard one pending message. Delivery winning the race returns
+    /// `not_pending`; neither outcome cancels a run or rolls back tools.
+    pub async fn cancel_message(
+        &self,
+        session_id: SessionId,
+        message_id: MessageId,
+    ) -> Result<(), Error> {
+        self.request(
+            "message.cancel",
+            MessageCancel {
+                session_id,
+                message_id,
+            },
+        )
+        .await
+    }
+
     /// Request a terminal cancellation transition for exactly this active run.
     pub async fn cancel_run(&self, session_id: SessionId, run_id: RunId) -> Result<(), Error> {
         self.request("run.cancel", RunCancel { session_id, run_id })

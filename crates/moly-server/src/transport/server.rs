@@ -30,6 +30,10 @@ where
                     let Ok(params) = serde_json::to_value(event) else { break; };
                     if peer.event("session.event", params).await.is_err() { break; }
                 }
+                Some(Output::Message(receipt)) => {
+                    let Ok(params) = serde_json::to_value(receipt) else { break; };
+                    if peer.event("message.event", params).await.is_err() { break; }
+                }
                 Some(Output::Interaction { request, mut reply }) => {
                     let peer = peer.clone();
                     tasks.spawn(async move {

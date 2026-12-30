@@ -9,7 +9,7 @@ Rust API yet. Wire compatibility is a separate contract.
 
 Contributors must read [CONTRIBUTING.md](../../CONTRIBUTING.md) before making changes.
 
-The public surface is `Client`, `Events`, `Tool`, `GuardedTool`, `Preparation`,
+The public surface is `Client`, `Events`, `Update`, `Tool`, `GuardedTool`, `Preparation`,
 `ToolApproval`, `Interaction`, `Error`, the `protocol` schema re-export, and
 `MemoryWorkspace`, `MemorySnapshot` and `WorkspaceError` for optional
 [in-memory editing](#in-memory-editing), plus `FileWorkspace` and
@@ -91,6 +91,39 @@ match client.apply_config(snapshot.revision, config).await {
 # Ok(())
 # }
 ```
+
+## Steer or queue a follow-up
+
+Subscribe before sending. Use `events.recv_update()` to drain both
+`Update::Session` and live `Update::Message` receipts in order. The original
+`events.recv()` skips receipts. A receipt may arrive before the RPC returns.
+
+```no_run
+use moly_client::{Client, Error, protocol::{MessageMode, MessageSend, RunId, SessionId}};
+
+# async fn guide(client: &Client, session: SessionId, run: RunId) -> Result<(), Error> {
+let receipt = client.send_message(MessageSend {
+    session_id: session,
+    mode: MessageMode::Steer,
+    message: "Use the existing parser.".into(),
+    expected_run_id: Some(run),
+}).await?;
+let snapshot = client.list_pending(session).await?;
+if snapshot.pending.iter().any(|p| p.message_id == receipt.message_id && p.held) {
+    client.cancel_message(session, receipt.message_id).await?;
+}
+# Ok(())
+# }
+```
+
+Use `MessageMode::FollowUp` and `expected_run_id: None` for a separate run.
+Untargeted steering may also start a new run. Targeted steering never does:
+it needs a safe continuation in that run. Canceling a run or a run failing
+holds pending input for inspection, **not** automatic resumption. To resume,
+save the text, cancel the held ID, then send a new request explicitly.
+Canceling a message cannot recall delivered input. See the
+[queue contract](../../docs/protocol.md#steering-and-follow-ups) for limits,
+lost acknowledgments and reconnect reconciliation. Keep pending text private.
 
 ## Explicit authentication and interactions
 

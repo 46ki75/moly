@@ -63,6 +63,21 @@ async fn duplicate_method_cannot_downgrade_guarded_registration() -> TestResult 
 }
 
 #[tokio::test]
+async fn ambiguous_message_commands_cannot_lose_a_target() -> TestResult {
+    use crate::transport::read_frame;
+    for fields in [
+        r#""method":"message.send","params":{"expected_run_id":"target","expected_run_\u0069d":null}"#,
+        r#""method":"message.send","method":"run.start""#,
+        r#""method":"run.start","method":"message.cancel""#,
+    ] {
+        let line = format!(r#"{{"type":"request","version":1,"id":1,{fields}}}"#) + "\n";
+        assert!(serde_json::from_str::<Value>(&line).is_ok());
+        assert!(read_frame(&mut line.as_bytes()).await.is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn guarded_registration_is_atomic_and_requires_named_contracts() -> TestResult {
     let server = Server::new()?;
     let (client, _effects) = Connection::new();
@@ -283,6 +298,110 @@ impl Trial {
         };
         Ok((callbacks, error.code.clone()))
     }
+}
+
+#[tokio::test]
+async fn steering_does_not_spend_an_admitted_mutation_continuation() -> TestResult {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for scoped in [false, true] {
+            for over in [false, true] {
+                steering_at_limit(scoped, over).await?;
+            }
+        }
+        Ok(())
+    })
+    .await?
+}
+
+async fn steering_at_limit(scoped: bool, over: bool) -> TestResult {
+    // Independently compute the JSON delta of appending one user turn.
+    let text = "β\n\0\\";
+    let delta = 1 + serde_json::to_vec(&ModelMessage::User { text: text.into() })?.len();
+    let mut trial = Trial::new(
+        MAX_MODEL_STEPS - 1,
+        scoped,
+        ["mutation", "read_only"],
+        [1, 1],
+    )
+    .await?;
+    trial.fill_frame(0, |_| json!(0))?;
+    let ModelStep::AwaitHostTools {
+        metadata: Some(meta),
+        ..
+    } = &mut trial.step
+    else {
+        return Err("no metadata".into());
+    };
+    let opaque = meta.value["opaque"].as_str().ok_or("missing padding")?;
+    meta.value["opaque"] = json!(&opaque[..opaque.len() - delta + usize::from(over)]);
+    let (client, _output) = Connection::new();
+    let s = &mut trial.session;
+    let run = s.active.as_ref().ok_or("no active run")?.id;
+    s.model_done(Ok(trial.step));
+    // The first lease has already been issued. Rotate the real
+    // credential to the worst case only after message admission.
+    for n in 0..2 {
+        let Some(Output::Tool { request, reply, .. }) = trial.effects.recv().await else {
+            return Err("missing tool".into());
+        };
+        if n == 0 {
+            let receipt: MessageReceipt = decode(s.handle(
+                client.clone(),
+                "message.send",
+                json!({"session_id":s.id,"mode":"steer","message":text,"expected_run_id":run}),
+                config()?,
+            )?)?;
+            assert_eq!(receipt.state, MessageState::Queued);
+            if scoped {
+                s.secrets
+                    .insert("gate".into(), "\0".repeat(MAX_CREDENTIAL_BYTES))
+                    .await;
+            }
+        }
+        assert_eq!(s.messages.len(), 1);
+        reply
+            .send(Ok(ToolResult {
+                lease: request.lease,
+                output: json!(0),
+            }))
+            .map_err(|_| "lost reply")?;
+        let Some(Command::ToolDone(_, lease, result)) = trial.commands.recv().await else {
+            return Err("missing tool result".into());
+        };
+        s.tool_done(lease, result);
+    }
+    let active = s.active.as_ref().ok_or("missing continuation")?;
+    assert_eq!(active.steps, MAX_MODEL_STEPS);
+    assert_eq!(active.messages.len(), if over { 4 } else { 5 });
+    assert!(matches!(
+        active.messages[2..4],
+        [
+            ModelMessage::ToolResult { .. },
+            ModelMessage::ToolResult { .. }
+        ]
+    ));
+    let pending: PendingMessages = decode(s.handle(
+        client,
+        "message.list_pending",
+        json!({"session_id":s.id}),
+        config()?,
+    )?)?;
+    if over {
+        assert_eq!(pending.pending.len(), 1);
+        assert_eq!(pending.recent.len(), 1);
+    } else {
+        assert!(
+            matches!(s.active.as_ref().and_then(|a| a.messages.last()), Some(ModelMessage::User{text:t}) if t == text)
+        );
+        assert!(pending.pending.is_empty());
+        assert_eq!(
+            pending.recent[1].state,
+            MessageState::Delivered { run_id: run }
+        );
+    }
+    let result = trial.commands.recv().await;
+    assert!(matches!(result, Some(Command::ModelDone(_,Err(e))) if e.code=="provider_unavailable"));
+    Ok(())
 }
 
 #[tokio::test]
