@@ -4,7 +4,8 @@ Keep this directory outside implementation archives.
 
 - `architecture/`: dependency graph checks for nine crates: protocol, two distinct
   SDKs, an internal Store client, and five binary-only executables. CLI uses Agent Client and MPP SDKs; Agent Server
-  uses protocol and MPP SDK, never Agent Client SDK. Each SDK and bundled Provider
+  uses protocol and MPP SDK, never Agent Client SDK. Its tests also use the
+  internal Store client. Each SDK and bundled Provider
   uses only protocol among project crates; only Providers own upstream HTTP/OAuth.
 - `protocol/`: framing and duplex contract tests for the Agent Client SDK and Agent Server
   private local-IPC transports; MPP framing is a separate host–Provider boundary.
@@ -31,10 +32,11 @@ Keep this directory outside implementation archives.
   binary (`cargo test --locked -p moly-server --bin moly-server core::projection::`).
   They check candidate messages and session-wide blockers, not Provider
   replay, disk durability or runtime restoration.
-  Run `cargo test --locked -p moly-server --bin moly-server recording` for
+  Build workspace binaries first (see below), then run
+  `cargo test --locked -p moly-server --bin moly-server recording` for
   [live-step previews](history/recording_live.rs), [recovery](history/recording_recovery.rs),
   [size boundaries](history/recording_sizes.rs) and a preflighted batch.
-  These are offline capacity checks, not Agent Server persistence. The size
+  These previews are offline capacity checks, not Agent Server persistence. The size
   cases vary residual counters rather than building full 64 MiB snapshots.
 - `schemas/`: language-neutral Component and history contracts, including preserved
   Provider v1. History format versions are independent of MPP/Agent Server versions.
@@ -114,6 +116,16 @@ reacquisition, cancellation, damaged write receipts and direct child lifetime.
 The scripted child also exercises opt-in history v2 and refusal of mismatched
 handshakes and pages. It is not a v2 Store implementation.
 Neither an Agent Server nor a persistent backend is involved.
+
+The Agent Server test binary exercises the internal writer with real
+supervised Store processes. Run `cargo build --locked --workspace --bins`
+then `cargo test --locked -p moly-server --bin moly-server core::recording::owned`.
+The [scripted peer](session-store/owned_peer.py) simulates receipt loss
+and changes across processes; its durability echo is not a persistence
+test. On Linux, [JSONL cases](session-store/owned_linux.rs) use a disposable
+private root with the bundled binary next to the profile's `deps` directory
+or an explicit `MOLY_TEST_STORE_BIN` override. These cases exercise writes
+and reopening without activation, inference, tools or the CLI.
 
 ## Session Store experiment
 

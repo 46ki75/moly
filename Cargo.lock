@@ -729,6 +729,7 @@ dependencies = [
  "interprocess",
  "moly-protocol",
  "moly-provider-client",
+ "moly-store-client",
  "serde",
  "serde_json",
  "tempfile",

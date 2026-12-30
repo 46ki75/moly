@@ -1,5 +1,6 @@
 //! Offline recording budget for an already reconciled v2 view. No activation,
-//! ownership check, execution, storage I/O or mutation of the committed view.
+//! ownership check, execution, storage I/O or mutation in the preview itself.
+//! The separate `owned` writer exercises the supervised transport in tests.
 use Refusal::{Capacity, Invalid, RecoveryCapacity};
 use moly_protocol::{
     history::{
@@ -11,6 +12,7 @@ use moly_protocol::{
 
 #[path = "../../../../conformance/history/recording_live.rs"]
 mod live;
+pub(super) mod owned;
 #[path = "../../../../conformance/history/recording_recovery.rs"]
 mod recovery;
 #[path = "../../../../conformance/history/recording_sizes.rs"]

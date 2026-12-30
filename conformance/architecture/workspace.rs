@@ -42,7 +42,10 @@ fn application_hosts_share_mpp_sdk_without_linking_executables()
     for (role, expected) in [
         ("moly", vec!["moly-client", "moly-provider-client"]),
         ("moly-client", vec!["moly-protocol"]),
-        ("moly-server", vec!["moly-protocol", "moly-provider-client"]),
+        (
+            "moly-server",
+            vec!["moly-protocol", "moly-provider-client", "moly-store-client"],
+        ),
         ("moly-provider-client", vec!["moly-protocol"]),
         ("moly-store", vec!["moly-protocol"]),
         ("moly-store-client", vec!["moly-protocol"]),
@@ -66,6 +69,14 @@ fn application_hosts_share_mpp_sdk_without_linking_executables()
             local, expected,
             "{role} must preserve role boundaries, including test dependencies"
         );
+        if role == "moly-server" {
+            assert!(
+                dependencies
+                    .iter()
+                    .any(|d| d["name"] == "moly-store-client" && d["kind"] == "dev"),
+                "Store integration is confined to Agent Server conformance"
+            );
+        }
         let targets = package["targets"].as_array().ok_or("missing targets")?;
         let provider = matches!(role, "moly-provider-openai" | "moly-provider-openai-codex");
         if matches!(role, "moly" | "moly-server" | "moly-store") || provider {
