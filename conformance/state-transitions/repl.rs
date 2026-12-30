@@ -42,9 +42,17 @@ impl Cli {
         directory: &std::path::Path,
         environment: &[(&str, V)],
     ) -> Result<Self, TestError> {
+        Self::spawn_with_args(&["--connect", endpoint], directory, environment)
+    }
+
+    fn spawn_with_args<V: AsRef<std::ffi::OsStr>>(
+        args: &[&str],
+        directory: &std::path::Path,
+        environment: &[(&str, V)],
+    ) -> Result<Self, TestError> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_moly"));
         command
-            .args(["--connect", endpoint])
+            .args(args)
             .env_clear()
             // A configured Server wins over all of these invalid ambient settings.
             .env("MOLY_MODEL_ENDPOINT", "not a URL")
@@ -430,6 +438,107 @@ fn gateway_cli(
         settings.push(("MOLY_API_KEY", key));
     }
     Cli::spawn_with_env(endpoint, directory, &settings)
+}
+
+#[tokio::test]
+async fn environment_only_selects_the_same_authenticated_model_in_both_hosts()
+-> Result<(), TestError> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (directory, endpoint, mut server, listener, observer) = fixture(false).await?;
+        let provider = provider_process::provider(json!({}))?;
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr()?);
+        let settings = [
+            (
+                "MOLY_PROVIDER_EXECUTABLE",
+                provider.command.executable.as_str(),
+            ),
+            ("MOLY_MODEL_ENDPOINT", &url),
+            ("MOLY_MODEL", "environment-only"),
+            ("MOLY_API_KEY", "Fixture-Bearer"),
+        ];
+        // Omitting MOLY_PROVIDER selects OpenAI, not the gateway header scheme.
+        for direct in [true, false] {
+            let connect = ["--connect", &endpoint];
+            let args: &[&str] = if direct { &["--direct"] } else { &connect };
+            let mut cli = Cli::spawn_with_args(args, directory.path(), &settings)?;
+            assert_eq!(cli.prompt().await?, "moly> ");
+            cli.send("/new\n").await?;
+            cli.prompt().await?;
+            assert_eq!(observer.config().await?.revision, 0);
+            cli.send("first\n").await?;
+            let (headers, body, stream) = http_request(&listener).await?;
+            assert!(headers.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+            let mut bearer = false;
+            for (name, value) in headers.lines().filter_map(|line| line.split_once(':')) {
+                assert!(!name.eq_ignore_ascii_case("x-api-key"));
+                assert!(!name.eq_ignore_ascii_case("x-opencode-session"));
+                if name.eq_ignore_ascii_case("authorization") {
+                    assert!(!bearer && value.trim() == "Bearer Fixture-Bearer");
+                    bearer = true;
+                }
+            }
+            assert!(bearer);
+            assert_eq!(body["model"], "environment-only");
+            assert!(!body.to_string().contains("Fixture-Bearer"));
+            if direct {
+                assert!(body.get("tools").is_none());
+            } else {
+                cli.session(&server).await?;
+                assert_eq!(body["tools"][0]["function"]["name"], "read_file");
+            }
+            respond(stream, 200, "done").await?;
+            assert_eq!(cli.prompt().await?, "done\nmoly> ");
+            cli.send("/quit\n").await?;
+            assert_eq!(cli.finish().await?, (String::new(), String::new()));
+            assert_eq!(observer.config().await?.revision, u64::from(!direct));
+        }
+        observer.close();
+        server.stop().await?;
+        Ok::<_, TestError>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn reattachment_preserves_the_servers_existing_gateway_and_credential()
+-> Result<(), TestError> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (directory, endpoint, mut server, listener, observer) = fixture(false).await?;
+        let other = TcpListener::bind("127.0.0.1:0").await?;
+        let mut first = gateway_cli(&endpoint, directory.path(), &listener, Some("original"))?;
+        first.prompt().await?;
+        first.send("first\n").await?;
+        let (headers, _, stream) = http_request(&listener).await?;
+        chat_headers::assert_gateway_auth(&headers, "original");
+        first.session(&server).await?;
+        respond(stream, 200, "done").await?;
+        first.prompt().await?;
+        first.send("/quit\n").await?;
+        first.finish().await?;
+        let before = observer.config().await?;
+        assert_eq!(before.revision, 1);
+
+        let mut next = gateway_cli(&endpoint, directory.path(), &other, Some("different"))?;
+        next.prompt().await?;
+        next.send("next\n").await?;
+        let (headers, _, stream) = tokio::select! {
+            request = http_request(&listener) => request?,
+            _ = other.accept() => return Err("redirected to attaching Client's endpoint".into()),
+        };
+        next.session(&server).await?;
+        chat_headers::assert_gateway_auth(&headers, "original");
+        respond(stream, 200, "done").await?;
+        assert_eq!(next.prompt().await?, "done\nmoly> ");
+        next.send("/quit\n").await?;
+        next.finish().await?;
+        let after = observer.config().await?;
+        assert_eq!(after.revision, before.revision);
+        assert!(after.config == before.config);
+        observer.close();
+        server.stop().await?;
+        Ok::<_, TestError>(())
+    })
+    .await?
 }
 
 #[tokio::test]
