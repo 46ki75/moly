@@ -3,7 +3,7 @@
 Status: experimental, in-memory, single-machine runtime with replaceable Provider
 processes. The Moly Provider Protocol (MPP) host boundary supports the Agent Server and
 explicit direct CLI model-only chat. The Session Store protocol has an internal
-process client and a test peer, not runtime persistence. The repository started empty; no implementation
+process client, a volatile reference executable and a test peer, not runtime persistence. The repository started empty; no implementation
 has been archived. See [verification results and limits](verification.md).
 
 Agent Server is the formal component name: it owns the agentic loop, coordinating
@@ -19,7 +19,7 @@ versioned data contract in `moly-protocol::history`, not MPP or an Agent Server
 runtime checkpoint. Pure JSONL codecs/validation preserve session IDs, typed entry
 ancestry, selected heads, and opaque Provider replay/continuation data. They do not
 activate sessions, reconstruct model context, persist credentials, or execute work.
-There is still no production Store, runtime save/resume, or direct-mode persistence.
+There is still no durable Store, runtime save/resume, or direct-mode persistence.
 
 The experimental [Moly Session Store Protocol (MSSP) v1](session-store-protocol.md)
 defines a separate boundary. `moly-protocol::store` checks individual payloads
@@ -42,12 +42,13 @@ These are history limits, independent of MPP framing and Agent Server event repl
 | `moly` | CLI executable; lazy backend selection, config resolution, UI, local direct context | Product / experimental, unpublished | `moly-client`, `moly-provider-client` |
 | `moly-client` | Agent Client SDK; public headless Agent Server API, private transport and callback dispatcher | SDK / experimental, unpublished | `moly-protocol` only |
 | `moly-provider-client` | Common MPP host SDK; explicit Provider child supervision and private STDIO transport | SDK / experimental, unpublished | `moly-protocol` only |
+| `moly-store` | Bundled volatile reference Store, private STDIO service | Protocol implementation / experimental, unpublished | Protocol only |
 | `moly-store-client` | Internal MSSP transport and explicitly selected Store process | Internal / experimental, unpublished | `moly-protocol` only |
 | `moly-server` | Agent Server executable; agentic-loop Core, credential authority, Provider host policy, executors, and Agent Server-side transport | Product / experimental, unpublished | `moly-protocol`, `moly-provider-client` |
 | `moly-provider-openai` | Standalone STDIO Model Provider; Chat Completions HTTP | Protocol implementation / experimental, unpublished | Protocol only |
 | `moly-provider-openai-codex` | Standalone STDIO Provider; ChatGPT OAuth and Responses SSE | Protocol implementation / experimental, unpublished | Protocol only |
 
-All four executable crates are binary-only. None depends on another executable
+All five executable crates are binary-only. None depends on another executable
 implementation, including for tests or by source inclusion. Client/Agent Server and
 host/Provider communication cross process protocol boundaries. The CLI uses
 `moly-client` for Agent Server access and `moly-provider-client` for explicit direct MPP
@@ -76,6 +77,7 @@ crates/
 │   ├── memory.rs      optional Client Executor over one in-memory document
 │   └── transport/     private client-side IPC, JSONL, duplex RPC
 ├── moly-provider-client/src/  public MPP operations; private framing/supervision
+├── moly-store/src/            bounded MSSP STDIO; private in-memory sessions
 ├── moly-store-client/src/     internal MSSP process client; no Store implementation
 ├── moly-server/src/
 │   ├── main.rs        Agent Server composition root
@@ -157,6 +159,11 @@ Session Store access remains Agent Server-only under [the requirements](REQUIREM
 Session Store integration, conversation persistence, and CLI save/resume are not implemented.
 The [append-only Store proposal](session-store.md) and its disposable
 experiments do not change the current ephemeral policy.
+
+The [volatile reference](session-store-protocol.md#volatile-reference-implementation)
+runs as `moly-store --memory`. It grants exclusive claims only inside its
+own process. Channel termination loses the entire instance; a fresh process
+cannot recover it. Neither the CLI nor the Agent Server starts it yet.
 
 The internal `moly-store-client` is reserved for the Agent Server. No product
 links it yet. Unlike a one-shot Provider invocation, `StoreClient` keeps

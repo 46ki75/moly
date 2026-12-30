@@ -2,8 +2,8 @@
 
 Keep this directory outside implementation archives.
 
-- `architecture/`: dependency graph checks for eight crates: protocol, two distinct
-  SDKs, an internal Store client, and four binary-only products. CLI uses Agent Client and MPP SDKs; Agent Server
+- `architecture/`: dependency graph checks for nine crates: protocol, two distinct
+  SDKs, an internal Store client, and five binary-only executables. CLI uses Agent Client and MPP SDKs; Agent Server
   uses protocol and MPP SDK, never Agent Client SDK. Each SDK and bundled Provider
   uses only protocol among project crates; only Providers own upstream HTTP/OAuth.
 - `protocol/`: framing and duplex contract tests for the Agent Client SDK and Agent Server
@@ -64,6 +64,13 @@ per process with empty options and no credentials; it checks structural links,
 not every typed history rule or aggregate snapshot size. Rust validates the
 restored snapshot. This does not test a production transport, concurrent
 processes, persistent storage, live activation or a remote service.
+
+Run `cargo test --locked -p moly-store` to exercise the same
+[process suite](session-store/interop.rs) against the bundled Rust
+[volatile reference](../docs/session-store-protocol.md#volatile-reference-implementation).
+Unlike the Python fixture it validates the complete v1 snapshot before
+publishing a change. A reduced-capacity unit test checks instance-wide
+accounting and retries. Neither process provides durable storage.
 
 Run `cargo test --locked -p moly-store-client` for the internal process host.
 These tests use the same volatile peer and an independent [fault script](session-store/fault.py).

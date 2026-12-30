@@ -1,10 +1,9 @@
-//! Rust MSSP codec against the independent, volatile Python peer.
+//! Shared black-box MSSP tests against a fresh volatile process per case.
 use moly_protocol::{history::ConversationHistory, store};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    path::Path,
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -489,7 +488,101 @@ fn rejects_dangling_parent_and_duplicate_result_on_one_branch_atomically() {
         assert!(peer.call("store.inspect", &session) == before);
         commit["entries"] = records(&entries);
         peer.write("store.commit", &commit, "10");
-        assert!(peer.call("store.inspect", &session)["summary"]["count"] == 6);
+        let before = peer.call("store.inspect", &session);
+        assert!(before["summary"]["count"] == 6);
+        let page = json!({"session_id":commit["session_id"],"revision":"10","offset":0,"limit":64});
+        let saved = peer.call("store.read", &page);
+        assert!(saved["entries"] == records(&entries));
+
+        // Keep 10 selected while appending below 9 on the other branch.
+        // Its earlier result for call-a still rules out another on this path.
+        let mut result = entries[4].clone();
+        assert!(result["sequence"] == 9 && result["data"]["call_id"] == "call-a");
+        result["parent_id"] = result["id"].clone();
+        result["id"] = json!(operation(11));
+        result["sequence"] = json!(11);
+        commit["base_revision"] = json!("10");
+        commit["revision"] = json!("11");
+        commit["operation_id"] = json!(operation(2));
+        commit["entries"] = json!([result.to_string()]);
+        peer.reject("store.commit", &commit, "invalid_params");
+        assert!(peer.call("store.inspect", &session) == before);
+        assert!(peer.call("store.read", &page) == saved);
+        result["data"]["call_id"] = json!("call-b");
+        commit["entries"] = json!([result.to_string()]);
+        peer.write("store.commit", &commit, "11");
+        let after = peer.call("store.inspect", &session);
+        assert!(after["summary"]["head"] == commit["head"] && after["summary"]["count"] == 7);
+    });
+}
+
+#[test]
+fn volatile_configuration_refuses_options_or_credentials_without_binding() {
+    with_peer(|peer| {
+        peer.call(
+            "initialize",
+            &json!({"protocol_version":1,"history_version":1}),
+        );
+        for (options, credential) in [
+            (json!({"unknown":true}), Value::Null),
+            (json!({}), json!("fixture")),
+        ] {
+            let config = json!({"namespace":"fixture","options":options,"credential":credential});
+            peer.reject("store.configure", &config, "invalid_params");
+            peer.reject(
+                "store.list",
+                &json!({"after":null,"limit":1}),
+                "not_configured",
+            );
+        }
+        let reply = peer.call(
+            "store.configure",
+            &json!({"namespace":"other","options":{},"credential":null}),
+        );
+        assert!(reply == json!({"namespace":"other","durability":"volatile"}));
+    });
+}
+
+#[test]
+fn claims_are_session_scoped_and_changed_retries_cannot_rewrite_history() {
+    with_peer(|peer| {
+        let mut commit = owned(peer);
+        let first = json!({"session_id":commit["session_id"]});
+        let second = json!({"session_id":OTHER});
+        let header = json!({"type":"session","format_version":1,"session_id":OTHER,
+            "created_at_ms":0,"scope":"full_tree"})
+        .to_string();
+        let mut create = json!({"session_id":OTHER,"operation_id":operation(0),"header":header});
+        peer.write("store.create", &create, "0");
+        let acquired = peer.call("store.acquire", &second);
+        let mut alternate = commit.clone();
+        alternate["session_id"] = json!(OTHER);
+        peer.reject("store.commit", &alternate, "stale_owner");
+        let wrong_release = json!({"session_id":OTHER,"claim":commit["claim"]});
+        peer.reject("store.release", &wrong_release, "stale_owner");
+        assert!(peer.call("store.inspect", &second)["summary"] == acquired["summary"]);
+        alternate["claim"] = acquired["claim"].clone();
+        alternate["revision"] = json!("3");
+        peer.write("store.commit", &alternate, "3");
+        let mut changed = alternate.clone();
+        changed["base_revision"] = json!("1");
+        peer.reject("store.commit", &changed, "operation_conflict");
+        changed = alternate.clone();
+        changed["revision"] = json!("4");
+        peer.reject("store.commit", &changed, "operation_conflict");
+        create["operation_id"] = alternate["operation_id"].clone();
+        peer.reject("store.create", &create, "operation_conflict");
+        peer.write("store.commit", &alternate, "3");
+        // Same operation IDs in the other tree are unrelated.
+        let entry = json!({"type":"entry","id":OTHER,"parent_id":null,"sequence":1,
+            "timestamp_ms":0,"data":{"kind":"user","text":"fixture"}});
+        commit["entries"] = json!([entry.to_string()]);
+        peer.write("store.commit", &commit, "1");
+        assert!(peer.call("store.inspect", &first)["summary"]["count"] == 1);
+        let summary = peer.call("store.inspect", &second);
+        assert!(summary["summary"]["count"] == 0 && summary["summary"]["revision"] == "3");
+        let beyond = json!({"session_id":OTHER,"revision":"3","offset":1,"limit":1});
+        peer.reject("store.read", &beyond, "invalid_params");
     });
 }
 
@@ -537,6 +630,17 @@ fn peer_preserves_maximum_v1_record_with_opaque_floats() {
     });
 }
 
+pub(super) fn full_assistant(id: &str, extra: usize) -> String {
+    // The compact v1 serializer writes both missing fields as explicit nulls.
+    let mut value = json!({"type":"entry","id":id,"parent_id":null,"sequence":1,"timestamp_ms":0,
+        "data":{"kind":"assistant","text":"","tool_calls":[]}});
+    let growth = r#","metadata":null,"attribution":null"#.len();
+    value["data"]["text"] = json!("a".repeat(
+        moly_protocol::history::MAX_RECORD_BYTES - value.to_string().len() - growth + extra
+    ));
+    value.to_string()
+}
+
 #[test]
 fn peer_refuses_oversized_v1_encoding_before_publication() {
     with_peer(|peer| {
@@ -548,7 +652,7 @@ fn peer_refuses_oversized_v1_encoding_before_publication() {
             commit["entries"] = json!([bad.to_string()]);
             peer.raw_rejection("store.commit", &commit, store::Code::InvalidParams);
         }
-        commit["entries"] = json!([super::codec::full_assistant(OTHER, 1)]);
+        commit["entries"] = json!([full_assistant(OTHER, 1)]);
         peer.raw_rejection("store.commit", &commit, store::Code::InvalidParams);
         let session = json!({"session_id":commit["session_id"]});
         assert!(peer.call("store.inspect", &session)["summary"]["revision"] == "0");
@@ -556,25 +660,12 @@ fn peer_refuses_oversized_v1_encoding_before_publication() {
 }
 
 fn with_peer(exercise: impl FnOnce(&mut Peer) + Send + 'static) {
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/session-store/peer.py");
-    let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
-    command.env_clear().env(
-        "PATH",
-        std::env::var_os("PATH").expect("Python 3 required on PATH"),
-    );
-    #[cfg(windows)]
-    if let Some(root) = std::env::var_os("SystemRoot") {
-        command.env("SystemRoot", root);
-    }
-    let child = command
-        .arg("-I")
-        .arg(script)
+    let child = super::peer()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn();
-    let mut child = Reap(checked(child, "launch Python peer"));
+    let mut child = Reap(checked(child, "launch Store peer"));
     let input = child.0.stdin.take().expect("piped stdin");
     let output = BufReader::new(child.0.stdout.take().expect("piped stdout"));
     // Keep the deadline independent of both pipe directions, including EOF.

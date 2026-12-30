@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/moly", "crates/moly-client", "crates/moly-server", "crates/moly-protocol", "crates/moly-provider-openai", "crates/moly-provider-openai-codex", "crates/moly-provider-client", "crates/moly-store-client"]
+members = ["crates/moly", "crates/moly-client", "crates/moly-server", "crates/moly-protocol", "crates/moly-provider-openai", "crates/moly-provider-openai-codex", "crates/moly-provider-client", "crates/moly-store-client", "crates/moly-store"]
 exclude = ["archive"]
 resolver = "3"
 

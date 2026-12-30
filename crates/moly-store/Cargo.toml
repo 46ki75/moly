@@ -1,0 +1,19 @@
+[package]
+name = "moly-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.moly]
+surface = "implementation"
+stability = "experimental"
+
+[dependencies]
+moly-protocol.workspace = true
+uuid.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

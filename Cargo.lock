@@ -740,6 +740,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "moly-store"
+version = "0.1.0"
+dependencies = [
+ "moly-protocol",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "moly-store-client"
 version = "0.1.0"
 dependencies = [
