@@ -32,11 +32,89 @@ pub(super) struct Batch<'a> {
     index: usize,
 }
 
-fn user(text: &str) -> Result<(), HistoryError> {
-    if !(1..=65_536).contains(&text.len()) {
-        return Err(InvalidData);
+impl HistoryEntry {
+    // Also used by the Store codec when adjacent entries are on other pages.
+    // Only full-tree validation can supply a tighter negotiated output bound.
+    pub(super) fn check_fields(&self, output_limit: usize) -> Result<(), HistoryError> {
+        if self.parent_id == Some(self.id)
+            || self.parent_id.is_none() && !matches!(self.data, EntryData::Start { .. })
+        {
+            return Err(InvalidReference);
+        }
+        match &self.data {
+            EntryData::Start { text } | EntryData::Steer { text } => {
+                if !(1..=65_536).contains(&text.len()) {
+                    return Err(InvalidData);
+                }
+            }
+            EntryData::Assistant {
+                text,
+                tool_calls,
+                metadata,
+                attribution,
+            } => {
+                if tool_calls.len() > 32 {
+                    return Err(LimitExceeded);
+                }
+                validation::assistant(text, tool_calls, metadata, attribution)?;
+            }
+            EntryData::Admit {
+                assistant_id,
+                max_output_bytes,
+            } => {
+                if self.parent_id != Some(*assistant_id)
+                    || !(1..=32).contains(&max_output_bytes.len())
+                {
+                    return Err(InvalidReference);
+                }
+                if max_output_bytes
+                    .iter()
+                    .any(|&bound| !(1..=MAX_OUTPUT_BYTES).contains(&(bound as usize)))
+                {
+                    return Err(InvalidData);
+                }
+            }
+            EntryData::Dispatch {
+                assistant_id,
+                call_index,
+            } => {
+                if *assistant_id == self.id
+                    || Some(*assistant_id) == self.parent_id
+                    || *call_index >= 32
+                {
+                    return Err(InvalidReference);
+                }
+            }
+            EntryData::ToolResult {
+                dispatch_id,
+                output,
+            } => {
+                if Some(*dispatch_id) != self.parent_id {
+                    return Err(InvalidReference);
+                }
+                validation::value_depth(output)?;
+                if codec::compact_size(output)? > output_limit {
+                    return Err(LimitExceeded);
+                }
+            }
+            EntryData::End {
+                run_id,
+                disposition,
+            } => {
+                if *run_id == self.id
+                    || (*disposition == Disposition::Completed && Some(*run_id) == self.parent_id)
+                {
+                    return Err(InvalidReference);
+                }
+            }
+            EntryData::Acknowledge { dispatch_id } => {
+                if Some(*dispatch_id) != self.parent_id {
+                    return Err(InvalidReference);
+                }
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 impl<'a> State<'a> {
@@ -64,14 +142,21 @@ impl<'a> State<'a> {
         entry: &'a HistoryEntry,
         parent: Option<&HistoryEntry>,
     ) -> Result<(), HistoryError> {
+        let output_limit = match self {
+            Self::Open {
+                phase: Phase::Dispatched(batch),
+                ..
+            } => batch.bounds[batch.index] as usize,
+            _ => MAX_OUTPUT_BYTES,
+        };
+        entry.check_fields(output_limit)?;
         match &entry.data {
-            EntryData::Start { text } => {
+            EntryData::Start { .. } => {
                 if !matches!(self, Self::Idle)
                     || parent.is_some_and(|p| !matches!(p.data, EntryData::End { .. }))
                 {
                     return Err(InvalidReference);
                 }
-                user(text)?;
                 *self = Self::Open {
                     start: entry.id,
                     tip: entry.id,
@@ -79,9 +164,7 @@ impl<'a> State<'a> {
                 };
             }
             EntryData::Acknowledge { dispatch_id } => {
-                if self.unacknowledged() != Some(*dispatch_id)
-                    || entry.parent_id != Some(*dispatch_id)
-                {
+                if self.unacknowledged() != Some(*dispatch_id) {
                     return Err(InvalidReference);
                 }
                 // This administrative leaf never becomes the execution tip.
@@ -132,23 +215,8 @@ impl<'a> Phase<'a> {
 
     fn step(&self, tip: EntryId, data: &'a EntryData) -> Result<Self, HistoryError> {
         match (self, data) {
-            (Self::AfterBatch, EntryData::Steer { text }) => {
-                user(text)?;
-                Ok(Self::Model)
-            }
-            (
-                Self::Model | Self::AfterBatch,
-                EntryData::Assistant {
-                    text,
-                    tool_calls,
-                    metadata,
-                    attribution,
-                },
-            ) => {
-                if tool_calls.len() > 32 {
-                    return Err(LimitExceeded);
-                }
-                validation::assistant(text, tool_calls, metadata, attribution)?;
+            (Self::AfterBatch, EntryData::Steer { .. }) => Ok(Self::Model),
+            (Self::Model | Self::AfterBatch, EntryData::Assistant { tool_calls, .. }) => {
                 if tool_calls.is_empty() {
                     Ok(Self::Answer)
                 } else {
@@ -158,18 +226,11 @@ impl<'a> Phase<'a> {
             (
                 Self::Proposed(count),
                 EntryData::Admit {
-                    assistant_id,
-                    max_output_bytes,
+                    max_output_bytes, ..
                 },
             ) => {
-                if *assistant_id != tip || max_output_bytes.len() != *count {
+                if max_output_bytes.len() != *count {
                     return Err(InvalidReference);
-                }
-                if max_output_bytes
-                    .iter()
-                    .any(|&limit| !(1..=MAX_OUTPUT_BYTES).contains(&(limit as usize)))
-                {
-                    return Err(InvalidData);
                 }
                 Ok(Self::Ready(Batch {
                     assistant: tip,
@@ -186,17 +247,7 @@ impl<'a> Phase<'a> {
             ) if batch.assistant == *assistant_id && batch.index == *call_index as usize => {
                 Ok(Self::Dispatched(*batch))
             }
-            (
-                Self::Dispatched(batch),
-                EntryData::ToolResult {
-                    dispatch_id,
-                    output,
-                },
-            ) if tip == *dispatch_id => {
-                validation::value_depth(output)?;
-                if codec::compact_size(output)? > batch.bounds[batch.index] as usize {
-                    return Err(LimitExceeded);
-                }
+            (Self::Dispatched(batch), EntryData::ToolResult { .. }) => {
                 let index = batch.index + 1;
                 if index == batch.bounds.len() {
                     Ok(Self::AfterBatch)

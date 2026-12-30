@@ -2,7 +2,7 @@
 use moly_protocol::{
     SessionId,
     model::ComponentCommand,
-    store::{Claim, Code, Command, Durability, OperationId, Revision},
+    store::{Claim, Code, Command, Durability, HistoryVersion, OperationId, Reply, Revision},
 };
 use moly_store_client::{Config, Error, StoreClient};
 use serde_json::json;
@@ -72,8 +72,14 @@ fn marked(peer: &ComponentCommand, scenario: &str, path: &Path) -> Test<Config> 
     Ok(binding)
 }
 
+const CREDENTIAL: &str = "synthetic-store-credential";
+
 async fn launch(config: Config) -> Result<StoreClient, Error> {
-    StoreClient::launch(config, Some("synthetic-store-credential".into())).await
+    StoreClient::launch(config, Some(CREDENTIAL.into())).await
+}
+
+async fn launch_v2(config: Config) -> Result<StoreClient, Error> {
+    StoreClient::launch_with_history(config, Some(CREDENTIAL.into()), HistoryVersion::V2).await
 }
 
 #[tokio::test]
@@ -157,6 +163,10 @@ async fn require_role_and_both_versions_before_configuration_and_pin_binding() -
             );
         }
         assert!(matches!(
+            launch_v2(config(&peer, "v2_wrong_echo")).await,
+            Err(Error::Incompatible)
+        ));
+        assert!(matches!(
             launch(config(&peer, "namespace")).await,
             Err(Error::Protocol)
         ));
@@ -183,14 +193,18 @@ fn create() -> Command {
 }
 
 fn commit() -> Command {
+    commit_with(SessionId::new(), Claim(SessionId::new().0), vec![])
+}
+
+fn commit_with(session_id: SessionId, claim: Claim, entries: Vec<String>) -> Command {
     Command::Commit {
-        session_id: SessionId::new(),
-        claim: Claim(SessionId::new().0),
+        session_id,
+        claim,
         operation_id: OperationId(SessionId::new().0),
         base_revision: Revision(0),
         revision: Revision(1),
         head: None,
-        entries: vec![],
+        entries,
     }
 }
 
@@ -200,6 +214,58 @@ fn list(limit: u32) -> Command {
 
 async fn fenced(client: &mut StoreClient) {
     assert!(matches!(client.request(list(1)).await, Err(Error::Closed)));
+}
+
+#[tokio::test]
+async fn pinned_history_rejects_wrong_commits_locally_and_wrong_pages_permanently() -> Test {
+    bounded(async {
+        let peer = peer().await?;
+        let dir = tempfile::tempdir()?;
+        for (scenario, kind, wrong_kind) in [
+            ("history_v1", "user", "start"),
+            ("history_v2", "start", "user"),
+        ] {
+            let marker = dir.path().join(scenario);
+            let binding = marked(&peer, scenario, &marker)?;
+            let mut client = if scenario == "history_v1" {
+                launch(binding).await?
+            } else {
+                launch_v2(binding).await?
+            };
+            let session_id = SessionId::new();
+            let acquired = client.request(Command::Acquire { session_id }).await?;
+            let Reply::Acquired { claim, .. } = acquired else {
+                return Err("missing claim".into());
+            };
+            let id = SessionId::new();
+            let entry = |kind: &str| {
+                json!({"type":"entry","id":id,"parent_id":null,"sequence":1,
+                    "timestamp_ms":0,"data":{"kind":kind,"text":"fixture"}})
+                .to_string()
+            };
+            let append = |kind| commit_with(session_id, claim, vec![entry(kind)]);
+            assert!(matches!(
+                client.request(append(wrong_kind)).await,
+                Err(Error::InvalidRequest)
+            ));
+            assert!(!client.is_closed());
+            client.request(append(kind)).await?;
+            let read = Command::Read {
+                session_id,
+                revision: Revision(1),
+                offset: 0,
+                limit: 1,
+            };
+            let page = client.request(read.clone()).await?;
+            assert!(matches!(page, Reply::Page { entries, .. } if entries == [entry(kind)]));
+            assert!(matches!(client.request(read).await, Err(Error::Protocol)));
+            assert!(marker.is_file());
+            assert!(client.is_closed());
+            fenced(&mut client).await;
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]
@@ -237,7 +303,7 @@ async fn process_crash_binding_requires_a_matching_durable_revision() -> Test {
             binding.durability = Durability::ProcessCrash;
             let mut client = launch(binding).await?;
             let receipt = client.request(write.clone()).await?;
-            assert!(matches!(receipt,moly_protocol::store::Reply::Receipt {
+            assert!(matches!(receipt,Reply::Receipt {
                 revision,durable_through:Some(through),..
             } if revision==through));
             assert!(matches!(client.request(write).await, Err(Error::Uncertain)));

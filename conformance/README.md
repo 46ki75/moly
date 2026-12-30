@@ -66,7 +66,10 @@ tests revision fences, retry identity, ownership changes and discovery, and
 checks malformed replies and size limits. The fixture is one volatile namespace
 per process with empty options and no credentials; it checks structural links,
 not every typed history rule or aggregate snapshot size. Rust validates the
-restored snapshot. This does not test a production transport, concurrent
+restored snapshot. [Negotiation cases](session-store/negotiation.rs) check
+both history versions through the Rust codec; the Python reference and
+bundled Stores currently implement history v1 only. This does not test
+a production transport, concurrent
 processes, persistent storage, live activation or a remote service.
 
 Run `cargo test --locked -p moly-store` to exercise the same
@@ -93,6 +96,8 @@ Run `cargo test --locked -p moly-store-client` for the internal process host.
 These tests use the same volatile peer and an independent [fault script](session-store/fault.py).
 They exercise explicit launch, credential and environment separation,
 reacquisition, cancellation, damaged write receipts and direct child lifetime.
+The scripted child also exercises opt-in history v2 and refusal of mismatched
+handshakes and pages. It is not a v2 Store implementation.
 Neither an Agent Server nor a persistent backend is involved.
 
 ## Session Store experiment

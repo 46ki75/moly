@@ -1,6 +1,7 @@
 //! Experimental Moly Session Store Protocol (MSSP) v1, not a storage client.
 //!
-//! Use [`Request::decode`] and [`Request::decode_reply`] on complete frames
+//! Use [`Request::decode_initial`], [`Request::decode_for`] and
+//! [`Request::decode_reply`] on complete frames
 //! **excluding** LF. Serde alone does not validate protocol or history semantics.
 //! Callers enforce channel order, ownership, timeouts and durable reconciliation.
 //! No request, reply, credential, history or claim should be logged.
@@ -20,6 +21,26 @@ pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum sessions per list or entries per read or commit.
 pub const MAX_ITEMS: usize = 64;
+
+/// Portable history codec selected by the host for the life of one MSSP channel.
+/// Versions are independent of MSSP and are never inferred from stored data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryVersion {
+    /// Original portable tree, not run evidence.
+    V1,
+    /// Full-tree run, admission and tool attempt evidence.
+    V2,
+}
+
+impl HistoryVersion {
+    /// Version offered and confirmed in `initialize`.
+    pub const fn number(self) -> u16 {
+        match self {
+            Self::V1 => crate::history::FORMAT_VERSION,
+            Self::V2 => crate::history::v2::FORMAT_VERSION,
+        }
+    }
+}
 
 /// Full-range commit counter. Encoded as canonical unsigned decimal text.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -348,6 +369,7 @@ pub enum Phase {
 
 /// Single validated call. Channel sequencing remains the transport's job.
 pub struct Request {
+    history: HistoryVersion,
     id: u32,
     command: Command,
 }

@@ -39,8 +39,9 @@ authority, Provider binding, credentials or queue state are derived from it.
 The experimental [Moly Session Store Protocol (MSSP) v1](session-store-protocol.md)
 defines a separate boundary. `moly-protocol::store` checks individual payloads
 (up to 4 MiB excluding LF) and correlates replies, not transport, channel
-state or ownership. Commits and pages carry at most 64 history v1 entry
-strings totaling at most 1 MiB decoded. Full-tree validation still requires
+state or ownership. The codec and process client can pin history v1 or v2
+for a whole channel. The bundled Stores still negotiate only history v1.
+Commits and pages carry at most 64 entry strings totaling at most 1 MiB decoded. Full-tree validation still requires
 the session header, all pages and selection. Frame limits bound encoded bytes,
 not intermediate JSON allocations.
 

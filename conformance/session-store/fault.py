@@ -55,12 +55,16 @@ def dispatch_marker():
     marker = path
 
 
+def volatile_receipt(params):
+    return {"session_id": params["session_id"], "operation_id": params["operation_id"],
+            "revision": params.get("revision", "0"), "durable_through": None}
+
+
 def write_fault():
     request = receive("store.create", "store.commit")
     rpc_id = request["id"]
     params = request["params"]
-    receipt = {"session_id": params["session_id"], "operation_id": params["operation_id"],
-               "revision": params.get("revision", "0"), "durable_through": None}
+    receipt = volatile_receipt(params)
     if SCENARIO == "wrong_id":
         rpc_id += 1
     elif SCENARIO == "wrong_operation":
@@ -86,6 +90,27 @@ def write_fault():
         send(frame)
 
 
+def history_pages(session, history):
+    # Local preflight must not dispatch a bad entry or consume an RPC ID.
+    params = receive("store.commit", rpc_id=4)["params"]
+    assert params["session_id"] == session
+    entry, = params["entries"]
+    record = json.loads(entry)
+    kind, wrong_kind = ("user", "start") if history == 1 else ("start", "user")
+    assert record["data"]["kind"] == kind
+    send(response(4, volatile_receipt(params)))
+    read = dict(session_id=session, revision="1", offset=0, limit=1)
+    page = dict(session_id=session, revision="1", offset=0, head=None, count=1,
+                entries=[entry], next_offset=None)
+    assert receive("store.read", rpc_id=5)["params"] == read
+    send(response(5, page))
+    assert receive("store.read", rpc_id=6)["params"] == read
+    record["data"]["kind"] = wrong_kind
+    page["entries"] = [json.dumps(record)]
+    dispatch_marker()
+    send(response(6, page))
+
+
 def main():
     assert sys.flags.no_site and "site" not in sys.modules
     assert sys.flags.isolated and sys.argv[1] == "literal $STORE_EXPLICIT %STORE_EXPLICIT% ; &"
@@ -94,16 +119,19 @@ def main():
     assert os.name == "nt" or "PATH" not in os.environ
     assert all(CREDENTIAL not in arg for arg in sys.argv)
     assert all(CREDENTIAL not in item for item in (*os.environ.keys(), *os.environ.values()))
-    versions = {"protocol_version": 1, "history_version": 1}
+    history = 2 if SCENARIO in ("history_v2", "v2_wrong_echo") else 1
+    versions = {"protocol_version": 1, "history_version": history}
     assert receive("initialize", rpc_id=1)["params"] == versions
     if SCENARIO == "initialize_gate":
         gate().recv(1)
         return
     hello = {"role": "session_store", **versions}
-    if SCENARIO in hello:
+    if SCENARIO == "v2_wrong_echo":
+        hello["history_version"] = 1
+    elif SCENARIO in hello:
         hello[SCENARIO] = "model_provider" if SCENARIO == "role" else 2
     send(response(1, hello))
-    if SCENARIO in hello:
+    if SCENARIO in hello or SCENARIO == "v2_wrong_echo":
         return
     assert receive("store.configure", rpc_id=2)["params"] == {
         "namespace": "fixture", "options": {"synthetic": True}, "credential": CREDENTIAL,
@@ -150,14 +178,16 @@ def main():
         gate().recv(1)
     elif SCENARIO in ("stale_owner", "revision_conflict"):
         reject(receive("store.commit")["id"], SCENARIO)
-    elif SCENARIO == "retirement":
+    elif SCENARIO in ("retirement", "history_v1", "history_v2"):
         req = receive("store.acquire")
         session = req["params"]["session_id"]
-        header = dict(type="session", format_version=1, session_id=session,
+        header = dict(type="session", format_version=history, session_id=session,
                       created_at_ms=0, scope="full_tree")
         summary = dict(session_id=session, revision="0", head=None, count=0, availability="in_use")
         send(response(req["id"], dict(summary=summary, header=json.dumps(header),
                                       claim="00000000-0000-4000-8000-000000000001")))
+        if SCENARIO != "retirement":
+            return history_pages(session, history)
         reject(receive("store.inspect")["id"], "not_found")
         reject(receive("store.inspect")["id"], "denied")
     elif SCENARIO == "release":

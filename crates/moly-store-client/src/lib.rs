@@ -18,9 +18,8 @@
 //! binding and even prevent runtime shutdown. Budget for overlapping cleanup.
 //! Dropping a dispatched request retires the child; it does not roll back a write.
 use moly_protocol::{
-    history::FORMAT_VERSION,
     model::ComponentCommand,
-    store::{Code, Command, Durability, PROTOCOL_VERSION, Reply, Request},
+    store::{Code, Command, Durability, HistoryVersion, PROTOCOL_VERSION, Reply, Request},
 };
 use serde_json::Value;
 use std::time::Duration;
@@ -85,29 +84,41 @@ pub enum Error {
 pub struct StoreClient {
     process: Option<Process>,
     last_id: u32,
+    history: HistoryVersion,
     durability: Durability,
 }
 
 impl StoreClient {
-    /// Start an isolated child, negotiate, then bind the namespace. A Store
-    /// credential, if needed, is sent only after confirming the MSSP handshake.
-    /// The caller supplies a Store-only slot, never a Provider credential.
+    /// Launch with history v1. See [`Self::launch_with_history`].
     pub async fn launch(config: Config, credential: Option<String>) -> Result<Self, Error> {
+        Self::launch_with_history(config, credential, HistoryVersion::V1).await
+    }
+
+    /// Start an isolated child and pin one history version without fallback.
+    /// Send configuration and the optional Store-only credential (never a Provider
+    /// credential) only after confirming the role and both versions.
+    pub async fn launch_with_history(
+        config: Config,
+        credential: Option<String>,
+        history: HistoryVersion,
+    ) -> Result<Self, Error> {
         let Config {
             command,
             namespace,
             options,
             durability,
         } = config;
-        let init = Request::new(
+        let init = Request::new_for(
+            history,
             1,
             Command::Initialize {
                 protocol_version: PROTOCOL_VERSION,
-                history_version: FORMAT_VERSION,
+                history_version: history.number(),
             },
         )
         .map_err(|_| Error::InvalidConfig)?;
-        let configure = Request::new(
+        let configure = Request::new_for(
+            history,
             2,
             Command::Configure {
                 namespace,
@@ -122,6 +133,7 @@ impl StoreClient {
         Ok(Self {
             process: Some(child),
             last_id: 2,
+            history,
             durability,
         })
     }
@@ -154,7 +166,8 @@ impl StoreClient {
             self.process.take();
             return Err(Error::Closed);
         };
-        let call = Request::new(id, command).map_err(|_| Error::InvalidRequest)?;
+        let call =
+            Request::new_for(self.history, id, command).map_err(|_| Error::InvalidRequest)?;
         let bytes = call.encode().map_err(|_| Error::InvalidRequest)?;
 
         // Own both pipe halves across every await. If this future is dropped

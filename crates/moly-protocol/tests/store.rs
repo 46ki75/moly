@@ -3,6 +3,8 @@
 mod codec;
 #[path = "../../../conformance/session-store/interop.rs"]
 mod interop;
+#[path = "../../../conformance/session-store/negotiation.rs"]
+mod negotiation;
 
 fn peer() -> interop::Fixture {
     use std::{path::Path, process::Command};

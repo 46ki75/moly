@@ -238,20 +238,30 @@ mod interpreter;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use moly_protocol::store::Command as Call;
+    use moly_protocol::store::{Command as Call, HistoryVersion, encode_error};
     use serde_json::json;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn recording_writer_receives_only_initialize_on_handshake_failure()
     -> Result<(), WireError> {
-        let init = Request::new(
+        check_failed_handshakes(HistoryVersion::V1, 2).await?;
+        check_failed_handshakes(HistoryVersion::V2, 1).await
+    }
+
+    async fn check_failed_handshakes(
+        history: HistoryVersion,
+        wrong_history: u16,
+    ) -> Result<(), WireError> {
+        let init = Request::new_for(
+            history,
             1,
             Call::Initialize {
                 protocol_version: 1,
-                history_version: 1,
+                history_version: history.number(),
             },
         )?;
-        let configure = Request::new(
+        let configure = Request::new_for(
+            history,
             2,
             Call::Configure {
                 namespace: "fixture".into(),
@@ -262,16 +272,22 @@ mod tests {
         let mut expected = init.encode()?;
         expected.push(b'\n');
         let valid = json!({"type":"response","id":1,"version":1,
-            "result":{"role":"session_store","protocol_version":1,"history_version":1}});
-        let mut cases = vec![format!("{valid}\n{{"), format!("{valid}\n{{}}\n")];
-        for field in ["role", "protocol_version", "history_version"] {
+            "result":{"role":"session_store","protocol_version":1,"history_version":history.number()}});
+        let mut refusal = encode_error(1, Code::IncompatibleVersion)?;
+        refusal.push(b'\n');
+        let mut cases = vec![
+            format!("{valid}\n{{").into_bytes(),
+            format!("{valid}\n{{}}\n").into_bytes(),
+            refusal,
+        ];
+        for (field, value) in [
+            ("role", json!("server")),
+            ("protocol_version", json!(2)),
+            ("history_version", json!(wrong_history)),
+        ] {
             let mut bad = valid.clone();
-            bad["result"][field] = if field == "role" {
-                json!("server")
-            } else {
-                json!(2)
-            };
-            cases.push(format!("{bad}\n"));
+            bad["result"][field] = value;
+            cases.push(format!("{bad}\n").into_bytes());
         }
         for raw in cases {
             let (receiver, mut sender) = tokio::io::simplex(4096);
@@ -284,7 +300,7 @@ mod tests {
             let (result, sent) = tokio::join!(
                 biased;
                 channel.bind(&init,&configure,configure.encode()?,Durability::Volatile),
-                sender.write_all(raw.as_bytes())
+                sender.write_all(&raw)
             );
             assert!(sent.is_ok());
             assert_eq!(result, Err(Error::Incompatible));
@@ -493,6 +509,7 @@ mod tests {
             let mut client = crate::StoreClient {
                 process: Some(channel),
                 last_id: 2,
+                history: HistoryVersion::V1,
                 durability: Durability::Volatile,
             };
             let result = timeout(HANDSHAKE, client.wait_for_loss()).await;
@@ -597,6 +614,7 @@ for line in sys.stdin.buffer:
         let mut client = crate::StoreClient {
             process: Some(channel),
             last_id: 2,
+            history: HistoryVersion::V1,
             durability: Durability::Volatile,
         };
         let list = Call::List {
@@ -635,6 +653,7 @@ for line in sys.stdin.buffer:
         let mut client = crate::StoreClient {
             process: Some(child),
             last_id: 2,
+            history: HistoryVersion::V1,
             durability: Durability::ProcessCrash,
         };
         let session_id = SessionId::new();

@@ -64,7 +64,7 @@
     "Namespace": {"type": "string", "minLength": 1, "maxLength": 64, "not": {"pattern": "[^a-zA-Z0-9_-]"}},
     "Record": {
       "type": "string", "minLength": 1, "maxLength": 1048576, "not": {"pattern": "[\r\n]"},
-      "description": "Preserve the exact decoded string. Validate one typed history v1 JSON record of at most 1048576 UTF-8 bytes, including strict duplicate-key, exact u64, opaque data and nesting rules."
+      "description": "Preserve the exact decoded string. Validate one typed JSON record of the negotiated history version (1 or 2) of at most 1048576 UTF-8 bytes, including strict duplicate-key, exact u64, opaque data and nesting rules."
     },
     "Header": {
       "$ref": "#/$defs/Record",
@@ -77,12 +77,12 @@
     "Initialize": {
       "type": "object", "additionalProperties": false,
       "required": ["protocol_version", "history_version"],
-      "properties": {"protocol_version": {"const": 1}, "history_version": {"const": 1}}
+      "properties": {"protocol_version": {"const": 1}, "history_version": {"enum": [1, 2]}}
     },
     "Initialized": {
       "type": "object", "additionalProperties": false,
       "required": ["role", "protocol_version", "history_version"],
-      "properties": {"role": {"const": "session_store"}, "protocol_version": {"const": 1}, "history_version": {"const": 1}}
+      "properties": {"role": {"const": "session_store"}, "protocol_version": {"const": 1}, "history_version": {"enum": [1, 2]}}
     },
     "Configure": {
       "type": "object", "additionalProperties": false,

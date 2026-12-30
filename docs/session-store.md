@@ -303,7 +303,8 @@ trees. A checkpoint is separate again.
 
 The [wire conformance tests](../conformance/README.md#session-store-protocol)
 cover v1 records with a non-Rust peer and both bundled backends.
-Negotiate support for the new history version, add warned prefix recovery
+The host can also explicitly request history v2. Add matching support in
+the bundled Stores and peer, add warned prefix recovery
 and exercise persistence through the Agent Server. Verify the CLI default and opt-out together,
 including unsupported peers, unavailable bindings and no Store access
 for `--no-session`. The [current probes](../conformance/README.md#session-store-experiment)
