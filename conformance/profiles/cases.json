@@ -1,0 +1,56 @@
+[
+  {
+    "catalog": {"work":{"provider":"openai-x-api-key","sessionStore":"ephemeral","credentialStore":"memory","credentialRef":"team-key","model":"family/model:λ"},"local":{"provider":"openai","sessionStore":"ephemeral","credentialStore":"memory","model":"small"}},
+    "name": "work",
+    "bindings": {"work":{"id":"TEAM","provider":"openai-x-api-key","sessionStore":"ephemeral","credentialStore":"memory","credentialRef":"team-key"},"local":{"id":"LOCAL","provider":"openai","sessionStore":"ephemeral","credentialStore":"memory"}},
+    "expected": {"name":"work","provider":"openai-x-api-key","sessionStore":"ephemeral","credentialStore":"memory","credentialRef":"team-key","model":"family/model:λ","binding":"TEAM"}
+  },
+  {
+    "catalog": {"work":{"provider":"openai-x-api-key","sessionStore":"ephemeral","credentialStore":"memory","credentialRef":"team-key","model":"family/model:λ"},"local":{"provider":"openai","sessionStore":"ephemeral","credentialStore":"memory","model":"small"}},
+    "name": "local",
+    "bindings": {"work":{"id":"TEAM","provider":"openai-x-api-key","sessionStore":"ephemeral","credentialStore":"memory","credentialRef":"team-key"},"local":{"id":"LOCAL","provider":"openai","sessionStore":"ephemeral","credentialStore":"memory"}},
+    "expected": {"name":"local","provider":"openai","sessionStore":"ephemeral","credentialStore":"memory","model":"small","binding":"LOCAL"}
+  },
+  {
+    "catalog": {"work":{"provider":"openai-x-api-key","sessionStore":"ephemeral","credentialStore":"memory","credentialRef":"team-key","model":"family/model:λ"}},
+    "name": "Work",
+    "bindings": {},
+    "expected": "unknown profile"
+  },
+  {
+    "catalog": {"work":{"provider":"openai-x-api-key","sessionStore":"ephemeral","credentialStore":"memory","credentialRef":"team-key","model":"family/model:λ"},"local":{"provider":"openai","sessionStore":"ephemeral","credentialStore":"memory","model":"small"}},
+    "name": "work",
+    "bindings": {},
+    "expected": "profile binding unavailable"
+  },
+  {
+    "catalog": {"work":{"provider":"openai-x-api-key","sessionStore":"ephemeral","credentialStore":"memory","credentialRef":"team-key","model":"family/model:λ"}},
+    "name": "work",
+    "bindings": {"work":{"id":"TEAM","provider":"openai-x-api-key","sessionStore":"ephemeral","credentialStore":"memory","credentialRef":"other"}},
+    "expected": "profile binding unavailable"
+  },
+  {
+    "catalog": {"work":{"provider":"openai-x-api-key","sessionStore":"ephemeral","credentialStore":"memory","credentialRef":"team-key","model":"family/model:λ","command":"forbidden"}},
+    "name": "work",
+    "bindings": {},
+    "expected": "invalid profile catalog"
+  },
+  {
+    "catalog": {"local":{"provider":"openai","sessionStore":"ephemeral","credentialStore":"memory","model":"small"}},
+    "name": "local",
+    "bindings": {"local":{"id":"../untrusted","provider":"openai","sessionStore":"ephemeral","credentialStore":"memory"}},
+    "expected": "invalid profile bindings"
+  },
+  {
+    "catalog": {"local":{"provider":"openai","sessionStore":"ephemeral","credentialStore":"memory","model":"small"}},
+    "name": "",
+    "bindings": {},
+    "expected": "invalid profile name"
+  },
+  {
+    "catalog": {"local":{"provider":"openai","sessionStore":"ephemeral","credentialStore":"memory","model":"small"}},
+    "name": "missing",
+    "bindings": {"local":null},
+    "expected": "unknown profile"
+  }
+]

@@ -35,3 +35,20 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           cargo check --locked -p moly-client --target wasm32-unknown-unknown --lib --test profiles
+      - name: Run browser profile conformance
+        if: runner.os == 'Linux'
+        run: |
+          version=0.2.129
+          package="wasm-bindgen-$version-x86_64-unknown-linux-musl"
+          dir=$(mktemp -d)
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/$package.tar.gz" \
+            -o "$dir/tool.tar.gz"
+          echo "82d12bb940e2d4e72e0d5605387fc1b8ca179044e012b620f0ce4e7440e8320e  $dir/tool.tar.gz" | sha256sum --check
+          tar -C "$dir" -xzf "$dir/tool.tar.gz" "$package/wasm-bindgen"
+          cargo rustc --locked -p moly-client --features browser --lib --release --target wasm32-unknown-unknown --crate-type cdylib
+          "$dir/$package/wasm-bindgen" --target web --out-name moly_client --out-dir "$dir/web" \
+            target/wasm32-unknown-unknown/release/moly_client.wasm
+          cp crates/moly-client/web/profiles.js "$dir/web/"
+          google-chrome --version
+          python3 conformance/profiles/browser.py "$dir/web" "$(command -v google-chrome)"

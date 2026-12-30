@@ -27,7 +27,8 @@ storage integration and CLI save/resume are not implemented.
 
 `profile::Catalog::parse` accepts at most 64 KiB of in-memory UTF-8 JSON.
 `Catalog::names` lists the names in byte order. On WebAssembly targets only
-the portable `profile` module is available; the rest of this guide is native.
+the portable `profile` module is available. See [browser WASM](#browser-wasm)
+for the JavaScript facade.
 
 ```json
 {
@@ -106,6 +107,45 @@ The allowlist has the same size and name limits as the catalog, with an
 An empty object denies everything. Never let a profile supply the allowlist,
 command, destination, or secret source. These example labels are illustrative,
 not installed backends.
+
+### Browser WASM
+
+Rust-only consumers need no JavaScript bridge. For JavaScript, opt into the
+`browser` feature. With the matching `wasm-bindgen` CLI
+(version 0.2.129), from the repository root:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo rustc --locked -p moly-client --features browser --lib --release --target wasm32-unknown-unknown --crate-type cdylib
+wasm-bindgen --target web --out-name moly_client --out-dir target/web \
+  target/wasm32-unknown-unknown/release/moly_client.wasm
+cp crates/moly-client/web/profiles.js target/web/
+```
+
+Serve those files as ES modules and WebAssembly (`application/wasm`).
+For the two objects above, supplied by the caller in memory:
+
+```js
+import { init, resolveProfile } from "./profiles.js";
+
+await init(); // Loads the local WASM module, not configuration.
+const selected = resolveProfile(catalog, "work", trustedBindings);
+// selected.binding === "approved"; selected.model === "family/model"
+```
+
+After initialization the call is synchronous. Pass plain JSON data objects
+from the module's own JavaScript realm with enumerable own string fields,
+not getters, proxies, class instances or functions. For plain data from a
+same-origin iframe, call `structuredClone(data)` in the receiving realm first.
+The 64 KiB limit applies to each serialized object. Bound input
+before constructing it: this limit does not cover the caller's object graph
+or the key arrays used during property enumeration. Duplicate keys already
+discarded by a JavaScript parser cannot be detected. The
+result contains the selected profile fields plus `name` and `binding`.
+Errors throw without including the input values. The embedding host owns
+the trusted policy and actual implementations. A browser result never
+authorizes a native command. This does not implement transport, storage or
+a browser agent loop. The following connection APIs are native only.
 
 ## Connect and use a session
 

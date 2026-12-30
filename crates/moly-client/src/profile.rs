@@ -215,6 +215,18 @@ fn scope(mut fields: BTreeMap<String, String>) -> Option<Scope> {
     .then_some(scope)
 }
 
+/// String-only bridge for the browser facade. Neither JS objects nor
+/// JavaScript callbacks enter the resolver.
+#[cfg(all(feature = "browser", target_arch = "wasm32", target_os = "unknown"))]
+#[wasm_bindgen::prelude::wasm_bindgen(js_name = resolveProfileJson)]
+pub fn resolve_profile_json(catalog: &str, name: &str, bindings: &str) -> Result<String, String> {
+    let profiles = Catalog::parse(catalog).map_err(|error| error.to_string())?;
+    let selection = profiles.resolve(name).map_err(|error| error.to_string())?;
+    let allowed = Bindings::parse(bindings).map_err(|error| error.to_string())?;
+    let matched = allowed.bind(selection).map_err(|error| error.to_string())?;
+    serde_json::to_string(&matched).map_err(|_| "profile encoding failed".into())
+}
+
 fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name

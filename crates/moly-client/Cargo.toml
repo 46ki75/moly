@@ -10,10 +10,16 @@ publish = false
 surface = "sdk"
 stability = "experimental"
 
+[features]
+browser = ["dep:wasm-bindgen"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+wasm-bindgen = { version = "=0.2.129", optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 moly-protocol.workspace = true
