@@ -1,7 +1,7 @@
-//! Experimental Moly Session Store Protocol (MSSP) v1, not a storage client.
+//! Experimental Moly Session Store Protocol (MSSP) v1 and v2, not a storage client.
 //!
-//! Use [`Request::decode_initial`], [`Request::decode_for`] and
-//! [`Request::decode_reply`] on complete frames
+//! Use [`Request::decode_offer`], [`Protocol::decode`] and
+//! [`Request::decode_response`] on complete frames
 //! **excluding** LF. Serde alone does not validate protocol or history semantics.
 //! Callers enforce channel order, ownership, timeouts and durable reconciliation.
 //! No request, reply, credential, history or claim should be logged.
@@ -15,7 +15,7 @@ mod codec;
 pub use codec::{decode_error, encode_error};
 mod validation;
 
-/// Session Store semantics; independent of the envelope and history versions.
+/// Original MSSP version used by the legacy constructors. See [`Protocol`].
 pub const PROTOCOL_VERSION: u16 = 1;
 /// Maximum payload size excluding LF. Includes room for quoted history records.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -38,6 +38,32 @@ impl HistoryVersion {
         match self {
             Self::V1 => crate::history::FORMAT_VERSION,
             Self::V2 => crate::history::v2::FORMAT_VERSION,
+        }
+    }
+}
+
+/// Exact pair offered or pinned for one channel. No implicit downgrade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// Original MSSP; acquisition makes no capacity promise.
+    V1(HistoryVersion),
+    /// MSSP with a session-scoped commit guarantee on acquisition.
+    V2(HistoryVersion),
+}
+
+impl Protocol {
+    /// MSSP version, independent of the envelope and history versions.
+    pub const fn number(self) -> u16 {
+        match self {
+            Self::V1(_) => PROTOCOL_VERSION,
+            Self::V2(_) => 2,
+        }
+    }
+
+    /// Portable history format for every operation on the channel.
+    pub const fn history(self) -> HistoryVersion {
+        match self {
+            Self::V1(history) | Self::V2(history) => history,
         }
     }
 }
@@ -284,6 +310,30 @@ pub enum Reply {
     },
 }
 
+/// MSSP v2 acquisition. Capacity is separate from ownership and durability.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    /// State under the new claim.
+    pub summary: Summary,
+    /// Exact original session record.
+    pub header: String,
+    /// Fresh authority for this channel and session.
+    pub claim: Claim,
+    /// Lower bound on additional distinct commits protected against Store quotas.
+    /// Only new commits to this session spend it, even across claim changes.
+    /// History and revision limits and physical availability still apply.
+    pub guaranteed_commits: u32,
+}
+
+/// Checked against the negotiated [`Protocol`] and the original request.
+pub enum Response {
+    /// Any MSSP v1 success or a non-acquisition MSSP v2 success.
+    Standard(Reply),
+    /// Only a successful MSSP v2 acquisition.
+    Granted(Grant),
+}
+
 /// Correlated failure classes. No backend diagnostics cross this boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -369,7 +419,7 @@ pub enum Phase {
 
 /// Single validated call. Channel sequencing remains the transport's job.
 pub struct Request {
-    history: HistoryVersion,
+    protocol: Protocol,
     id: u32,
     command: Command,
 }

@@ -36,11 +36,15 @@ separate historical assistant attribution; it is neither a ModelRequest nor
 proof of replay compatibility. It can exceed one MPP frame. No current
 authority, Provider binding, credentials or queue state are derived from it.
 
-The experimental [Moly Session Store Protocol (MSSP) v1](session-store-protocol.md)
+The experimental [Moly Session Store Protocol (MSSP) v1 and v2](session-store-protocol.md)
 defines a separate boundary. `moly-protocol::store` checks individual payloads
 (up to 4 MiB excluding LF) and correlates replies, not transport, channel
 state or ownership. The codec, process client and both bundled Stores
-pin history v1 or v2 for a whole channel. A mismatched stored format
+pin the MSSP and history versions independently for a whole channel.
+MSSP v2 acquisition adds a protected per-session commit count. Linux JSONL
+reports the unused part of its 100,000 distinct commits; volatile memory
+reports zero because quotas are shared. This does not check history limits,
+reserve disk space or enable saved execution. A mismatched stored format
 fails explicitly, including during discovery; no migration or fallback.
 Commits and pages carry at most 64 entry strings totaling at most 1 MiB decoded. Full-tree validation still requires
 the session header, all pages and selection. Frame limits bound encoded bytes,
@@ -55,7 +59,7 @@ These are history limits, independent of MPP framing and Agent Server event repl
 
 | Crate | Responsibility | Surface / stability | Allowed project dependencies |
 | --- | --- | --- | --- |
-| `moly-protocol` | IDs, Component payloads, history DTOs and pure validation | Envelope v1, Agent Server v3, MPP v2, MSSP v1, history v1/v2 (independent) | None |
+| `moly-protocol` | IDs, Component payloads, history DTOs and pure validation | Envelope v1, Agent Server v3, MPP v2, MSSP v1/v2, history v1/v2 (independent) | None |
 | `moly` | CLI executable; lazy backend selection, config resolution, UI, local direct context | Product / experimental, unpublished | `moly-client`, `moly-provider-client` |
 | `moly-client` | Agent Client SDK; public headless Agent Server API, private transport and callback dispatcher | SDK / experimental, unpublished | `moly-protocol` only |
 | `moly-provider-client` | Common MPP host SDK; explicit Provider child supervision and private STDIO transport | SDK / experimental, unpublished | `moly-protocol` only |

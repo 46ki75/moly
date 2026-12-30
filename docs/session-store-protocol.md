@@ -1,21 +1,24 @@
-# Experimental Moly Session Store Protocol (MSSP) v1
+# Experimental Moly Session Store Protocol (MSSP) v1 and v2
 
 MSSP is the Agent Server–Session Store contract for storing full conversation
 history trees and coordinating access. The Store owns persistence, not live
 sessions, execution, or model context. Only the Agent Server may host a Store;
 Clients (including the direct CLI) and Model Providers have no Store access.
 
-The language-neutral contract is the [JSON Schema](../conformance/schemas/session-store-v1.json)
-plus the semantics below. Rust types live in `moly_protocol::store`. MSSP is
-experimental, with no long-term compatibility guarantee. Agent Server v3,
+Use the JSON Schema for [MSSP v1](../conformance/schemas/session-store-v1.json)
+or [MSSP v2](../conformance/schemas/session-store-v2.json) **and** the semantics
+below. V2 changes only the MSSP version in the handshake and the successful
+[`store.acquire` result](#commit-guarantee). Rust types live in
+`moly_protocol::store`. MSSP is experimental, with no long-term compatibility
+guarantee. Agent Server v3,
 MPP v2 and [conversation history v1](conversation-history.md) are unchanged.
 
 The executable Python stdio peer is a conformance fixture for synthetic inputs
 only. It does not establish crash durability or coordination across processes.
 The separate Rust executable implements the modes below. Both bundled modes
-and the Python peer support history v1 and [history v2](conversation-history-v2.md),
-one negotiated format per channel. There is no Agent Server integration or
-CLI save/resume yet.
+and the Python peer support either MSSP version with either history v1 or
+[history v2](conversation-history-v2.md), one negotiated pair per channel.
+There is no Agent Server integration or CLI save/resume yet.
 See the [Session Store proposal](session-store.md) for future product behavior.
 
 ## Volatile reference implementation
@@ -37,7 +40,9 @@ In addition to the limits below, an instance allows at most 256 sessions,
 100,000 successful distinct commits (including head-only changes), and
 128 MiB of original UTF-8 header and entry strings in total. New writes
 over these limits fail with `limit_exceeded`. Exact retries do not consume
-capacity. These are not memory or latency guarantees: the reference
+capacity. On MSSP v2 this Store reports zero guaranteed commits because
+other sessions can consume both pools. This does not disable ordinary writes.
+These are not memory or latency guarantees: the reference
 rebuilds and validates the entire proposed snapshot on each new commit,
 including all branches. Transient decoded values and indexes cost extra.
 
@@ -104,7 +109,7 @@ Synchronize recovered data on acquisition and before duplicate receipts;
 a failed sync after possible publication is `uncertain`. No automatic
 repair. Ordinary operations on a torn journal return `corrupt`, including
 discovery of that journal. The scanner can verify a complete prefix, but
-v1 cannot report its boundary with a loss warning. Do **not** interpret
+neither MSSP version can report its boundary with a loss warning. Do **not** interpret
 failure as absence or try to append to the damaged file.
 
 In addition to the MSSP limits, allow 100,000 commits per journal, 4 MiB
@@ -115,6 +120,16 @@ at least 32 MiB of journals, even if the requested count is higher.
 Each data read revalidates the selected journal; large histories can be
 slow or exceed a host deadline, particularly in debug builds. These are
 encoded limits, not peak-memory or latency guarantees.
+
+On MSSP v2, JSONL guarantees 100,000 minus the number of distinct commits
+in the verified journal, excluding creation. It counts even selection-only
+changes, not revision distance. The private byte limits cannot bind first:
+quoting single-line JSON at most doubles its bytes (only tabs, quotes
+and backslashes can expand). All original records together fit within
+64 MiB. Allowing for the fixed envelopes, checksums, array delimiters and
+LFs still fits the journal and line ceilings; see the
+[layout bound](../crates/moly-store/src/journal/tests.rs).
+No extra space is reserved on disk.
 
 ## Version and channel
 
@@ -148,9 +163,9 @@ response or error echoes it. Start with:
 {"version":1,"type":"response","id":1,"result":{"role":"session_store","protocol_version":1,"history_version":1}}
 ```
 
-The host offers exactly one history version (`1` as above or `2` for
-[run evidence](conversation-history-v2.md)). The Store may support one or
-both. Success must echo that offer exactly; the selected version applies
+The host offers exactly one pair: MSSP `1` or `2`, and history `1` or `2`
+([run evidence](conversation-history-v2.md)). A Store may support a subset.
+Success must echo both values exactly; the selected pair applies
 to **every** operation on that channel. Check role and both versions before
 sending configuration, credentials or history. Never infer a version from
 entry kinds: some entries are valid in both. Do not reinterpret, convert or
@@ -161,17 +176,23 @@ under an existing ID, grant a claim, or yield a successful retry. A claim
 must belong to the requesting channel; preserve the `stale_owner` check
 on writes and releases even when another channel uses a different format.
 
-Rust's `Request::new`, `decode` and `decode_in` remain history v1 only.
-Use `Request::new_for` and `Request::decode_for` to pin another format.
-A dual-version Store may call `Request::decode_initial` in the new phase
-and, after successful initialization, bind `request.history_version()`
-for subsequent `decode_for` calls. Check replies against the original
-request, not a guessed version. The internal host's `StoreClient::launch`
-still requests v1; `launch_with_history` takes an explicit `HistoryVersion`.
+Rust: construct calls with `Protocol::request`. A Store supporting both
+protocols uses `Request::decode_offer` until initialization succeeds, then
+pins `request.protocol()` for subsequent `Protocol::decode` calls. Check
+replies against the original request with `decode_response`/`encode_response`.
+On the private host use `StoreClient::launch_with_protocol` and, for MSSP v2
+acquisition only, `acquire_with_capacity` instead of `request`. A mismatched
+acquisition API fails locally rather than losing a guarantee or a claim.
+
+Existing Rust `Request::new`, `decode`, `decode_in` and `StoreClient::launch`
+remain MSSP v1 with history v1. `Request::new_for`, `decode_for`,
+`decode_initial` and `StoreClient::launch_with_history` allow both histories
+but still only MSSP v1. The standard `Reply` cannot represent a v2 acquisition.
 
 Both version parameters are unsigned 16-bit integers; out-of-range values
 are malformed parameters, not version offers. Reject
-incompatible versions (`incompatible_version`); never downgrade. Unknown methods
+incompatible versions (`incompatible_version`); never downgrade. A rejected
+offer leaves the Store uninitialized; any new offer needs a higher ID. Unknown methods
 in valid envelopes return `unknown_method`. Before `initialize` succeeds,
 other known methods return `not_initialized`. Then `store.configure` must
 succeed before any data operation (`not_configured`). Repeating either
@@ -198,7 +219,7 @@ additional result tag.
 - MSSP IDs other than the RPC ID, including `claim`, are canonical lowercase
   hyphenated non-nil UUID strings. `head` is an entry ID or null (virtual root).
 - `Revision` is an ASCII decimal **string** from `"0"` to `"18446744073709551615"`,
-  without leading zeros. Compare numerically. Counts and offsets are JSON
+  without leading zeros. Compare numerically. Entry counts and offsets are JSON
   integers from 0 to 100,000; `limit` is an integer from 1 to 64.
 - `header` and each element of `entries` are opaque strings containing one
   JSON record of the negotiated history version, including `type` (`session`
@@ -250,8 +271,9 @@ claim or proof of process liveness. Only `store.acquire` grants ownership.
   then exclude IDs through `after`. `next_after` is the last returned ID if
   more remain, otherwise null.
 - `store.inspect {session_id}` returns a consistent `{summary, header}`.
-- `store.acquire {session_id}` atomically grants a fresh exclusive claim and
-  returns `{summary, header, claim}` with availability `in_use`. Contention,
+- `store.acquire {session_id}` atomically grants a fresh exclusive claim.
+  Both versions require `summary` with availability `in_use`, `header` and
+  `claim`. MSSP v2 also requires `guaranteed_commits`. Contention,
   even by the same owner, returns `in_use`; a missing session returns
   `not_found`, unknown availability returns `unavailable`. Stores must define their coordination scope and loss detection.
 - `store.release {session_id, claim}` requires the current claim (`stale_owner`
@@ -265,6 +287,44 @@ index in increasing sequence order, at most `count`, not a sequence number.
 Return up to `limit` entries, making progress while entries remain. `next_offset`
 is offset plus page length if more remain, otherwise null. At `count` return
 an empty page. Never mix revisions, even across head-only changes.
+
+## Commit guarantee
+
+On **MSSP v2 only**, every successful acquisition includes
+`guaranteed_commits`, an unsigned JSON integer from 0 through 4,294,967,295.
+It is forbidden elsewhere, including on v1 acquisitions. Absence is not zero.
+Return the count atomically with the claim and initial view.
+
+- The count is a conservative lower bound on **additional distinct commits**
+  protected against Store-specific logical quotas for this session. A Store
+  may not refuse otherwise valid changes within this allowance because of
+  its own journal, item, byte, shared pool or other allocation limits.
+  Keep the allocation mechanism private. Zero promises nothing and is
+  permitted only when no earlier obligation remains.
+- Each new published commit spends one, even for a head-only change, multiple
+  entries, a sparse revision jump, a v1 writer or a lost reply. Creation,
+  acquisition, release, refused changes and exact retries spend none.
+  A possibly published write requires reconciliation, not a blind decrement
+  or refund. A Store may accept changes beyond its stated guarantee.
+- Protection belongs to the session, not the claim. Other sessions cannot
+  consume it. Preserve it across release, ownership loss and reacquisition,
+  including process restart for persistent storage. Volatile guarantees
+  end with the instance. A fresh acquisition must report **at least** the
+  remaining obligation. Use the new count, never add it to the old one.
+  For example, after a grant of five, a commit, its retry and a distinct
+  head change, reacquisition must report at least three.
+- The allowance is conditional on all protocol and history rules. It is
+  **not** capped by remaining revision space or entries: the host must
+  separately check those, both snapshot encodings and all frame limits.
+  A session at the last revision can have a positive allowance but no legal
+  new commit. Capacity is neither durability nor protection from physical
+  disk exhaustion, I/O failures, service outages or ownership loss.
+
+For saved execution require MSSP v2 and sufficient protected capacity;
+never infer it from v1, a claim, free space or a valid snapshot. The host
+must track spending while it owns the session and reestablish the budget
+after reconciliation. The codec verifies the claim and count **shape**,
+not a Store's honesty or the [Agent Server's recording budget](session-store.md#recording-budget).
 
 ## Atomic writes and retries
 

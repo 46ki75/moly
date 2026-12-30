@@ -3,7 +3,7 @@ use super::{BRANCHED, Peer, checked, operation, with_peer};
 use moly_protocol::{
     SessionId,
     history::{EntryId, v2},
-    store::{Code, HistoryVersion},
+    store::{Code, HistoryVersion, Protocol},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -18,7 +18,7 @@ struct Runs {
 
 impl Runs {
     fn acquire(peer: &mut Peer) -> Self {
-        peer.history = HistoryVersion::V2;
+        peer.protocol = Protocol::V1(HistoryVersion::V2);
         peer.call(
             "initialize",
             &json!({"protocol_version":1,"history_version":2}),
@@ -75,7 +75,7 @@ fn failed_offers_leave_v2_available_but_success_pins_it() {
         for (protocol, history, code) in [
             (1, 3, Code::IncompatibleVersion),
             (1, 65536, Code::InvalidParams),
-            (2, 1, Code::IncompatibleVersion),
+            (3, 1, Code::IncompatibleVersion),
         ] {
             peer.raw_rejection(
                 "initialize",

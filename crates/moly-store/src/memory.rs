@@ -3,7 +3,10 @@
 use super::tree::{Append, Decision, Tree, receipt};
 use moly_protocol::{
     SessionId,
-    store::{Availability, Claim, Code, Command, Durability, HistoryVersion, Reply, Revision},
+    store::{
+        Availability, Claim, Code, Command, Durability, Grant, HistoryVersion, Reply, Response,
+        Revision,
+    },
 };
 use std::{
     collections::BTreeMap,
@@ -65,7 +68,7 @@ impl Memory {
         }
     }
 
-    pub fn execute(&mut self, command: &Command) -> Result<Reply, Code> {
+    pub fn execute(&mut self, command: &Command) -> Result<Response, Code> {
         match command {
             Command::Create {
                 session_id,
@@ -119,11 +122,13 @@ impl Memory {
                 }
                 let claim = Claim(Uuid::new_v4());
                 s.claim = Some(claim);
-                Ok(Reply::Acquired {
+                return Ok(Response::Granted(Grant {
                     summary: s.summary(),
                     header: s.tree.header.clone(),
                     claim,
-                })
+                    // Other sessions can spend the shared byte and commit pools.
+                    guaranteed_commits: 0,
+                }));
             }
             Command::Release { session_id, claim } => {
                 let s = self.session(*session_id)?;
@@ -180,6 +185,7 @@ impl Memory {
             }
             Command::Initialize { .. } | Command::Configure { .. } => Err(Code::InvalidParams),
         }
+        .map(Response::Standard)
     }
     fn session(&mut self, id: SessionId) -> Result<&mut Session, Code> {
         self.sessions.get_mut(&id.0).ok_or(Code::NotFound)

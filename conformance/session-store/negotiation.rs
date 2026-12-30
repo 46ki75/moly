@@ -1,11 +1,14 @@
-//! History negotiation and record-local checks through the public MSSP v1 codec.
+//! Protocol and history negotiation and record-local checks through the public MSSP codec.
 use moly_protocol::history::{MAX_RECORD_BYTES, v2};
 use moly_protocol::store::{
     Code, Command, Error, HistoryVersion,
     HistoryVersion::{V1, V2},
-    Phase, Request,
+    Phase, Protocol, Request, Response,
 };
 use serde_json::{Value, json};
+
+#[path = "grants.rs"]
+mod grants;
 
 type Test = Result<(), Box<dyn std::error::Error>>;
 const RUNS: &str = include_str!("../history/runs.jsonl");
@@ -31,6 +34,8 @@ fn check_command(history: HistoryVersion, method: &str, params: Value, valid: bo
     let mut calls = vec![
         Request::new_for(history, 1, command.clone()),
         Request::decode_for(history, &bytes, Phase::Configured, 0),
+        Protocol::V2(history).request(1, command.clone()),
+        Protocol::V2(history).decode(&bytes, Phase::Configured, 0),
     ];
     if history == V1 {
         calls.extend([
@@ -51,16 +56,32 @@ fn check_command(history: HistoryVersion, method: &str, params: Value, valid: bo
     Ok(())
 }
 
+fn response(result: &Value) -> Vec<u8> {
+    json!({"type":"response","version":1,"id":1,"result":result})
+        .to_string()
+        .into_bytes()
+}
+
 fn check_reply(call: &Request, result: Value, valid: bool) -> Test {
-    let frame = serde_json::to_vec(&json!({"type":"response","version":1,"id":1,"result":result}))?;
-    let encoded = call.encode_reply(&serde_json::from_value(result.clone())?, None);
+    let frame = response(&result);
+    let reply = serde_json::from_value(result.clone())?;
+    let encoded = call.encode_reply(&reply, None);
     let decoded = call.decode_reply(&frame, None);
+    let standard = call.encode_response(&Response::Standard(reply), None);
+    let received = call.decode_response(&frame, None);
     if valid {
         assert!(encoded? == frame);
         assert!(serde_json::to_value(decoded?)? == result);
+        assert!(standard? == frame);
+        let Response::Standard(reply) = received? else {
+            panic!("expected a standard reply");
+        };
+        assert!(serde_json::to_value(reply)? == result);
     } else {
         assert_eq!(encoded.err(), Some(Error::InvalidFrame));
         assert_eq!(decoded.err(), Some(Error::InvalidFrame));
+        assert_eq!(standard.err(), Some(Error::InvalidFrame));
+        assert_eq!(received.err(), Some(Error::InvalidFrame));
     }
     Ok(())
 }

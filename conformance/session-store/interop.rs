@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "capacity_interop.rs"]
+mod capacity_interop;
 #[path = "run_interop.rs"]
 mod run_interop;
 
@@ -25,29 +27,34 @@ pub(super) struct Fixture<Root = ()> {
     pub namespace: &'static str,
     pub options: Value,
     pub durability: store::Durability,
+    pub expected_grant: fn(u32) -> u32,
 }
 
 struct Peer {
     namespace: &'static str,
     options: Value,
     durability: store::Durability,
+    expected_grant: fn(u32) -> u32,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     id: u32,
     phase: store::Phase,
-    history: store::HistoryVersion,
+    protocol: store::Protocol,
 }
 
 impl Peer {
     fn raw_rejection(&mut self, method: &str, params: &Value, code: store::Code) {
         self.id += 1;
-        let raw =
-            json!({"type":"request","version":1,"method":method,"id":self.id,"params":params});
-        assert!(
-            matches!(store::Request::decode_for(self.history,raw.to_string().as_bytes(),self.phase,self.id-1),
-            Err(store::Error::Rejected{id,code:actual}) if id==self.id && code==actual)
-        );
-        checked(writeln!(self.input, "{raw}"), "raw request");
+        let frame =
+            json!({"type":"request","version":1,"method":method,"id":self.id,"params":params})
+                .to_string();
+        let decoded = match self.phase {
+            store::Phase::New => store::Request::decode_offer(frame.as_bytes(), self.id - 1),
+            phase => self.protocol.decode(frame.as_bytes(), phase, self.id - 1),
+        };
+        let expected = store::Error::Rejected { id: self.id, code };
+        assert_eq!(decoded.err(), Some(expected));
+        checked(writeln!(self.input, "{frame}"), "raw request");
         self.expect_error(self.id, code);
     }
 
@@ -72,12 +79,12 @@ impl Peer {
         let frame =
             json!({"version":1,"type":"request","id":self.id,"method":method,"params":params})
                 .to_string();
-        let request = match self.history {
-            // Some v1 cases deliberately send valid calls before the required phase.
-            store::HistoryVersion::V1 => store::Request::decode(frame.as_bytes()),
-            store::HistoryVersion::V2 => {
-                store::Request::decode_for(self.history, frame.as_bytes(), self.phase, self.id - 1)
+        let request = match self.protocol {
+            // Some legacy cases deliberately send valid calls before the required phase.
+            store::Protocol::V1(store::HistoryVersion::V1) => {
+                store::Request::decode(frame.as_bytes())
             }
+            protocol => protocol.decode(frame.as_bytes(), self.phase, self.id - 1),
         };
         let request = checked(request, "request");
         let mut bytes = checked(request.encode(), "encode");
@@ -88,13 +95,26 @@ impl Peer {
             "initialize" | "store.configure" => None,
             _ => Some(self.durability),
         };
-        let decoded = request.decode_reply(&bytes, durability);
+        let decoded = request.decode_response(&bytes, durability);
         let mut reply: Value = checked(serde_json::from_slice(&bytes), "reply JSON");
         match decoded {
             Ok(result) => {
                 match result {
-                    store::Reply::Initialized { .. } => self.phase = store::Phase::Initialized,
-                    store::Reply::Configured { .. } => self.phase = store::Phase::Configured,
+                    store::Response::Standard(store::Reply::Initialized { .. }) => {
+                        self.phase = store::Phase::Initialized;
+                    }
+                    store::Response::Standard(store::Reply::Configured { .. }) => {
+                        self.phase = store::Phase::Configured;
+                    }
+                    store::Response::Standard(store::Reply::Acquired { .. }) => {
+                        assert!(matches!(self.protocol, store::Protocol::V1(_)));
+                        assert!(reply["result"].get("guaranteed_commits").is_none());
+                    }
+                    store::Response::Granted(grant) => {
+                        assert!(matches!(self.protocol, store::Protocol::V2(_)));
+                        assert!(method == "store.acquire");
+                        assert!(reply["result"]["guaranteed_commits"] == grant.guaranteed_commits);
+                    }
                     _ => {}
                 }
                 Ok(reply["result"].take())
@@ -690,6 +710,7 @@ fn with_peer(exercise: impl FnOnce(&mut Peer) + Send + 'static) {
         namespace,
         options,
         durability,
+        expected_grant,
     } = super::peer();
     let child = command
         .stdin(Stdio::piped())
@@ -705,11 +726,12 @@ fn with_peer(exercise: impl FnOnce(&mut Peer) + Send + 'static) {
             namespace,
             options,
             durability,
+            expected_grant,
             input,
             output,
             id: 0,
             phase: store::Phase::New,
-            history: store::HistoryVersion::V1,
+            protocol: store::Protocol::V1(store::HistoryVersion::V1),
         };
         exercise(&mut peer);
         drop(peer.input);

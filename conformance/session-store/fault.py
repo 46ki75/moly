@@ -120,7 +120,9 @@ def main():
     assert all(CREDENTIAL not in arg for arg in sys.argv)
     assert all(CREDENTIAL not in item for item in (*os.environ.keys(), *os.environ.values()))
     history = 2 if SCENARIO in ("history_v2", "v2_wrong_echo") else 1
-    versions = {"protocol_version": 1, "history_version": history}
+    protocol = 2 if SCENARIO in ("missing_capacity", "invalid_capacity") else 1
+    capacity_fault = protocol == 2 or SCENARIO == "unexpected_capacity"
+    versions = {"protocol_version": protocol, "history_version": history}
     assert receive("initialize", rpc_id=1)["params"] == versions
     if SCENARIO == "initialize_gate":
         gate().recv(1)
@@ -178,14 +180,25 @@ def main():
         gate().recv(1)
     elif SCENARIO in ("stale_owner", "revision_conflict"):
         reject(receive("store.commit")["id"], SCENARIO)
-    elif SCENARIO in ("retirement", "history_v1", "history_v2"):
-        req = receive("store.acquire")
+    elif capacity_fault or SCENARIO in ("retirement", "history_v1", "history_v2"):
+        if capacity_fault:
+            # A crossed acquisition API must not dispatch or consume an ID.
+            receive("store.list", rpc_id=3)
+            send(response(3, dict(sessions=[], next_after=None)))
+        req = receive("store.acquire", rpc_id=4 if capacity_fault else 3)
         session = req["params"]["session_id"]
         header = dict(type="session", format_version=history, session_id=session,
                       created_at_ms=0, scope="full_tree")
         summary = dict(session_id=session, revision="0", head=None, count=0, availability="in_use")
-        send(response(req["id"], dict(summary=summary, header=json.dumps(header),
-                                      claim="00000000-0000-4000-8000-000000000001")))
+        result = dict(summary=summary, header=json.dumps(header),
+                      claim="00000000-0000-4000-8000-000000000001")
+        if SCENARIO == "unexpected_capacity":
+            result["guaranteed_commits"] = 0
+        elif SCENARIO == "invalid_capacity":
+            result["guaranteed_commits"] = -1
+        send(response(req["id"], result))
+        if capacity_fault:
+            return
         if SCENARIO != "retirement":
             return history_pages(session, history)
         reject(receive("store.inspect")["id"], "not_found")

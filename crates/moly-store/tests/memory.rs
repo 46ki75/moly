@@ -1,4 +1,4 @@
-//! Run the same MSSP v1 cases as the independent Python fixture.
+//! Run the same MSSP v1/v2 cases as the independent Python fixture.
 #[path = "../../../conformance/session-store/interop.rs"]
 mod interop;
 
@@ -14,6 +14,7 @@ fn peer() -> interop::Fixture {
         root: (),
         namespace: "fixture",
         options: serde_json::json!({}),
+        expected_grant: |_| 0,
         durability: moly_protocol::store::Durability::Volatile,
     }
 }

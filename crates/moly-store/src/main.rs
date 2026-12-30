@@ -1,7 +1,7 @@
-//! Bundled MSSP v1 Stores. Mode selection is explicit; no fallback.
+//! Bundled MSSP v1/v2 Stores. Mode selection is explicit; no fallback.
 use moly_protocol::store::{
-    Code, Command, Durability, Error, HistoryVersion, MAX_FRAME_BYTES, Phase, Reply, Request,
-    encode_error,
+    Code, Command, Durability, Error, HistoryVersion, MAX_FRAME_BYTES, Phase, Protocol, Reply,
+    Request, Response, encode_error,
 };
 use std::{
     env,
@@ -91,7 +91,7 @@ fn main() -> ExitCode {
 fn serve(mut backend: Backend, mut input: impl BufRead, mut output: impl Write) -> Result<(), ()> {
     // The process and channel have the same lifetime: one binding, one
     // namespace, no child processes, background work or inherited sessions.
-    let mut negotiated = None;
+    let mut negotiated: Option<(Protocol, Phase)> = None;
     let mut previous = 0;
     let mut line = Vec::new();
     loop {
@@ -105,25 +105,25 @@ fn serve(mut backend: Backend, mut input: impl BufRead, mut output: impl Write) 
             return Ok(());
         }
         let request = match negotiated {
-            None => Request::decode_initial(&line, previous),
-            Some((history, phase)) => Request::decode_for(history, &line, phase, previous),
+            None => Request::decode_offer(&line, previous),
+            Some((protocol, phase)) => protocol.decode(&line, phase, previous),
         };
         let (id, reply) = match request {
             Ok(call) => {
                 let result = dispatch(&mut backend, &call);
-                if let Ok(reply) = &result {
+                if let Ok(Response::Standard(reply)) = &result {
                     match reply {
                         Reply::Initialized { .. } => {
-                            negotiated = Some((call.history_version(), Phase::Initialized))
+                            negotiated = Some((call.protocol(), Phase::Initialized))
                         }
                         Reply::Configured { .. } => {
-                            negotiated = Some((call.history_version(), Phase::Configured))
+                            negotiated = Some((call.protocol(), Phase::Configured))
                         }
                         _ => {}
                     }
                 }
                 let bytes = match result {
-                    Ok(reply) => call.encode_reply(&reply, Some(backend.durability())),
+                    Ok(reply) => call.encode_response(&reply, Some(backend.durability())),
                     Err(code) => encode_error(call.id(), code),
                 };
                 (call.id(), bytes)
@@ -158,17 +158,17 @@ fn jsonl_cannot_bind_on_unsupported_platforms() {
     }
 }
 
-fn dispatch(backend: &mut Backend, call: &Request) -> Result<Reply, Code> {
+fn dispatch(backend: &mut Backend, call: &Request) -> Result<Response, Code> {
     let command = call.command();
     match command {
         Command::Initialize {
             protocol_version,
             history_version,
-        } => Ok(Reply::Initialized {
+        } => Ok(Response::Standard(Reply::Initialized {
             role: "session_store".into(),
             protocol_version: *protocol_version,
             history_version: *history_version,
-        }),
+        })),
         Command::Configure {
             namespace,
             options,
@@ -178,16 +178,29 @@ fn dispatch(backend: &mut Backend, call: &Request) -> Result<Reply, Code> {
                 return Err(Code::InvalidParams);
             }
             backend.configure(call.history_version(), namespace, options)?;
-            Ok(Reply::Configured {
+            Ok(Response::Standard(Reply::Configured {
                 namespace: namespace.clone(),
                 durability: backend.durability(),
-            })
+            }))
         }
-        _ => match backend {
-            Backend::Memory(Some(memory)) => memory.execute(command),
-            #[cfg(target_os = "linux")]
-            Backend::Jsonl { store: Some(files) } => files.execute(command),
-            Backend::Memory(None) | Backend::Jsonl { .. } => Err(Code::NotConfigured),
-        },
+        _ => {
+            let response = match backend {
+                Backend::Memory(Some(memory)) => memory.execute(command),
+                #[cfg(target_os = "linux")]
+                Backend::Jsonl { store: Some(files) } => files.execute(command),
+                Backend::Memory(None) | Backend::Jsonl { .. } => Err(Code::NotConfigured),
+            }?;
+            // Both protocols share the exact same acquisition and quota domain.
+            match (call.protocol(), response) {
+                (Protocol::V1(_), Response::Granted(grant)) => {
+                    Ok(Response::Standard(Reply::Acquired {
+                        summary: grant.summary,
+                        header: grant.header,
+                        claim: grant.claim,
+                    }))
+                }
+                (_, response) => Ok(response),
+            }
+        }
     }
 }

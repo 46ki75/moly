@@ -2,7 +2,7 @@
 use super::{Error, HANDSHAKE, OPERATION};
 use moly_protocol::{
     model::ComponentCommand,
-    store::{Code, Durability, Error as WireError, MAX_FRAME_BYTES, Reply, Request},
+    store::{Code, Durability, Error as WireError, MAX_FRAME_BYTES, Reply, Request, Response},
 };
 use std::{process::Stdio, time::Duration};
 use tokio::{
@@ -131,7 +131,10 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Channel<W, R> {
             other => other,
         })?;
         let reply = self.exchange(configure, setup, None, OPERATION).await?;
-        if !matches!(reply, Reply::Configured{durability:actual,..} if actual==durability) {
+        if !matches!(
+            reply,
+            Response::Standard(Reply::Configured { durability: actual, .. }) if actual == durability
+        ) {
             return Err(Error::Incompatible);
         }
 
@@ -144,7 +147,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Channel<W, R> {
         mut bytes: Vec<u8>,
         durability: Option<Durability>,
         deadline: Duration,
-    ) -> Result<Reply, Error> {
+    ) -> Result<Response, Error> {
         // Pipe EOF need not follow child exit (e.g., inherited handles).
         // Check the direct child at both boundaries and monitor it throughout.
         self.supervisor.check()?;
@@ -175,7 +178,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Channel<W, R> {
                 return Err(Error::Protocol);
             }
             request
-                .decode_reply(&line, durability)
+                .decode_response(&line, durability)
                 .map_err(|error| match error {
                     WireError::Rejected {
                         code: Code::Uncertain,
@@ -238,30 +241,29 @@ mod interpreter;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use moly_protocol::store::{Command as Call, HistoryVersion, encode_error};
+    use moly_protocol::store::{Command as Call, HistoryVersion, Protocol, encode_error};
     use serde_json::json;
 
     #[tokio::test(start_paused = true)]
     async fn recording_writer_receives_only_initialize_on_handshake_failure()
     -> Result<(), WireError> {
-        check_failed_handshakes(HistoryVersion::V1, 2).await?;
-        check_failed_handshakes(HistoryVersion::V2, 1).await
+        for history in [HistoryVersion::V1, HistoryVersion::V2] {
+            check_failed_handshakes(Protocol::V1(history)).await?;
+            check_failed_handshakes(Protocol::V2(history)).await?;
+        }
+        Ok(())
     }
 
-    async fn check_failed_handshakes(
-        history: HistoryVersion,
-        wrong_history: u16,
-    ) -> Result<(), WireError> {
-        let init = Request::new_for(
-            history,
+    async fn check_failed_handshakes(protocol: Protocol) -> Result<(), WireError> {
+        let history = protocol.history().number();
+        let init = protocol.request(
             1,
             Call::Initialize {
-                protocol_version: 1,
-                history_version: history.number(),
+                protocol_version: protocol.number(),
+                history_version: history,
             },
         )?;
-        let configure = Request::new_for(
-            history,
+        let configure = protocol.request(
             2,
             Call::Configure {
                 namespace: "fixture".into(),
@@ -272,7 +274,7 @@ mod tests {
         let mut expected = init.encode()?;
         expected.push(b'\n');
         let valid = json!({"type":"response","id":1,"version":1,
-            "result":{"role":"session_store","protocol_version":1,"history_version":history.number()}});
+            "result":{"role":"session_store","protocol_version":protocol.number(),"history_version":history}});
         let mut refusal = encode_error(1, Code::IncompatibleVersion)?;
         refusal.push(b'\n');
         let mut cases = vec![
@@ -280,10 +282,11 @@ mod tests {
             format!("{valid}\n{{}}\n").into_bytes(),
             refusal,
         ];
+        let other = |version: u16| if version == 1 { 2 } else { 1 };
         for (field, value) in [
             ("role", json!("server")),
-            ("protocol_version", json!(2)),
-            ("history_version", json!(wrong_history)),
+            ("protocol_version", json!(other(protocol.number()))),
+            ("history_version", json!(other(history))),
         ] {
             let mut bad = valid.clone();
             bad["result"][field] = value;
@@ -509,7 +512,7 @@ mod tests {
             let mut client = crate::StoreClient {
                 process: Some(channel),
                 last_id: 2,
-                history: HistoryVersion::V1,
+                protocol: Protocol::V1(HistoryVersion::V1),
                 durability: Durability::Volatile,
             };
             let result = timeout(HANDSHAKE, client.wait_for_loss()).await;
@@ -575,7 +578,10 @@ sys.stdin.buffer.read()
                 .await;
             assert!(holder.try_wait()?.is_none());
             assert!(timeout(HANDSHAKE, holder.wait()).await??.success());
-            assert!(matches!(result, Ok(Reply::Listed { .. })));
+            assert!(matches!(
+                result,
+                Ok(Response::Standard(Reply::Listed { .. }))
+            ));
             next.stop().await?;
             Ok(())
         };
@@ -614,7 +620,7 @@ for line in sys.stdin.buffer:
         let mut client = crate::StoreClient {
             process: Some(channel),
             last_id: 2,
-            history: HistoryVersion::V1,
+            protocol: Protocol::V1(HistoryVersion::V1),
             durability: Durability::Volatile,
         };
         let list = Call::List {
@@ -653,7 +659,7 @@ for line in sys.stdin.buffer:
         let mut client = crate::StoreClient {
             process: Some(child),
             last_id: 2,
-            history: HistoryVersion::V1,
+            protocol: Protocol::V1(HistoryVersion::V1),
             durability: Durability::ProcessCrash,
         };
         let session_id = SessionId::new();

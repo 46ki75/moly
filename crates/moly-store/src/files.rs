@@ -8,8 +8,8 @@ use super::{
 use moly_protocol::{
     SessionId,
     store::{
-        Availability, Claim, Code, Command, Durability, HistoryVersion, OperationId, Reply,
-        Revision,
+        Availability, Claim, Code, Command, Durability, Grant, HistoryVersion, OperationId, Reply,
+        Response, Revision,
     },
 };
 use rustix::{
@@ -256,7 +256,7 @@ impl Files {
         Ok((file, saved))
     }
 
-    fn acquire(&mut self, id: SessionId) -> Result<Reply, Code> {
+    fn acquire(&mut self, id: SessionId) -> Result<Grant, Code> {
         let (file, saved) = self.load(id, true)?;
         let lock = self.lock(id)?;
         lock.try_lock().map_err(|e| match e {
@@ -269,7 +269,8 @@ impl Files {
             .map_err(|_| Code::Unavailable)?;
         let claim = Claim(Uuid::new_v4());
         self.owners.insert(id.0, Owner { claim, lock });
-        Ok(Reply::Acquired {
+        Ok(Grant {
+            guaranteed_commits: saved.guaranteed_commits(),
             summary: saved.tree.summary(Availability::InUse),
             header: saved.tree.header,
             claim,
@@ -355,7 +356,7 @@ impl Files {
         })
     }
 
-    pub fn execute(&mut self, command: &Command) -> Result<Reply, Code> {
+    pub fn execute(&mut self, command: &Command) -> Result<Response, Code> {
         // Short transaction lock, separate from lifetime ownership. Readers
         // can inspect an owned session but never an append in progress.
         let gate = File::from(fs::openat(&self.dir, ".", DIRECTORY, Mode::empty()).map_err(errno)?);
@@ -375,7 +376,9 @@ impl Files {
                     header: saved.tree.header,
                 })
             }
-            Command::Acquire { session_id } => self.acquire(*session_id),
+            Command::Acquire { session_id } => {
+                return self.acquire(*session_id).map(Response::Granted);
+            }
             Command::Release { session_id, claim } => {
                 self.require(*session_id, *claim)?;
                 self.owners.remove(&session_id.0);
@@ -416,6 +419,7 @@ impl Files {
             }
             Command::Initialize { .. } | Command::Configure { .. } => Err(Code::InvalidParams),
         }
+        .map(Response::Standard)
     }
 }
 

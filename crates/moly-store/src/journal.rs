@@ -86,6 +86,13 @@ pub(super) struct Journal {
 }
 
 impl Journal {
+    // Count actual journal changes, not visible entries or revision distance.
+    // With this layout neither byte ceiling can bind first for a valid tree
+    // (see the worst-case envelope test). This is not a free-space estimate.
+    pub fn guaranteed_commits(&self) -> u32 {
+        (MAX_COMMITS - self.commits) as u32
+    }
+
     // None is an exact retry. The caller still owes synchronization.
     pub fn prepare(&self, append: Append) -> Result<Option<Vec<u8>>, Code> {
         if matches!(self.tree.decide(&append)?, Decision::Retry) {
@@ -140,7 +147,7 @@ pub(super) fn load(
     history: HistoryVersion,
 ) -> Result<Journal, Code> {
     let (verified, complete) = scan(reader, namespace, session, history, MAX_SNAPSHOT_BYTES)?;
-    // V1 cannot report a recovery boundary with a loss warning. Never
+    // Neither protocol can report a recovery boundary with a loss warning. Never
     // expose a verified prefix as a complete, writable journal.
     if !complete {
         return Err(Code::Corrupt);
