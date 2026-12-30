@@ -1,7 +1,7 @@
 //! Real host boundary against the same volatile Python implementation as the codec suite.
 use moly_protocol::{
     SessionId,
-    store::{Code, Command, Durability, OperationId, Reply, Revision},
+    store::{Code, Command, Durability, HistoryVersion, OperationId, Reply, Revision},
 };
 use moly_store_client::{Error, StoreClient};
 use serde_json::json;
@@ -22,6 +22,12 @@ async fn bound_channel_preserves_history_across_reacquisition_and_rejects_redire
         Err(Error::Incompatible)
     ));
 
+    // This v1-only peer would accept a silent downgrade.
+    assert!(matches!(
+        StoreClient::launch_with_history(binding(Durability::Volatile), None, HistoryVersion::V2)
+            .await,
+        Err(Error::Incompatible)
+    ));
     let mut client = StoreClient::launch(binding(Durability::Volatile), None).await?;
     let session_id = SessionId::new();
     let header = json!({"type":"session","format_version":1,"session_id":session_id,

@@ -21,56 +21,68 @@ fn summary(item: &Summary) -> bool {
     !item.session_id.0.is_nil() && selection(item.head, item.count, item.revision)
 }
 
-fn header(text: &str, id: SessionId) -> bool {
-    if text.len() > MAX_RECORD_BYTES || text.contains(['\n', '\r']) {
-        return false;
-    }
-    let snapshot = format!("{text}\n{{\"type\":\"selection\",\"revision\":0,\"head\":null}}\n");
-    ConversationHistory::from_jsonl(&snapshot).is_ok_and(|history| {
-        history.header.session_id == id && history.header.scope == ExportScope::FullTree
-    })
-}
-
-// Validate local data and ordering. Parent links and tool references can
-// cross this batch, so full validation on the resulting tree is mandatory.
-fn batch(entries: &[String], base: u64, revision: Revision) -> bool {
-    if entries.len() > MAX_ITEMS {
-        return false;
-    }
-    let mut last = base;
-    let mut ids = BTreeSet::new();
-    let mut remaining = MAX_RECORD_BYTES;
-    for text in entries {
-        if text.len() > remaining || text.contains(['\n', '\r']) {
+impl HistoryVersion {
+    fn header(self, text: &str, id: SessionId) -> bool {
+        if text.len() > MAX_RECORD_BYTES || text.contains(['\n', '\r']) {
             return false;
         }
-        remaining -= text.len();
-        let Ok(HistoryRecord::Entry(entry)) = history::decode_record(text) else {
-            return false;
+        let snapshot = format!("{text}\n{{\"type\":\"selection\",\"revision\":0,\"head\":null}}\n");
+        let parsed = match self {
+            Self::V1 => ConversationHistory::from_jsonl(&snapshot).map(|history| history.header),
+            Self::V2 => history::v2::ConversationHistory::from_jsonl(&snapshot)
+                .map(|history| history.header),
         };
-        if entry.sequence <= last
-            || entry.sequence > revision.0
-            || !ids.insert(entry.id)
-            || history::validate_entry_data(&entry).is_err()
-            || history::entry_size(&entry).is_err()
-        {
+        parsed.is_ok_and(|header| header.session_id == id && header.scope == ExportScope::FullTree)
+    }
+
+    fn entry(self, text: &str) -> Option<(EntryId, u64)> {
+        match self {
+            Self::V1 => {
+                let HistoryRecord::Entry(entry) = history::decode_record(text).ok()? else {
+                    return None;
+                };
+                history::validate_entry_data(&entry).ok()?;
+                history::entry_size(&entry).ok()?;
+                Some((entry.id, entry.sequence))
+            }
+            Self::V2 => history::v2::stored_entry(text).ok(),
+        }
+    }
+
+    // Validate local data and ordering. Parent links and tool references can
+    // cross this batch, so full validation on the resulting tree is mandatory.
+    fn batch(self, entries: &[String], base: u64, revision: Revision) -> bool {
+        if entries.len() > MAX_ITEMS {
             return false;
         }
-        last = entry.sequence;
+        let mut last = base;
+        let mut ids = BTreeSet::new();
+        let mut remaining = MAX_RECORD_BYTES;
+        for text in entries {
+            if text.len() > remaining || text.contains(['\n', '\r']) {
+                return false;
+            }
+            remaining -= text.len();
+            let Some((id, sequence)) = self.entry(text) else {
+                return false;
+            };
+            if sequence <= last || sequence > revision.0 || !ids.insert(id) {
+                return false;
+            }
+            last = sequence;
+        }
+        true
     }
-    true
 }
 
 impl Command {
-    pub(super) fn validate(&self) -> Result<(), Code> {
+    pub(super) fn validate(&self, history: HistoryVersion) -> Result<(), Code> {
         let valid = match self {
             Self::Initialize {
                 protocol_version,
                 history_version,
             } => {
-                if *protocol_version != PROTOCOL_VERSION
-                    || *history_version != history::FORMAT_VERSION
-                {
+                if *protocol_version != PROTOCOL_VERSION || *history_version != history.number() {
                     return Err(Code::IncompatibleVersion);
                 }
                 true
@@ -95,7 +107,7 @@ impl Command {
                 session_id,
                 operation_id,
                 header: text,
-            } => !operation_id.0.is_nil() && header(text, *session_id),
+            } => !operation_id.0.is_nil() && history.header(text, *session_id),
             Self::Inspect { session_id } | Self::Acquire { session_id } => !session_id.0.is_nil(),
             Self::Release { session_id, claim } => !session_id.0.is_nil() && !claim.0.is_nil(),
             Self::Read {
@@ -118,7 +130,7 @@ impl Command {
                     && !operation_id.0.is_nil()
                     && head.is_none_or(|id| !id.0.is_nil())
                     && revision > base_revision
-                    && batch(entries, base_revision.0, *revision)
+                    && history.batch(entries, base_revision.0, *revision)
             }
         };
         valid.then_some(()).ok_or(Code::InvalidParams)
@@ -138,7 +150,7 @@ impl Request {
             ) => {
                 role == "session_store"
                     && *protocol_version == PROTOCOL_VERSION
-                    && *history_version == history::FORMAT_VERSION
+                    && *history_version == self.history.number()
             }
             (
                 Command::Configure { namespace, .. },
@@ -168,7 +180,11 @@ impl Request {
                     summary: item,
                     header: text,
                 },
-            ) => item.session_id == *session_id && summary(item) && header(text, *session_id),
+            ) => {
+                item.session_id == *session_id
+                    && summary(item)
+                    && self.history.header(text, *session_id)
+            }
             (
                 Command::Acquire { session_id },
                 Reply::Acquired {
@@ -181,7 +197,7 @@ impl Request {
                     && item.availability == Availability::InUse
                     && item.session_id == *session_id
                     && summary(item)
-                    && header(text, *session_id)
+                    && self.history.header(text, *session_id)
             }
             (
                 Command::Release { session_id, .. },
@@ -217,7 +233,7 @@ impl Request {
                     && (!entries.is_empty() || offset == count)
                     && *next_offset == (end < *count as usize).then_some(end as u32)
                     // Leave room for one strictly later sequence per remaining entry.
-                    && batch(entries, u64::from(*offset), Revision(pin.0 - (*count as usize - end) as u64))
+                    && self.history.batch(entries, u64::from(*offset), Revision(pin.0 - (*count as usize - end) as u64))
             }
             (
                 command,

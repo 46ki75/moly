@@ -69,6 +69,17 @@ fn response(result: &Value) -> Vec<u8> {
 }
 
 #[test]
+fn both_history_versions_share_the_same_mssp_schema() -> Test {
+    let schema: Value = serde_json::from_str(include_str!("../schemas/session-store-v1.json"))?;
+    for name in ["Initialize", "Initialized"] {
+        let properties = &schema["$defs"][name]["properties"];
+        assert_eq!(properties["protocol_version"], json!({"const":1}));
+        assert_eq!(properties["history_version"], json!({"enum":[1,2]}));
+    }
+    Ok(())
+}
+
+#[test]
 fn strict_envelopes_and_role_negotiation_precede_disclosure() -> Test {
     let init = request(
         "initialize",

@@ -118,7 +118,10 @@ pub(crate) fn decode_record(line: &str) -> Result<HistoryRecord, HistoryError> {
     decode_line(line, FORMAT_VERSION)
 }
 
-fn decode_line<T: DeserializeOwned>(line: &str, expected: u16) -> Result<T, HistoryError> {
+pub(super) fn decode_line<T: DeserializeOwned>(
+    line: &str,
+    expected: u16,
+) -> Result<T, HistoryError> {
     if line.len() > MAX_RECORD_BYTES {
         return Err(HistoryError::LimitExceeded);
     }
@@ -229,7 +232,7 @@ pub(super) fn compact_size(record: &impl Serialize) -> Result<usize, HistoryErro
     Ok(size.0)
 }
 
-pub(crate) fn entry_size(entry: &HistoryEntry) -> Result<usize, HistoryError> {
+pub(crate) fn entry_size(entry: &impl Serialize) -> Result<usize, HistoryError> {
     compact_size(&RecordRef::Entry(entry))
 }
 

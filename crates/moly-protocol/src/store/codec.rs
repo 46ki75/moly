@@ -99,15 +99,30 @@ impl Code {
 }
 
 impl Request {
-    /// Construct a call. [`Self::encode`] enforces the final wire size.
+    /// Construct a history v1 call. For other versions use [`Self::new_for`].
     pub fn new(id: u32, command: Command) -> Result<Self, Error> {
+        Self::new_for(HistoryVersion::V1, id, command)
+    }
+
+    /// Construct a call for a specific offer or negotiated history version.
+    /// [`Self::encode`] enforces the final wire size.
+    pub fn new_for(history: HistoryVersion, id: u32, command: Command) -> Result<Self, Error> {
         if id == 0 {
             return Err(Error::InvalidFrame);
         }
         command
-            .validate()
+            .validate(history)
             .map_err(|code| Error::Rejected { id, code })?;
-        Ok(Self { id, command })
+        Ok(Self {
+            history,
+            id,
+            command,
+        })
+    }
+
+    /// The history version used to validate both this call and its reply.
+    pub fn history_version(&self) -> HistoryVersion {
+        self.history
     }
 
     /// Positive correlation on this channel.
@@ -121,19 +136,42 @@ impl Request {
         &self.command
     }
 
-    /// Parse a single request without its LF. Does not manage handshake state.
+    /// Parse one history v1 request without its LF or handshake state.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        Self::parse(bytes, None, 0)
+        Self::parse(bytes, None, 0, Some(HistoryVersion::V1))
     }
 
-    /// Store-side decoding. Reject reused IDs before dispatch, and check
+    /// History v1 Store-side decoding. Reject reused IDs before dispatch, and check
     /// method availability before parameters. Track the largest ID even on
     /// [`Error::Rejected`]; a malformed frame instead terminates the channel.
     pub fn decode_in(bytes: &[u8], phase: Phase, previous_id: u32) -> Result<Self, Error> {
-        Self::parse(bytes, Some(phase), previous_id)
+        Self::decode_for(HistoryVersion::V1, bytes, phase, previous_id)
     }
 
-    fn parse(bytes: &[u8], phase: Option<Phase>, previous_id: u32) -> Result<Self, Error> {
+    /// For a Store supporting both formats, decode only while in [`Phase::New`].
+    /// On success pin [`Self::history_version`] for [`Self::decode_for`] on all
+    /// subsequent requests. Never negotiate again on an initialized channel.
+    pub fn decode_initial(bytes: &[u8], previous_id: u32) -> Result<Self, Error> {
+        Self::parse(bytes, Some(Phase::New), previous_id, None)
+    }
+
+    /// Store-side decoding as in [`Self::decode_in`], requiring the exact
+    /// specified history version, including during initialization.
+    pub fn decode_for(
+        history: HistoryVersion,
+        bytes: &[u8],
+        phase: Phase,
+        previous_id: u32,
+    ) -> Result<Self, Error> {
+        Self::parse(bytes, Some(phase), previous_id, Some(history))
+    }
+
+    fn parse(
+        bytes: &[u8],
+        phase: Option<Phase>,
+        previous_id: u32,
+        history: Option<HistoryVersion>,
+    ) -> Result<Self, Error> {
         let Value::Object(mut object) = frame(bytes)? else {
             return Err(Error::InvalidFrame);
         };
@@ -178,7 +216,28 @@ impl Request {
             id,
             code: Code::InvalidParams,
         })?;
-        Self::new(id, command)
+        let version = match (history, &command) {
+            (Some(pinned), _) => pinned,
+            (
+                None,
+                Command::Initialize {
+                    history_version, ..
+                },
+            ) => [HistoryVersion::V1, HistoryVersion::V2]
+                .into_iter()
+                .find(|format| format.number() == *history_version)
+                .ok_or(Error::Rejected {
+                    id,
+                    code: Code::IncompatibleVersion,
+                })?,
+            (None, _) => {
+                return Err(Error::Rejected {
+                    id,
+                    code: Code::NotInitialized,
+                });
+            }
+        };
+        Self::new_for(version, id, command)
     }
 
     /// Encode exactly one request payload, excluding LF.

@@ -12,7 +12,10 @@ MPP v2 and [conversation history v1](conversation-history.md) are unchanged.
 
 The executable Python stdio peer is a conformance fixture for synthetic inputs
 only. It does not establish crash durability or coordination across processes.
-The separate Rust executable implements the modes below. There is no
+The separate Rust executable implements the modes below. Both bundled modes
+and this reference peer currently support **only history v1**. The Rust
+protocol codec and process client can also negotiate history v2 with an
+explicitly compatible peer. There is no
 Agent Server integration or CLI save/resume yet.
 See the [Session Store proposal](session-store.md) for future product behavior.
 
@@ -143,7 +146,27 @@ response or error echoes it. Start with:
 {"version":1,"type":"response","id":1,"result":{"role":"session_store","protocol_version":1,"history_version":1}}
 ```
 
-Check role and both versions before sending configuration or history.
+The host offers exactly one history version (`1` as above or `2` for
+[run evidence](conversation-history-v2.md)). The Store may support one or
+both. Success must echo that offer exactly; the selected version applies
+to **every** operation on that channel. Check role and both versions before
+sending configuration, credentials or history. Never infer a version from
+entry kinds: some entries are valid in both. Do not reinterpret, convert or
+hide a stored session with an incompatible header; return `unsupported`
+on encountering it, including during discovery. Separate namespaces can
+isolate different formats. A format mismatch cannot authorize a new session
+under an existing ID, grant a claim, or yield a successful retry. A claim
+must belong to the requesting channel; preserve the `stale_owner` check
+on writes and releases even when another channel uses a different format.
+
+Rust's `Request::new`, `decode` and `decode_in` remain history v1 only.
+Use `Request::new_for` and `Request::decode_for` to pin another format.
+A dual-version Store may call `Request::decode_initial` in the new phase
+and, after successful initialization, bind `request.history_version()`
+for subsequent `decode_for` calls. Check replies against the original
+request, not a guessed version. The internal host's `StoreClient::launch`
+still requests v1; `launch_with_history` takes an explicit `HistoryVersion`.
+
 Both version parameters are unsigned 16-bit integers; out-of-range values
 are malformed parameters, not version offers. Reject
 incompatible versions (`incompatible_version`); never downgrade. Unknown methods
@@ -176,24 +199,31 @@ additional result tag.
   without leading zeros. Compare numerically. Counts and offsets are JSON
   integers from 0 to 100,000; `limit` is an integer from 1 to 64.
 - `header` and each element of `entries` are opaque strings containing one
-  history v1 JSON record, including `type` (`session` or `entry` respectively).
+  JSON record of the negotiated history version, including `type` (`session`
+  or `entry` respectively).
   After outer JSON decoding each is 1–1,048,576 UTF-8 bytes, with no raw CR or
   LF, not even a final LF. Each commit or read page carries an array of at most
   64 entries totaling at most 1,048,576 decoded UTF-8 bytes. This aggregate
   batch budget counts original strings only, not their compact re-encodings.
 - Round-trip record strings losslessly, including whitespace and numeric lexemes,
   regardless of storage layout. Never round integers through floating point or
-  normalize opaque data. Separately decode and validate under all v1 rules,
+  normalize opaque data. Separately validate under the negotiated history rules,
   including duplicate rejection, exact unsigned 64-bit fields and the
   67,108,864-byte snapshot limit. Per-record and snapshot size limits apply
-  to originals and to compact v1 re-encoding, which writes absent optional fields
+  to originals and to compact re-encoding, which writes absent optional fields
   as null. For size checks, binary64 uses the shortest round-trip decimal,
   fixed notation for decimal exponents −5 through 15 (including `.0` for
   integral floats), otherwise `e` with explicit sign and unpadded exponent.
-  In Rust, use
-  `moly_protocol::history::ConversationHistory::from_jsonl` on the header,
-  ordered entries and one synthesized `selection` with `head` and **integer**
-  revision, each terminated by LF. Only `full_tree` is supported.
+  Opaque integer token `-0` encodes as `-0.0`.
+- Validate each entry's own fields and limits on commit and read. For v2
+  this includes the user, call count, admission bound and output limits
+  and local parent/reference relationships. A page may start mid-run.
+  Only validation of the entire resulting tree can establish the run
+  order, corresponding per-call bound, attempt and acknowledgment state.
+  In Rust, use `ConversationHistory::from_jsonl` from `moly_protocol::history`
+  for v1 or `moly_protocol::history::v2` for v2 on the header, ordered entries
+  and one synthesized `selection` with `head` and **integer** revision, each
+  terminated by LF. Only `full_tree` is supported.
 
 ## Configuration, discovery, and ownership
 
@@ -255,8 +285,9 @@ are immutable, even on abandoned branches. Apply these checks in order:
    The new revision must be higher. Sequences must increase strictly above the
    base and not exceed the new revision. Gaps and `entries: []` are legal,
    including selection of the virtual root.
-4. Validate the entire resulting v1 tree, including identities, ancestry, call
-   correlations and selected head, before publication (`invalid_params`).
+4. Validate the entire resulting tree under the negotiated version, including
+   identities, ancestry, call correlations, selected head and (for v2) run and
+   effect transitions, before publication (`invalid_params`).
    Publish all changes and the retry decision together or none.
 
 The ordering above applies to well-formed requests. Check the envelope,
@@ -307,7 +338,8 @@ The caller must check correlation, result shape, echoed identities, revisions,
 receipt durability and cursor progress. Reject unexpected replies and unknown
 errors rather than trusting peer text. For activation, acquire first, then
 read from offset zero under that claim. Verify stable header identity, revision,
-head and count, contiguous pages, sequence order and complete v1 validation.
+head and count, contiguous pages, sequence order and complete validation
+under the negotiated format.
 
 Storage validity is not permission to activate. Only the Agent Server can
 establish a live activation and decide whether the selected ancestry supports

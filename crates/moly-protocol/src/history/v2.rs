@@ -142,6 +142,17 @@ pub enum HistoryRecord {
     Selection(Selection),
 }
 
+/// Validate one stored record independently of other pages. The caller
+/// checks order, uniqueness and the complete tree separately.
+pub(crate) fn stored_entry(line: &str) -> Result<(EntryId, u64), HistoryError> {
+    let HistoryRecord::Entry(entry) = codec::decode_line(line, FORMAT_VERSION)? else {
+        return Err(HistoryError::InvalidRecord);
+    };
+    entry.check_fields(MAX_OUTPUT_BYTES)?;
+    codec::entry_size(&entry)?;
+    Ok((entry.id, entry.sequence))
+}
+
 /// Consistent, full-tree snapshot, never a runtime checkpoint.
 #[derive(Clone)]
 pub struct ConversationHistory {
