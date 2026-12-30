@@ -57,7 +57,9 @@ function encode(input) {
 export function resolveProfile(catalog, name, bindings) {
     const key = typeof name === "string" && name.length <= 64 ? name : "";
     try {
-        return JSON.parse(resolveProfileJson(encode(catalog), key, encode(bindings)));
+        const result = JSON.parse(resolveProfileJson(encode(catalog), key, encode(bindings)));
+        // A missing credentialRef must not resolve through Object.prototype.
+        return Object.setPrototypeOf(result, null);
     } catch (error) {
         throw new Error(typeof error === "string" ? error : "profile resolution failed");
     }

@@ -141,7 +141,8 @@ The 64 KiB limit applies to each serialized object. Bound input
 before constructing it: this limit does not cover the caller's object graph
 or the key arrays used during property enumeration. Duplicate keys already
 discarded by a JavaScript parser cannot be detected. The
-result contains the selected profile fields plus `name` and `binding`.
+result is a null-prototype object containing the selected profile fields
+plus `name` and `binding`. A missing `credentialRef` stays absent.
 Errors throw without including the input values. The embedding host owns
 the trusted policy and actual implementations. A browser result never
 authorizes a native command. This does not implement transport, storage or

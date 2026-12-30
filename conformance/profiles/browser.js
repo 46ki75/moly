@@ -33,7 +33,20 @@ async function run() {
     const work = { ...stores, model: "family/model" };
     const host = { ...stores, id: "host" };
     const resolved = resolveProfile({ work }, "work", { work: host });
-    if (!equal(resolved, { name: "work", ...work, binding: "host" })) return false;
+    if (Object.getPrototypeOf(resolved) !== null ||
+        !equal(resolved, { name: "work", ...work, binding: "host" })) return false;
+
+    // Missing fields must stay absent even in a page with inherited defaults.
+    if (Object.hasOwn(Object.prototype, "credentialRef")) return false;
+    Object.defineProperty(Object.prototype, "credentialRef", {
+        configurable: true, value: "ambient",
+    });
+    try {
+        const keyless = resolveProfile({ work }, "work", { work: host });
+        if ("credentialRef" in keyless || !equal(keyless, resolved)) return false;
+    } finally {
+        delete Object.prototype.credentialRef;
+    }
 
     let called = false;
     // Repeated references should not expand into unbounded serialized input.
