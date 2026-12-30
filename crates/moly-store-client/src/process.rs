@@ -14,12 +14,39 @@ use tokio::{
     time::timeout,
 };
 
-pub(super) struct Process {
-    child: Child,
-    pub(super) channel: Channel<ChildStdin, ChildStdout>,
+pub(super) type Process = Channel<ChildStdin, ChildStdout>;
+
+enum Supervisor {
+    Child(Child),
+    #[cfg(test)]
+    InMemory,
+}
+
+impl Supervisor {
+    fn check(&mut self) -> Result<(), Error> {
+        match self {
+            Self::Child(child) => match child.try_wait() {
+                Ok(None) => Ok(()),
+                _ => Err(Error::Unavailable),
+            },
+            #[cfg(test)]
+            Self::InMemory => Ok(()),
+        }
+    }
+
+    async fn lost(&mut self) {
+        match self {
+            Self::Child(child) => {
+                let _ = child.wait().await;
+            }
+            #[cfg(test)]
+            Self::InMemory => std::future::pending().await,
+        }
+    }
 }
 
 pub(super) struct Channel<W, R> {
+    supervisor: Supervisor,
     input: W,
     output: BufReader<R>,
 }
@@ -52,27 +79,33 @@ impl Process {
         let input = child.stdin.take().ok_or(Error::Unavailable)?;
         let output = BufReader::new(child.stdout.take().ok_or(Error::Unavailable)?);
         Ok(Self {
-            child,
-            channel: Channel { input, output },
+            supervisor: Supervisor::Child(child),
+            input,
+            output,
         })
     }
 
     pub(super) async fn wait_for_loss(&mut self) -> Error {
         tokio::select! {
-            _ = self.child.wait() => Error::Unavailable,
-            input = self.channel.output.fill_buf() => match input {
+            _ = self.supervisor.lost() => Error::Unavailable,
+            input = self.output.fill_buf() => match input {
                 Ok(bytes) if !bytes.is_empty() => Error::Protocol,
                 _ => Error::Unavailable,
             }
         }
     }
 
-    pub(super) async fn stop(mut self) -> Result<(), Error> {
-        drop(self.channel);
-        timeout(super::HANDSHAKE, self.child.kill())
-            .await
-            .map_err(|_| Error::Timeout)?
-            .map_err(|_| Error::Unavailable)
+    pub(super) async fn stop(self) -> Result<(), Error> {
+        drop(self.input);
+        drop(self.output);
+        match self.supervisor {
+            Supervisor::Child(mut child) => timeout(HANDSHAKE, child.kill())
+                .await
+                .map_err(|_| Error::Timeout)?
+                .map_err(|_| Error::Unavailable),
+            #[cfg(test)]
+            Supervisor::InMemory => Ok(()),
+        }
     }
 }
 
@@ -112,8 +145,11 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Channel<W, R> {
         durability: Option<Durability>,
         deadline: Duration,
     ) -> Result<Reply, Error> {
+        // Pipe EOF need not follow child exit (e.g., inherited handles).
+        // Check the direct child at both boundaries and monitor it throughout.
+        self.supervisor.check()?;
         let mut dispatched = false;
-        let result = timeout(deadline, async {
+        let exchange = async {
             // Check already-readable bytes, not just BufReader's cache.
             // No reply is valid before the complete request has been sent.
             bytes.push(b'\n');
@@ -144,9 +180,13 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Channel<W, R> {
                     WireError::Rejected { code, .. } => Error::Rejected(code),
                     _ => Error::Protocol,
                 })
-        })
-        .await
-        .unwrap_or(Err(Error::Timeout));
+        };
+        let result = tokio::select! {
+            biased;
+            _ = self.supervisor.lost()=>Err(Error::Unavailable),
+            result=timeout(deadline,exchange)=>result.unwrap_or(Err(Error::Timeout)),
+        };
+        let result = self.supervisor.check().and(result);
         // Pending is not proof of an empty OS pipe. An error carries only
         // the predictable RPC ID, never the operation ID of a successful
         // receipt. Don't infer nonpublication from such a frame.
@@ -220,6 +260,7 @@ mod tests {
         for raw in cases {
             let (receiver, mut sender) = tokio::io::simplex(4096);
             let mut channel = Channel {
+                supervisor: Supervisor::InMemory,
                 input: Vec::new(),
                 output: BufReader::new(receiver),
             };
@@ -249,6 +290,7 @@ mod tests {
         first.push(b'\n');
         let mut channel = Channel {
             input: Vec::new(),
+            supervisor: Supervisor::InMemory,
             output: BufReader::with_capacity(boundary, first.as_slice()),
         };
         read_frame(&mut channel.output).await?;
@@ -307,6 +349,7 @@ mod tests {
         refusal.push(b'\n');
         let mut channel = Channel {
             input: Vec::new(),
+            supervisor: Supervisor::InMemory,
             output: BufReader::new(Delayed(true, &refusal)),
         };
         let result = channel
@@ -325,26 +368,79 @@ mod tests {
         Ok(())
     }
 
+    fn python(script: &str) -> Result<Child, Box<dyn std::error::Error>> {
+        let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
+        command
+            .args(["-I", "-S", "-c", script])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").ok_or("PATH")?)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.env("SystemRoot", std::env::var("SystemRoot")?);
+        Ok(command.spawn()?)
+    }
+
+    #[tokio::test]
+    async fn inherited_pipes_cannot_replace_a_supervised_child()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Keep a second real process on the pipes, like a descendant. Owning
+        // it separately lets this test reap both processes on every platform.
+        let mut helper = python(
+            r#"
+import json, sys
+for line in sys.stdin.buffer:
+    req=json.loads(line)
+    result=dict(sessions=[],next_after=None)
+    reply=dict(version=1,id=req['id'],type="response",result=result)
+    sys.stdout.buffer.write(json.dumps(reply).encode() + b"\n")
+    sys.stdout.buffer.flush()
+    sys.exit(1)  # No request should reach the unsupervised process.
+"#,
+        )?;
+        let mut child = python("pass")?;
+        assert!(timeout(HANDSHAKE, child.wait()).await??.success());
+        let channel = Channel {
+            supervisor: Supervisor::Child(child),
+            input: helper.stdin.take().ok_or("stdin")?,
+            output: BufReader::new(helper.stdout.take().ok_or("stdout")?),
+        };
+        let mut client = crate::StoreClient {
+            process: Some(channel),
+            last_id: 2,
+            durability: Durability::Volatile,
+        };
+        let list = Call::List {
+            after: None,
+            limit: 1,
+        };
+        let outcome = client.request(list.clone()).await;
+        let fenced = client.request(list).await;
+        drop(client);
+        assert!(timeout(HANDSHAKE, helper.wait()).await??.success());
+        assert!(
+            matches!(outcome, Err(Error::Unavailable)),
+            "accepted reply through inherited pipes"
+        );
+        assert!(matches!(fenced, Err(Error::Closed)));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn readable_surplus_before_first_write_is_a_local_protocol_failure()
     -> Result<(), Box<dyn std::error::Error>> {
         use moly_protocol::{SessionId, store::OperationId};
-        let command = ComponentCommand {
-            executable: std::env::current_exe()?
-                .into_os_string()
-                .into_string()
-                .map_err(|_| "test path")?,
-            args: vec!["--list".into()],
-            env: [
-                #[cfg(windows)]
-                ("SystemRoot".into(), std::env::var("SystemRoot")?),
-            ]
-            .into(),
+        let mut peer = python("import sys; print('extra',flush=True); sys.stdin.buffer.read()")?;
+        let mut child = Channel {
+            input: peer.stdin.take().ok_or("stdin")?,
+            output: BufReader::new(peer.stdout.take().ok_or("stdout")?),
+            supervisor: Supervisor::Child(peer),
         };
-        let mut child = Process::spawn(&command)?;
         // Preload unrelated output, so no byte of the create can be sent.
         assert!(
-            !timeout(HANDSHAKE, child.channel.output.fill_buf())
+            !timeout(HANDSHAKE, child.output.fill_buf())
                 .await??
                 .is_empty()
         );
@@ -361,6 +457,41 @@ mod tests {
             Err(Error::Protocol)
         ));
         assert!(matches!(client.request(create).await, Err(Error::Closed)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn supervised_exit_interrupts_a_write_even_with_both_pipes_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use moly_protocol::{SessionId, store::OperationId};
+        let session_id = SessionId::new();
+        let call=Request::new(3,Call::Create{session_id,operation_id:OperationId(SessionId::new().0),
+            header:json!({"type":"session","format_version":1,"session_id":session_id,"created_at_ms":0,"scope":"full_tree"}).to_string()})?;
+        let mut child = python("import sys; sys.stdin.buffer.read(1)")?;
+        let mut release = child.stdin.take().ok_or("stdin")?;
+        let (pipe, peer) = tokio::io::duplex(4096);
+        let (output, input) = tokio::io::split(pipe);
+        let mut channel = Channel {
+            input,
+            output: BufReader::new(output),
+            supervisor: Supervisor::Child(child),
+        };
+        let mut peer = BufReader::new(peer);
+        let bytes = call.encode()?;
+        let (result, released) = timeout(HANDSHAKE, async {
+            tokio::join!(
+                channel.exchange(&call, bytes, Some(Durability::Volatile), OPERATION),
+                async {
+                    let mut line = vec![];
+                    peer.read_until(b'\n', &mut line).await?;
+                    assert!(line.ends_with(b"\n"));
+                    release.write_all(b"!").await
+                }
+            )
+        })
+        .await?;
+        released?;
+        assert!(matches!(result, Err(Error::Uncertain)));
         Ok(())
     }
 
@@ -388,6 +519,7 @@ mod tests {
         let (pipe, mut peer) = tokio::io::duplex(prefix.len());
         let (output, input) = tokio::io::split(pipe);
         let mut channel = Channel {
+            supervisor: Supervisor::InMemory,
             input,
             output: BufReader::new(output),
         };

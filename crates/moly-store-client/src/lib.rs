@@ -3,6 +3,8 @@
 //! No configuration discovery, persistence policy, agentic loop or automatic
 //! restart. The host must reconcile any uncertain operation and fence work on
 //! ownership loss. Channel failure invalidates *all* claims held through it.
+//! Exchanges check and monitor the direct child even if its pipes survive.
+//! This is not a sandbox: a trusted Store must not delegate its channel.
 //! Dropping a dispatched request retires the child; it does not roll back a write.
 use moly_protocol::{
     history::FORMAT_VERSION,
@@ -105,10 +107,7 @@ impl StoreClient {
         .map_err(|_| Error::InvalidConfig)?;
         let setup = configure.encode().map_err(|_| Error::InvalidConfig)?;
         let mut child = Process::spawn(&command)?;
-        child
-            .channel
-            .bind(&init, &configure, setup, durability)
-            .await?;
+        child.bind(&init, &configure, setup, durability).await?;
         Ok(Self {
             process: Some(child),
             last_id: 2,
@@ -143,7 +142,6 @@ impl StoreClient {
         let mut child = self.process.take().ok_or(Error::Closed)?;
         self.last_id = id;
         let result = child
-            .channel
             .exchange(&call, bytes, Some(self.durability), OPERATION)
             .await;
         match result {

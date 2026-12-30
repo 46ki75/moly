@@ -441,8 +441,16 @@ async fn closing_only_child_stdin_is_detected_on_send_not_by_the_idle_monitor() 
 async fn idle_loss_is_observable_and_dropping_the_monitor_preserves_a_live_channel() -> Test {
     bounded(async {
         let peer = peer().await?;
-        let mut client = launch(config(&peer, "idle_exit")).await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut binding = config(&peer, "idle_exit");
+        binding
+            .command
+            .args
+            .push(listener.local_addr()?.port().to_string());
+        let mut client = launch(binding).await?;
+        let mut child = ready(&listener).await?;
         assert_eq!(client.wait_for_loss().await, Error::Unavailable);
+        gate::child_stopped(&mut child).await?;
         fenced(&mut client).await;
         let mut client = launch(config(&peer, "stale_owner")).await?;
         tokio::select! {

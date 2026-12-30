@@ -109,7 +109,10 @@ def main():
         assert sock.recv(1) == b"+"
     send(response(2, {"namespace": "other" if SCENARIO == "namespace" else "fixture",
                       "durability": "process_crash" if SCENARIO in ("stronger", "persistent_receipt") else "volatile"}))
-    if SCENARIO in ("namespace", "stronger", "weaker", "idle_exit"):
+    if SCENARIO == "idle_exit":
+        gate().close()
+        return
+    if SCENARIO in ("namespace", "stronger", "weaker"):
         return
     if SCENARIO == "hold":
         sock.recv(1)
@@ -142,5 +145,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+        # Leave the supervised child alive until the host observes the reply.
+        if SCENARIO not in ("eof", "idle_exit", "closed_input"):
+            sys.stdin.buffer.read(1)
     except Exception:
         sys.exit(1)
