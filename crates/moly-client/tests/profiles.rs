@@ -6,6 +6,24 @@ const WORK: &str = r#"{"provider":"gateway","model":"family/model:λ","sessionSt
 const POLICY: &str = r#"{"work":{"id":"approved","provider":"gateway","sessionStore":"workspace","credentialStore":"account","credentialRef":"work-api-key"}}"#;
 
 #[test]
+fn shared_browser_cases() -> Result<(), Box<dyn std::error::Error>> {
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../../conformance/profiles/cases.json"))?;
+    assert!(!cases.is_empty());
+    for case in cases {
+        let result = (|| -> Result<_, Error> {
+            let profiles = Catalog::parse(&case["catalog"].to_string())?;
+            let selection = profiles.resolve(case["name"].as_str().ok_or(Error::InvalidName)?)?;
+            let allowed = Bindings::parse(&case["bindings"].to_string())?;
+            Ok(serde_json::json!(allowed.bind(selection)?))
+        })()
+        .unwrap_or_else(|error| serde_json::Value::String(error.to_string()));
+        assert_eq!(result, case["expected"]);
+    }
+    Ok(())
+}
+
+#[test]
 fn host_authorizes_one_combination_not_a_cartesian_product() -> Result<(), Error> {
     let second = r#""other":{"id":"second","provider":"other","sessionStore":"memory","credentialStore":"local","credentialRef":"personal"}"#;
     let policy = format!("{},{second}}}", &POLICY[..POLICY.len() - 1]);

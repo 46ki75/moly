@@ -62,8 +62,9 @@ and Provider first, or set test-only `MOLY_TEST_SERVER_BIN` and
 Linux CI additionally checks the portable Client library and profile tests
 with `rustup target add wasm32-unknown-unknown` followed by
 `cargo check --locked -p moly-client --target wasm32-unknown-unknown --lib --test profiles`.
-This is a compile check, not browser execution. Native development does not
-require the WebAssembly target.
+The following step also builds the web module using the checksum-pinned
+wasm-bindgen CLI and runs [browser conformance](conformance/README.md#browser-profiles)
+in headless Chrome. Native development does not require this tooling.
 
 Formatting covers the entire active Rust workspace; review unrelated local edits
 before formatting. Archives are excluded. Markdown, YAML,

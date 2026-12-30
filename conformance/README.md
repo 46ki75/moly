@@ -52,6 +52,23 @@ Only test harnesses read these overrides. Python 3 is required for cross-languag
 Provider tests (`python3` on Unix, `python` on Windows). Missing executables or
 interpreters are failures, not skips; no external Python packages are required.
 
+## Browser profiles
+
+`profiles/cases.json` supplies expected results to the native Client SDK test
+and an actual browser. Build the [web module](../crates/moly-client/README.md#browser-wasm)
+and run on Linux with Python 3.10+ and a sandbox-capable Chrome:
+
+```sh
+python3 conformance/profiles/browser.py target/web "$(command -v google-chrome)"
+```
+
+The launcher serves only the test page, fixtures and module on ephemeral
+loopback, with a fresh browser home. It requires a positive result within
+30 seconds. The browser checks plain-object inputs and exact results and
+errors, not Agent Server transport, stores or inference. The Linux job
+in [check.yml](../.github/workflows/check.yml) pins the wasm-bindgen tool
+digest and reports the runner's Chrome version.
+
 ## MPP extraction and direct-mode acceptance coverage
 
 The gate includes independent SDK cases in `mpp/` and direct CLI subprocess cases
