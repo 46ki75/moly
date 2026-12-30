@@ -1,6 +1,10 @@
 //! Trusted registration contracts. Nothing here is inferred from model input.
 use super::*;
 
+// No saved-session runtime yet. Exercise its stricter policy in conformance.
+#[cfg(test)]
+mod saved;
+
 #[derive(Clone, Copy)]
 pub(super) struct Contract {
     effect: ToolEffect,
@@ -49,6 +53,22 @@ pub(super) fn registrations(
         .collect()
 }
 
+fn unbounded() -> ProtocolError {
+    error(
+        "unbounded_result",
+        "guarded batch requires all output bounds",
+    )
+}
+
+impl Authority {
+    fn guarded_bound(self) -> Result<usize, ProtocolError> {
+        match self.output {
+            OutputPolicy::Guarded(contract) => Ok(contract.max_output_bytes),
+            _ => Err(unbounded()),
+        }
+    }
+}
+
 impl Active {
     // Use the same context and history construction for preflight and dispatch.
     // The SDK supplies authoritative options and credentials in both cases.
@@ -75,14 +95,30 @@ impl Active {
         registry: &Registry,
         provider: &ModelProvider,
     ) -> Result<(), ProtocolError> {
-        if !self.pending_tools.iter().any(|call| {
+        if !self.has_mutation() {
+            return Ok(());
+        }
+        self.check_batch(session_id, registry, provider, |_, tool| {
+            tool.guarded_bound()
+        })
+    }
+
+    fn has_mutation(&self) -> bool {
+        self.pending_tools.iter().any(|call| {
             matches!(
                 self.authorities.get(&call.name).map(|tool| tool.output),
                 Some(OutputPolicy::Guarded(contract)) if contract.effect == ToolEffect::Mutation
             )
-        }) {
-            return Ok(());
-        }
+        })
+    }
+
+    fn check_batch(
+        &self,
+        session_id: SessionId,
+        registry: &Registry,
+        provider: &ModelProvider,
+        mut bound: impl FnMut(&HostToolCall, Authority) -> Result<usize, ProtocolError>,
+    ) -> Result<(), ProtocolError> {
         if self.steps >= MAX_MODEL_STEPS {
             return Err(error(
                 "step_limit",
@@ -92,23 +128,14 @@ impl Active {
         let mut request = self.model_request(session_id);
         let mut remaining = MAX_FRAME_BYTES;
         for call in &self.pending_tools {
-            let Some(Authority {
-                executor_id,
-                output: OutputPolicy::Guarded(contract),
-            }) = self.authorities.get(&call.name)
-            else {
-                return Err(error(
-                    "unbounded_result",
-                    "guarded batch requires all output bounds",
-                ));
-            };
+            let tool = *self.authorities.get(&call.name).ok_or_else(unbounded)?;
+            let size = bound(call, tool)?;
             if registry
-                .route(&call.name, *executor_id)
+                .route(&call.name, tool.executor_id)
                 .is_none_or(|route| route.is_closed())
             {
                 return Err(error("executor_lost", "guarded executor unavailable"));
             }
-            let size = contract.max_output_bytes;
             // Bound placeholder allocation even if every call claims a full frame.
             remaining = remaining.checked_sub(size).ok_or_else(|| {
                 error(

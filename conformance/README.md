@@ -8,6 +8,9 @@ Keep this directory outside implementation archives.
   uses only protocol among project crates; only Providers own upstream HTTP/OAuth.
 - `protocol/`: framing and duplex contract tests for the Agent Client SDK and Agent Server
   private local-IPC transports; MPP framing is a separate host–Provider boundary.
+  [Saved-batch cases](protocol/saved_batch.rs) exercise offline Agent Server
+  preflight against run snapshots, reverse frames and the next model request.
+  No saved-session dispatch or Store reservation is involved.
 - `sdk/`: external-consumer checks against the public Agent Client SDK facade.
 - `model-provider/`: independent Python Moly Provider Protocol (MPP) v2 peer and
   real-process Agent Client SDK/Agent Server tests; these peers are also reused by MPP SDK tests.

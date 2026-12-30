@@ -4,6 +4,9 @@ use super::*;
 use moly_protocol::model::ProviderMetadata;
 type TestResult = Result<(), TestError>;
 
+#[path = "saved_batch.rs"]
+mod saved_batch;
+
 fn guarded(name: &str, effect: &str, bound: u64) -> Value {
     json!({
         "definition":{"name":name,"description":"fixture","input_schema":{"type":"object"}},
