@@ -892,7 +892,8 @@ with the persistence requirements below.
 
 A **Session Store** is a Component responsible for saved sessions, their usage/ownership status, and stored checkpoints, distinct from Model Providers and Tool Executors. Implementations MAY use a filesystem, in-memory storage, or an external storage service such as DynamoDB.
 
-- The Agent Server MUST support interchangeable implementations through the same Session Store protocol. Users MUST be able to select the implementation through Client configuration without changing history semantics or Client-facing operations. The bundled local filesystem Store MUST use UTF-8 JSONL. Other implementations MUST NOT be required to use that physical layout.
+- The Agent Server MUST support interchangeable implementations through the same Session Store protocol. Users MUST be able to select the implementation through Client configuration without changing history semantics or Client-facing operations.
+- Client-side configuration SHOULD default to a filesystem implementation. The bundled local filesystem Store MUST use UTF-8 JSONL. Other implementations MUST NOT be required to use that physical layout.
 - The CLI MUST save new Agent Server-backed conversations by default, using the bundled local filesystem Store unless another policy is selected. An explicit ephemeral policy or `--no-session` MUST prevent Session Store persistence for that conversation. Saving by default MUST NOT implicitly resume a previous session or change direct mode (§3.3).
 - An in-memory implementation SHOULD support hermetic tests and explicitly ephemeral sessions. It MUST NOT claim durable persistence or ownership coordination beyond its instance.
 - The Session Store protocol MUST cover session creation and discovery, metadata, paginated history reads, ordered appends, selected-head updates, persistence acknowledgments, and usage/ownership operations. Explicit history deletion SHOULD be supported subject to retention policy.
