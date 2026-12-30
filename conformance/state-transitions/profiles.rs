@@ -267,6 +267,64 @@ async fn authenticated_bindings_cannot_publish_keyless_configuration() -> Result
 
 #[cfg(unix)]
 #[tokio::test]
+async fn named_oauth_never_infers_a_scope_or_state_location() -> Result<(), TestError> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (directory, endpoint, mut server, listener, observer) = fixture(false).await?;
+        let legacy = directory.path().join("legacy.json");
+        let selected = directory.path().join("selected.json");
+        for (scope, path) in [
+            (false, Some(selected.as_path())),
+            (true, None),
+            (true, Some(std::path::Path::new("relative.json"))),
+        ] {
+            let mut env = settings(&listener)?;
+            env.insert(
+                "MOLY_AUTH_STATE_FILE",
+                legacy.to_string_lossy().into_owned(),
+            );
+            if let Some(path) = path {
+                env.insert(
+                    "MOLY_PROFILE_AUTH_STATE_TEAM",
+                    path.to_string_lossy().into_owned(),
+                );
+            }
+            for variable in ["MOLY_PROFILES", "MOLY_PROFILE_BINDINGS"] {
+                let mut policy: Value = serde_json::from_str(&env[variable])?;
+                policy["work"]["provider"] = json!("openai-codex");
+                if !scope {
+                    policy["work"]
+                        .as_object_mut()
+                        .ok_or("missing profile")?
+                        .remove("credentialRef");
+                }
+                env.insert(variable, policy.to_string());
+            }
+            for args in [&["--direct"][..], &["--connect", &endpoint]] {
+                let mut cli = submit(args, &directory, &env, "/auth\n").await?;
+                assert_eq!(cli.prompt().await?, "moly> ");
+                let (_, diagnostic) = cli.finish().await?;
+                for name in ["legacy.json", "selected.json", "relative.json"] {
+                    assert!(!directory.path().join(name).exists());
+                    assert!(!directory.path().join(format!("{name}.lock")).exists());
+                }
+                let expected = if scope {
+                    "absolute named OAuth state path required"
+                } else {
+                    "profile binding unavailable"
+                };
+                assert!(diagnostic.contains(expected));
+                assert_eq!(observer.config().await?.revision, 0);
+            }
+        }
+        observer.close();
+        server.stop().await?;
+        Ok::<_, TestError>(())
+    })
+    .await?
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn invalid_executable_override_never_falls_back_on_fresh_setup() -> Result<(), TestError> {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     tokio::time::timeout(Duration::from_secs(15), async {
