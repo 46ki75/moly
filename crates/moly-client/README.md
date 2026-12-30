@@ -442,6 +442,9 @@ may not cooperate. A check followed by rename is not compare-and-swap:
 an uncooperative writer can lose changes. Otherwise keep edits in memory
 and apply a reviewed patch outside Moly.
 
+- Keep Provider executables, dependencies, configuration and auto-executed
+  files out of the selection. The SDK does not know what other processes
+  will load. Hosts must keep the execution environment separate and trusted.
 - Use an absolute symlink-free root and a visible relative path under it,
   with the [discovery name restrictions](../../README.md#bounded-workspace-discovery).
   No links or mount crossings below the root. Requires Linux `openat2`,

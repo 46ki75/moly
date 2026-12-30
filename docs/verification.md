@@ -61,6 +61,18 @@ either side of rename. Other platforms check refusal,
 not file replacement. This is not live inference, a crash-durability test,
 or evidence of safety against writers ignoring the directory lock.
 
+[Linux CLI editing tests](../conformance/state-transitions/editing.rs)
+use the real CLI, a supervised Server, the bundled Provider and scripted
+loopback HTTP. A launch shim checks the CLI's Server arguments and routes
+its fresh socket to that fixture. Assertions cover correction, exact disk
+bytes, independent readback, successful and rejected retirement on `/new`,
+and refusal to adopt an external replacement. Separate cases cover
+registration rejection, a Provider executable alias, and interrupting
+a blocked launch before readiness on message and authentication paths.
+A gated IPC peer holds back the run ID across Ctrl-C and checks exact
+cancellation and terminal event handling.
+None use live inference or execute edited content.
+
 [Interrupted-run tests](../conformance/state-transitions/interrupted.rs)
 use in-memory markers to show why the CLI warns before repeating an action.
 A callback can act after a terminal cancellation, lose its reply, or return
