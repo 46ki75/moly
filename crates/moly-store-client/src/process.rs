@@ -232,6 +232,10 @@ async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Vec<u8>,
 }
 
 #[cfg(test)]
+#[path = "../../../conformance/session-store/interpreter.rs"]
+mod interpreter;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use moly_protocol::store::Command as Call;
@@ -459,19 +463,12 @@ mod tests {
         Ok(())
     }
 
-    fn python(script: &str) -> Result<Child, Box<dyn std::error::Error>> {
-        let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
-        command
+    async fn python(script: &str) -> std::io::Result<Child> {
+        interpreter::isolated(interpreter::executable().await?)?
             .args(["-I", "-S", "-c", script])
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").ok_or("PATH")?)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        command.env("SystemRoot", std::env::var("SystemRoot")?);
-        Ok(command.spawn()?)
+            .spawn()
     }
 
     #[tokio::test]
@@ -486,8 +483,8 @@ mod tests {
             (hold, "pass", Error::Unavailable),
             (hold, extra, Error::Protocol),
         ] {
-            let mut child = python(child_script)?;
-            let mut writer = python(writer_script)?;
+            let mut child = python(child_script).await?;
+            let mut writer = python(writer_script).await?;
             let channel = Channel {
                 input: child.stdin.take().ok_or("stdin")?,
                 output: BufReader::new(writer.stdout.take().ok_or("stdout")?),
@@ -514,8 +511,8 @@ mod tests {
         // Account for both channels, even though only one is usable. In
         // particular, Tokio's Windows pipe reads use the blocking pool.
         let check = async {
-            let mut holder = python("import sys; sys.stdin.buffer.read()")?;
-            let mut child = python("import sys; sys.stdin.buffer.read(1)")?;
+            let mut holder = python("import sys; sys.stdin.buffer.read()").await?;
+            let mut child = python("import sys; sys.stdin.buffer.read(1)").await?;
             let mut old = Channel {
                 input: child.stdin.take().ok_or("stdin")?,
                 output: BufReader::new(holder.stdout.take().ok_or("stdout")?),
@@ -543,7 +540,7 @@ sys.stdout.buffer.write(b'{"version":1,"type":"response","id":3,"result":{"sessi
 sys.stdout.buffer.flush()
 sys.stdin.buffer.read()
 "#,
-            )?;
+            ).await?;
             let mut next = Channel {
                 input: peer.stdin.take().ok_or("stdin")?,
                 output: BufReader::new(peer.stdout.take().ok_or("stdout")?),
@@ -588,8 +585,9 @@ for line in sys.stdin.buffer:
     sys.stdout.buffer.flush()
     sys.exit(1)  # No request should reach the unsupervised process.
 "#,
-        )?;
-        let mut child = python("pass")?;
+        )
+        .await?;
+        let mut child = python("pass").await?;
         assert!(timeout(HANDSHAKE, child.wait()).await??.success());
         let channel = Channel {
             supervisor: Supervisor::Child(Box::new(child)),
@@ -621,7 +619,8 @@ for line in sys.stdin.buffer:
     async fn readable_surplus_before_first_write_is_a_local_protocol_failure()
     -> Result<(), Box<dyn std::error::Error>> {
         use moly_protocol::{SessionId, store::OperationId};
-        let mut peer = python("import sys; print('extra',flush=True); sys.stdin.buffer.read()")?;
+        let mut peer =
+            python("import sys; print('extra',flush=True); sys.stdin.buffer.read()").await?;
         let mut child = Channel {
             input: peer.stdin.take().ok_or("stdin")?,
             output: BufReader::new(peer.stdout.take().ok_or("stdout")?),
@@ -656,7 +655,7 @@ for line in sys.stdin.buffer:
         let session_id = SessionId::new();
         let call=Request::new(3,Call::Create{session_id,operation_id:OperationId(SessionId::new().0),
             header:json!({"type":"session","format_version":1,"session_id":session_id,"created_at_ms":0,"scope":"full_tree"}).to_string()})?;
-        let mut child = python("import sys; sys.stdin.buffer.read(1)")?;
+        let mut child = python("import sys; sys.stdin.buffer.read(1)").await?;
         let mut release = child.stdin.take().ok_or("stdin")?;
         let (pipe, peer) = tokio::io::duplex(4096);
         let (output, input) = tokio::io::split(pipe);

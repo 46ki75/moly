@@ -6,11 +6,10 @@ use moly_protocol::{
 };
 use moly_store_client::{Config, Error, StoreClient};
 use serde_json::json;
-use std::{env, ffi::OsStr, future::Future, path::Path, process::Stdio, time::Duration};
+use std::{env, future::Future, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    process::Command as Process,
     time::timeout,
 };
 
@@ -23,33 +22,10 @@ async fn bounded(test: impl Future<Output = Test>) -> Test {
     timeout(Duration::from_secs(25), test).await?
 }
 
-fn isolated(program: impl AsRef<OsStr>) -> Test<Process> {
-    let mut process = Process::new(program);
-    process
-        .kill_on_drop(true)
-        .env_clear()
-        .env(
-            "PATH",
-            env::var_os("PATH").ok_or("Python required on PATH")?,
-        )
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    process.env("SystemRoot", env::var("SystemRoot")?);
-    Ok(process)
-}
+mod interpreter;
 
 pub(super) async fn fixture(script: &str) -> Test<ComponentCommand> {
-    let output = isolated(if cfg!(windows) { "python" } else { "python3" })?
-        .args([
-            "-I", "-S", "-c",
-            "import json, sys; assert sys.flags.no_site; assert sys.version_info >= (3, 9); print(json.dumps(sys.executable))",
-        ])
-        .output()
-        .await?;
-    assert!(output.status.success(), "Python 3.9+ required");
-    let executable: String = serde_json::from_slice(&output.stdout)?;
-    assert!(Path::new(&executable).is_absolute() && Path::new(&executable).is_file());
+    let executable = interpreter::executable().await?;
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../conformance/session-store")
         .join(script)
@@ -568,7 +544,7 @@ async fn isolated_store_launch_and_shutdown() -> Test {
         }
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let capture = tempfile::NamedTempFile::new()?;
-        let mut host = isolated(env::current_exe()?)?
+        let mut host = interpreter::isolated(env::current_exe()?)?
             .stderr(Stdio::from(capture.reopen()?))
             .env(SENTINEL, listener.local_addr()?.port().to_string())
             .arg("isolated_store_launch_and_shutdown")
