@@ -20,8 +20,8 @@ enum Error {
     GuardedTools(#[source] moly_client::Error),
     #[error("cannot verify that the selected file is distinct from the Provider executable")]
     EditProvider,
-    #[error("file session change interrupted; closing the connection")]
-    EditInterrupted,
+    #[error("session setup interrupted; closing the connection")]
+    SetupInterrupted,
     #[error("Agent Server request timed out; outcome is unknown; no automatic retry")]
     Timeout(#[from] tokio::time::error::Elapsed),
     #[error("could not start moly-server; build/install both binaries or use --connect")]

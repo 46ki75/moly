@@ -1,11 +1,13 @@
 //! Shared line-oriented UI and the Agent Server-backed event loop.
+mod messages;
+
 use crate::{
     Error, ServerTarget,
     backend::{Backend, rpc, spawn_server},
 };
 use moly_client::{
-    Interaction,
-    protocol::{AuthAttemptId, EventKind, ProtocolError, auth::*},
+    Interaction, Update,
+    protocol::{AuthAttemptId, EventKind, ProtocolError, RunId, SessionId, auth::*},
 };
 use std::io::{self, BufRead, Write};
 use tokio::sync::mpsc;
@@ -19,7 +21,13 @@ pub(crate) const HELP: &str = "Enter a message to run it in the current conversa
 /quit       Exit the CLI; any Agent Server stays running (/exit also works)
 //text      Send a message starting with / instead of a command
 Ctrl-C cancels an active run or login; at an idle prompt it exits. EOF exits.
-Input entered during a run is processed after that run finishes.
+Agent Server only, after the first message:
+/steer TEXT     Guide this CLI's active run at its next tool continuation, if any
+/followup TEXT  Request a separate run in this conversation, queuing if busy
+/pending        List pending and held message IDs without showing their text
+/discard ID     Remove a pending message, not a running task
+These commands work during runs. Other input waits in order, blocking later commands
+until this CLI's runs and queued follow-ups finish. Held messages need explicit resending.
 During auth, EOF or /quit cancels and exits; other input is ignored.
 OAuth pilot: MOLY_PROVIDER=openai-codex requires MOLY_MODEL and MOLY_AUTH_STATE_FILE.
 URLs are presented for you to open; no browser is launched.
@@ -36,6 +44,7 @@ pub(crate) enum Input<'a> {
     Help,
     New,
     Auth(AuthOperation),
+    Server(messages::Command<'a>),
     Quit,
     Unknown,
     Message(&'a str),
@@ -57,6 +66,14 @@ pub(crate) fn parse(line: &str) -> Input<'_> {
     }
 }
 
+// Before the first message and in direct mode, only shared commands apply.
+fn parse_server(line: &str) -> Input<'_> {
+    match parse(line) {
+        Input::Unknown => messages::parse(line.trim()).map_or(Input::Unknown, Input::Server),
+        input => input,
+    }
+}
+
 pub(crate) fn prompt() -> io::Result<()> {
     print!("moly> ");
     io::stdout().flush()
@@ -66,6 +83,9 @@ pub(crate) fn local(input: Input<'_>) {
     match input {
         Input::Help => println!("{HELP}"),
         Input::New => println!("New conversation on the next message."),
+        Input::Server(_) => {
+            eprintln!("This command requires an existing Agent Server conversation.")
+        }
         Input::Unknown => eprintln!("Unknown command. Use /help, or // to send a literal slash."),
         _ => {}
     }
@@ -98,7 +118,8 @@ pub(crate) fn input_lines() -> io::Result<mpsc::Receiver<io::Result<String>>> {
     let (sender, receiver) = mpsc::channel(1);
     // Tokio stdin uses an uncancelable blocking task that can hold runtime shutdown
     // until another keystroke. A detached OS thread lets idle disconnect/Ctrl-C exit
-    // while stdin is still open. At most two decoded lines wait ahead of the UI.
+    // while stdin is still open. Two decoded lines can wait ahead of the UI,
+    // which may also hold one lookahead line during an Agent Server run.
     std::thread::Builder::new()
         .name("moly-stdin".into())
         .spawn(move || {
@@ -113,10 +134,16 @@ pub(crate) fn input_lines() -> io::Result<mpsc::Receiver<io::Result<String>>> {
     Ok(receiver)
 }
 
+#[derive(Default)]
+struct Conversation {
+    workspace: Option<moly_client::FileWorkspace>,
+    buffered: Option<io::Result<String>>,
+}
+
 pub(crate) async fn run(mut target: ServerTarget, first: First) -> Result<(), Error> {
     let mut lines = input_lines()?;
     let editing = target.profile.edit_path().is_some();
-    let mut workspace = None;
+    let mut conversation = Conversation::default();
     let mut backend: Option<Backend> = None;
     let (mut line, operation) = match first {
         First::Message(message) => (message, None),
@@ -136,7 +163,7 @@ pub(crate) async fn run(mut target: ServerTarget, first: First) -> Result<(), Er
                         biased;
                         signal = tokio::signal::ctrl_c() => {
                             signal?;
-                            return Err(Error::EditInterrupted);
+                            return Err(Error::SetupInterrupted);
                         }
                         result = backend.new_session() => Ok(result?),
                     },
@@ -148,8 +175,15 @@ pub(crate) async fn run(mut target: ServerTarget, first: First) -> Result<(), Er
                 }
                 result
             }
-            Input::Message(message) => {
-                submit(&mut target, &mut backend, &mut workspace, message).await
+            Input::Message(_) | Input::Server(_) => {
+                submit(
+                    &mut target,
+                    &mut backend,
+                    &mut conversation,
+                    input,
+                    &mut lines,
+                )
+                .await
             }
             Input::Auth(operation) => {
                 match authenticate(&mut target, &mut backend, operation, &mut lines).await {
@@ -173,13 +207,16 @@ pub(crate) async fn run(mut target: ServerTarget, first: First) -> Result<(), Er
                 error @ (Error::Workspace(_)
                 | Error::EditProvider
                 | Error::GuardedTools(_)
-                | Error::EditInterrupted),
+                | Error::SetupInterrupted),
             ) => return Err(error),
             Err(error) => eprintln!("error: {error}"),
             Ok(()) => {}
         }
         prompt()?;
-        loop {
+        line = loop {
+            if let Some(next) = conversation.buffered.take() {
+                break next?;
+            }
             tokio::select! {
                 signal = tokio::signal::ctrl_c() => {
                     signal?;
@@ -198,12 +235,11 @@ pub(crate) async fn run(mut target: ServerTarget, first: First) -> Result<(), Er
                 }
                 next = lines.recv() => {
                     let Some(next) = next else { return Ok(()); };
-                    line = next?;
-                    break;
+                    break next?;
                 }
             }
-        }
-        input = parse(&line);
+        };
+        input = parse_server(&line);
     }
     Ok(())
 }
@@ -237,7 +273,7 @@ async fn authenticate(
         biased;
         signal = &mut interrupt, if editing => {
             signal?;
-            return Err(Error::EditInterrupted);
+            return Err(Error::SetupInterrupted);
         }
         setup = async {
             let backend = connect_backend(target, backend).await?;
@@ -423,18 +459,59 @@ fn safe_auth_url(url: &str) -> bool {
     true
 }
 
+async fn cancel(
+    client: &moly_client::Client,
+    session: SessionId,
+    active: Option<RunId>,
+) -> Result<bool, Error> {
+    let Some(run) = active else {
+        eprintln!("No active run from this CLI. Use /pending and /discard ID.");
+        return Ok(false);
+    };
+    match rpc(client.cancel_run(session, run)).await {
+        Ok(()) => Ok(true),
+        // Completion may have won the race. Drain its terminal event normally.
+        Err(Error::Client(moly_client::Error::Remote(error))) if error.code == "not_active" => {
+            Ok(true)
+        }
+        Err(Error::Client(moly_client::Error::Remote(error))) => {
+            eprintln!("Cancellation rejected: {}", error.code);
+            Ok(false)
+        }
+        Err(error @ Error::Timeout(_)) => Err(error),
+        Err(_) => Err(Error::Disconnected),
+    }
+}
+
 async fn submit(
     target: &mut ServerTarget,
     backend: &mut Option<Backend>,
-    workspace: &mut Option<moly_client::FileWorkspace>,
-    message: &str,
+    conversation: &mut Conversation,
+    input: Input<'_>,
+    lines: &mut mpsc::Receiver<io::Result<String>>,
 ) -> Result<(), Error> {
+    let current = backend.as_ref().and_then(Backend::current_session);
+    if matches!(input, Input::Server(_)) && current.is_none() {
+        local(input);
+        return Ok(());
+    }
     // Keep listening through run.start so a Ctrl-C while waiting for the
     // run ID can still cancel that run once the Server acknowledges it.
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
-    let editing = target.profile.edit_path().is_some();
+    let workspace = &mut conversation.workspace;
     let setup = async {
+        if let Input::Server(ref command) = input {
+            let session = current.ok_or(Error::Disconnected)?;
+            let backend = backend.as_mut().ok_or(Error::Disconnected)?;
+            if !command
+                .preflight(&backend.client, target.profile.edit_path())
+                .await?
+            {
+                return Ok(None);
+            }
+            return Ok(Some((backend, session)));
+        }
         // Pin once, before the first model turn. /new replaces the grant
         // but must never grant access to a different inode at the same path.
         if let Some(path) = target.profile.edit_path()
@@ -447,37 +524,52 @@ async fn submit(
         let session = backend
             .session(workspace.as_ref().zip(target.profile.edit_path()))
             .await?;
-        Ok::<_, Error>((backend, session))
+        Ok::<_, Error>(Some((backend, session)))
     };
-    let (backend, session) = tokio::select! {
+    let ready = tokio::select! {
         biased;
-        signal = &mut interrupt, if editing => {
+        signal = &mut interrupt => {
             signal?;
-            return Err(Error::EditInterrupted);
+            // A subscription or registration may already have committed.
+            // Never return to the prompt with a partially attached session.
+            return Err(Error::SetupInterrupted);
         }
         result = setup => result?,
     };
-    let run = rpc(backend.client.start_run(session, message.into())).await?;
+    let Some((backend, session)) = ready else {
+        return Ok(());
+    };
+    let mut runs = messages::Runs::new(session);
+    match input {
+        Input::Message(message) => {
+            runs.active = Some(rpc(backend.client.start_run(session, message.into())).await?);
+        }
+        Input::Server(command) => runs.command(&backend.client, command).await?,
+        _ => unreachable!("only model messages and Server commands reach submit"),
+    }
     // A lease proves assignment, not execution. Even a completed tool can
     // leave effects behind if a later model step fails.
     let mut caution = "";
     let mut cancel_requested = false;
-    loop {
+    // Stay subscribed in this loop through delivery and all our terminal events.
+    // Idle and auth code may discard updates only once no work of ours remains.
+    while runs.outstanding() {
         tokio::select! {
+            biased;
             signal = &mut interrupt, if !cancel_requested => {
                 signal?;
-                match rpc(backend.client.cancel_run(session, run)).await {
-                    Ok(()) => {},
-                    // Completion may have won the race with Ctrl-C. Its terminal
-                    // event is still authoritative and must be drained normally.
-                    Err(Error::Client(moly_client::Error::Remote(error)))
-                        if error.code == "not_active" => {},
-                    Err(error) => return Err(error),
-                }
-                cancel_requested = true;
+                interrupt.set(tokio::signal::ctrl_c());
+                cancel_requested = cancel(&backend.client,session,runs.active).await?;
             }
-            event = backend.events.recv() => {
-                let event = event.ok_or(Error::Disconnected)?;
+            update = backend.events.recv_update() => {
+                let event = match update.ok_or(Error::Disconnected)? {
+                    Update::Message(receipt) => {
+                        runs.receipt(receipt)?;
+                        continue;
+                    }
+                    Update::Session(event) => event,
+                };
+                let Some(run) = runs.active else { continue; };
                 if event.session_id != session { continue; }
                 match &event.kind {
                     EventKind::ToolStarted { run_id, .. } if *run_id == run => {
@@ -499,10 +591,56 @@ async fn submit(
                     EventKind::RunCancelled { run_id } if *run_id == run => eprintln!("run cancelled{caution}"),
                     _ => {},
                 }
-                if event.kind.terminal_run() == Some(run) { return Ok(()); }
+                if event.kind.terminal_run() == Some(run) {
+                    runs.active = None;
+                    caution = "";
+                    cancel_requested = false;
+                }
+            }
+            Some(next) = lines.recv(), if conversation.buffered.is_none() && !cancel_requested => {
+                let command = match next.as_deref().map(parse_server) {
+                    Ok(Input::Empty) => continue,
+                    Ok(Input::Server(command)) => command,
+                    _ => {
+                        // Backpressure stdin rather than letting a later command
+                        // overtake ordinary text, /new, or /quit.
+                        conversation.buffered = Some(next);
+                        continue;
+                    }
+                };
+                // Abandon unsent work on Ctrl-C. No message RPC has started.
+                tokio::select! {
+                    biased;
+                    signal = &mut interrupt => {
+                        signal?;
+                        interrupt.set(tokio::signal::ctrl_c());
+                        cancel_requested = cancel(&backend.client, session, runs.active).await?;
+                        continue;
+                    }
+                    result = command.preflight(&backend.client, target.profile.edit_path()) => {
+                        if !result? { continue; }
+                    }
+                }
+                // After dispatch, keep polling both RPCs and their deadlines.
+                // Never lose a send's ID or consume its live events too early.
+                let active = runs.active;
+                let operation = runs.command(&backend.client, command);
+                tokio::pin!(operation);
+                tokio::select! {
+                    biased;
+                    result = &mut operation => result?,
+                    signal = &mut interrupt => {
+                        signal?;
+                        interrupt.set(tokio::signal::ctrl_c());
+                        (cancel_requested, ()) = tokio::try_join!(
+                            cancel(&backend.client, session, active), operation
+                        )?;
+                    }
+                }
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -518,9 +656,33 @@ mod tests {
         ] {
             assert_eq!(parse(text), Input::Auth(operation));
         }
-        for text in ["//login", "//help", "//auth", "//logout", "//new"] {
-            assert_eq!(parse(text), Input::Message(&text[1..]));
+        for text in [
+            "//login",
+            "//help",
+            "//auth",
+            "//logout",
+            "//new",
+            "//steer hi",
+            "//followup hi",
+            "//pending",
+            "//discard id",
+        ] {
+            assert_eq!(parse_server(text), Input::Message(&text[1..]));
         }
+        use messages::Command;
+        assert_eq!(parse("/followup hi"), Input::Unknown);
+        assert_eq!(
+            parse_server(" /steer  change course \n"),
+            Input::Server(Command::Steer("change course"))
+        );
+        assert_eq!(
+            parse_server("/followup /new"),
+            Input::Server(Command::FollowUp("/new"))
+        );
+        for text in ["/steer", "/followup  ", "/pending extra", "/discard bogus"] {
+            assert_eq!(parse_server(text), Input::Server(Command::Invalid));
+        }
+        assert_eq!(parse_server("/steering"), Input::Unknown);
         assert_eq!(parse("/auth login"), Input::Unknown);
         assert_eq!(parse("/help"), Input::Help);
         assert_eq!(parse(" /new "), Input::New);

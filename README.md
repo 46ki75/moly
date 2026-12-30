@@ -305,6 +305,10 @@ Run `moly --help` for usage. Messages share a conversation until `/new`:
 | --- | --- |
 | A message | Run inference and print the final assistant response |
 | `/help` | Show commands without contacting a backend |
+| `/steer TEXT` | Agent Server: guide this CLI's active run at the next safe tool continuation |
+| `/followup TEXT` | Agent Server: request a separate run after current work, or start one when idle |
+| `/pending` | Agent Server: list queued and held IDs and modes, without printing their text |
+| `/discard ID` | Agent Server: remove one pending message without canceling a run |
 | `/new` | Normal: detach from the old Agent Server session; direct: reset local conversation/SessionId. Login is unchanged |
 | `/login` | Authenticate through the configured Provider; initializes the backend lazily |
 | `/auth` | Inspect local Provider authentication status |
@@ -314,8 +318,33 @@ Run `moly --help` for usage. Messages share a conversation until `/new`:
 | Ctrl-C | Cancel the active run or login; exit when idle |
 | EOF | Exit after processing queued input and finishing the active run |
 
-Blank lines are ignored. Unknown slash commands are rejected locally. Input typed
-while a run is active waits until it finishes; use Ctrl-C to request cancellation.
+Blank lines are ignored. Unknown slash commands are rejected locally.
+After the first message in an Agent Server conversation, you can type these
+commands **while the CLI is working**, without waiting for a prompt:
+
+```text
+/steer Use the existing parser.
+/followup Then summarize the changes.
+/pending
+```
+
+Steering does not stop a model call or split a tool batch. If the targeted
+run ends before delivery, the message is held, never redirected. Follow-ups
+start separate runs with the session's available tools, **including edits
+when enabled**. Ctrl-C requests cancellation of this CLI's active run, not
+another Client's work. Cancellation or failure holds pending messages.
+A send racing cancellation can still start new work if accepted afterward.
+When only queued work remains, use `/discard` instead of Ctrl-C.
+Use `/discard ID` to remove one; to resume, explicitly retype the desired
+request after discarding. Pending work belongs to the Server, not the
+terminal. Closing the CLI does not withdraw it. See
+[delivery rules and queue limits](docs/protocol.md#steering-and-follow-ups).
+
+Other input (including `/new` and `/quit`) waits in order until this CLI's
+work finishes and blocks later commands. Older Servers can reject the new
+commands; the CLI never converts them to regular messages. In `--direct`
+these commands are unavailable and input still waits for the turn to finish.
+
 Configuration errors, rejected runs, and provider failures return to the prompt.
 In normal mode connection loss or a command deadline exits with an explicit error,
 without reconnecting or retrying an uncertain operation. Short Agent Server commands have

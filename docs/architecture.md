@@ -314,8 +314,20 @@ runtime, connect, scan a project, or initialize a provider. Messages reuse one
 session until `/new`; old sessions remain Agent Server-owned.
 Explicit authentication commands also trigger lazy backend initialization, but do
 not submit a model message. Browser presentation uses generic reverse RPC; the
-Provider never reads the terminal. Input during a run waits until it terminates.
-Ctrl-C cancels the active run/auth operation, or exits when idle. During authentication,
+Provider never reads the terminal. In an existing Agent Server conversation
+the CLI handles explicit `/steer`, `/followup`, `/pending` and `/discard`
+commands during runs. It targets only its own active run for steering and
+tracks returned IDs through live receipts to render its own follow-ups, not
+other Clients' answers. It never infers idleness from event timing. Ordinary
+input, including `/new`, waits for this CLI's outstanding work; one lookahead
+line blocks further reads from the channel, preserving input order.
+Ctrl-C cancels this CLI's active run/auth operation, or exits at the idle
+prompt. A blocked queue command does not prevent cancellation of a known
+active run. Ctrl-C can abandon the read-only edit-mode follow-up check
+before submission. Once issued, the CLI polls the command and cancellation
+concurrently with independent deadlines, then drains events in order. Ctrl-C during session setup closes the
+connection rather than reusing a partial subscription. When only queued
+work remains, use `/discard`. During authentication,
 EOF or `/quit` cancels and exits; other input is ignored.
 
 A bounded input channel fed by a detached OS thread keeps blocked stdin reads out
@@ -339,7 +351,7 @@ instead of a Server-local tool profile. The CLI starts a fresh Server
 with `--tools none`. It pins the selection on the first model message,
 not on local commands or authentication. The CLI compares file identity
 against the configured Provider executable before registration and on
-subsequent model turns. This assumes trusted peers, stable configuration
+subsequent model submissions, including follow-ups. This assumes trusted peers, stable configuration
 and no indirect execution of the file. Registration must be confirmed
 before starting a run. The CLI installs no approval hook. `/new` first
 retires the old registration with an empty guarded replacement, then

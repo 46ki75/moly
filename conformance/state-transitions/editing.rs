@@ -107,6 +107,33 @@ with socket.socket(socket.AF_UNIX) as gate:
 
 #[tokio::test]
 async fn ctrl_c_before_start_ack_cancels_the_acknowledged_run() -> Result<(), TestError> {
+    interrupt_rpc(Gate::Start).await
+}
+
+#[tokio::test]
+async fn interrupted_edit_preflight_never_sends_after_cancellation() -> Result<(), TestError> {
+    interrupt_rpc(Gate::FollowUp).await
+}
+
+#[tokio::test]
+async fn rejected_edit_preflight_keeps_the_original_run_cancelable() -> Result<(), TestError> {
+    interrupt_rpc(Gate::Rejected).await
+}
+
+#[tokio::test]
+async fn malformed_edit_preflight_closes_the_grant() -> Result<(), TestError> {
+    interrupt_rpc(Gate::Malformed).await
+}
+
+enum Gate {
+    Start,
+    FollowUp,
+    Rejected,
+    Malformed,
+}
+
+async fn interrupt_rpc(gate: Gate) -> Result<(), TestError> {
+    let during_followup = !matches!(gate, Gate::Start);
     use moly_client::protocol::{ExecutorId, RunId, ServerId};
     let exercise = async {
         let root = tempfile::tempdir()?;
@@ -121,15 +148,14 @@ async fn ctrl_c_before_start_ack_cancels_the_acknowledged_run() -> Result<(), Te
         let session = SessionId::new();
         let run = RunId::new();
         let provider = provider_process::provider(json!({}))?;
+        let config = json!({"revision":1,"config":{"provider":provider,"workspace":directory}});
+        let mut pending = None;
         for (method, result) in [
             (
                 "initialize",
                 json!({"role":"server","server_id":ServerId::new(),"protocol_version":3}),
             ),
-            (
-                "config.get",
-                json!({"revision":1,"config":{"provider":provider,"workspace":directory}}),
-            ),
+            ("config.get", config.clone()),
             ("session.create", json!({"session_id":session})),
             ("subscribe", json!({"live_head":0})),
             (
@@ -143,7 +169,7 @@ async fn ctrl_c_before_start_ack_cancels_the_acknowledged_run() -> Result<(), Te
             peer.read_line(&mut line).await?;
             let frame: Value = serde_json::from_str(&line)?;
             assert_eq!(frame["method"], method);
-            if method == "run.start" {
+            if method == "run.start" && !during_followup {
                 // Hold back the run ID until after signal delivery.
                 interrupt(&cli.child).await?;
             } else if method == "run.cancel" {
@@ -153,6 +179,49 @@ async fn ctrl_c_before_start_ack_cancels_the_acknowledged_run() -> Result<(), Te
             peer.get_mut()
                 .write_all(format!("{response}\n").as_bytes())
                 .await?;
+            if method == "run.start" && during_followup {
+                cli.send("/followup unsent\n").await?;
+                line.clear();
+                peer.read_line(&mut line).await?;
+                let check: Value = serde_json::from_str(&line)?;
+                assert_eq!(check["method"], "config.get");
+                let id = check["id"].clone();
+                match gate {
+                    Gate::FollowUp => pending = Some(id),
+                    Gate::Rejected => {
+                        let error = json!({"type":"error","version":1,"id":id,
+                            "error":{"code":"denied","message":"private"}});
+                        peer.get_mut()
+                            .write_all(format!("{error}\n").as_bytes())
+                            .await?;
+                        // Wait for the rejection diagnostic, not the idle prompt.
+                        for _ in 0..3 {
+                            cli.diagnostic().await?;
+                        }
+                        let rejected = cli.diagnostic().await?;
+                        assert!(rejected.contains("denied") && !rejected.contains("private"));
+                    }
+                    Gate::Malformed => {
+                        let bad = json!({"type":"response","version":1,"id":id,"result":null});
+                        cli.send("/quit\n").await?;
+                        peer.get_mut()
+                            .write_all(format!("{bad}\n").as_bytes())
+                            .await?;
+                        assert_eq!(cli.child.wait().await?.code(), Some(1));
+                        assert_eq!(fs::read(directory.join(SELECTED))?, b"original");
+                        return Ok(());
+                    }
+                    Gate::Start => unreachable!(),
+                }
+                interrupt(&cli.child).await?;
+            }
+        }
+        if let Some(id) = pending {
+            // The canceled run has ended before the file check could finish.
+            let late = json!({"version":1,"type":"response","id":id,"result":config});
+            peer.get_mut()
+                .write_all(format!("{late}\n").as_bytes())
+                .await?;
         }
         let terminal = json!({"version":1,"type":"event","event":"session.event",
             "params":{"session_id":session,"seq":1,"kind":"run_cancelled","run_id":run}});
@@ -160,13 +229,82 @@ async fn ctrl_c_before_start_ack_cancels_the_acknowledged_run() -> Result<(), Te
             .write_all(format!("{terminal}\n").as_bytes())
             .await?;
         cli.prompt().await?;
-        cli.prompt().await?;
+        let mut extra = String::new();
+        tokio::select! {
+            result=cli.prompt()=>assert_eq!(result?,"moly> "),
+            result=peer.read_line(&mut extra)=>{
+                result?;
+                let frame:Value=serde_json::from_str(&extra)?;
+                assert_ne!(frame["method"],"message.send","submitted follow-up after cancellation");
+                return Err("unexpected request".into());
+            }
+        }
         let (_, diagnostic) = cli.finish().await?;
         assert!(diagnostic.contains("run cancelled"));
         assert_eq!(fs::read(directory.join(SELECTED))?, b"original");
         Ok::<_, TestError>(())
     };
     tokio::time::timeout(Duration::from_secs(12), exercise).await?
+}
+
+#[tokio::test]
+async fn steering_reaches_the_edit_continuation_and_ctrl_c_holds_the_followup()
+-> Result<(), TestError> {
+    let exercise = async {
+        let root = tempfile::tempdir()?;
+        let directory = root.path();
+        let selected = directory.join(SELECTED);
+        fs::write(&selected, "before")?;
+        let endpoint = directory.join("s").to_string_lossy().into_owned();
+        let mut server = ServerProcess::spawn_with_args(&endpoint, &["--tools", "none"]).await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (observer, _events) = Client::connect(&endpoint).await?;
+        configure(&observer, &listener, directory).await?;
+        let mut cli = editor(directory, &endpoint)?;
+        cli.prompt().await?;
+        assert!(cli.diagnostic().await?.contains("without prompting"));
+        cli.send("first\n").await?;
+        assert!(cli.diagnostic().await?.starts_with("Spawned unmanaged"));
+        let session = cli.session(&server).await?;
+        let (_, first) = request(&listener).await?;
+        cli.send("/steer private-guide\n/followup private-held\n")
+            .await?;
+        for _ in 0..2 {
+            assert!(cli.diagnostic().await?.starts_with("Queued message "));
+        }
+        let edit = json!({"path":SELECTED,"edits":[{"oldText":"before","newText":"after"}]});
+        respond_body(
+            first,
+            200,
+            json!({"choices":[{"message":{
+            "role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function",
+            "function":{"name":"edit_file","arguments":edit.to_string()}}]
+        },"finish_reason":"tool_calls"}]}),
+        )
+        .await?;
+        let (body, blocked) = request(&listener).await?;
+        let input = body["messages"].as_array().ok_or("missing continuation")?;
+        assert_eq!(input.len(), 4);
+        assert!(input[2]["tool_call_id"] == "a");
+        assert!(input[3] == json!({"role":"user","content":"private-guide"}));
+        assert_eq!(fs::read(&selected)?, b"after");
+        assert!(cli.diagnostic().await?.starts_with("Delivered message "));
+        interrupt(&cli.child).await?;
+        assert_eq!(cli.prompt().await?, "moly> ");
+        drop(blocked);
+        let snapshot = observer.list_pending(session).await?;
+        assert!(snapshot.active_run_id.is_none());
+        assert_eq!(snapshot.pending.len(), 1);
+        assert!(snapshot.pending[0].held && snapshot.pending[0].message == "private-held");
+        let (_, stderr) = cli.finish().await?;
+        assert!(stderr.contains("run cancelled") && stderr.contains("Check for tool effects"));
+        assert!(stderr.contains("held") && !stderr.contains("private-"));
+        assert_eq!(fs::read(&selected)?, b"after");
+        observer.close();
+        server.stop().await?;
+        Ok::<_, TestError>(())
+    };
+    tokio::time::timeout(Duration::from_secs(15), exercise).await?
 }
 
 #[tokio::test]
