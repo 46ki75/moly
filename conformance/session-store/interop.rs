@@ -34,19 +34,22 @@ impl Peer {
             Err(store::Error::Rejected{id,code:actual}) if id==self.id && code==actual)
         );
         checked(writeln!(self.input, "{raw}"), "raw request");
-        let mut bytes = vec![];
-        checked(
-            self.output
-                .by_ref()
-                .take(store::MAX_FRAME_BYTES as u64 + 1)
-                .read_until(b'\n', &mut bytes),
-            "read refusal",
-        );
-        let wire: Value = checked(serde_json::from_slice(&bytes), "refusal");
+        self.expect_error(self.id, code);
+    }
+
+    fn read_payload(&mut self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut bounded = self.output.by_ref().take(store::MAX_FRAME_BYTES as u64 + 1);
+        checked(bounded.read_until(b'\n', &mut bytes), "read");
+        assert!(bytes.pop() == Some(b'\n'), "missing or oversized reply");
+        bytes
+    }
+
+    fn expect_error(&mut self, id: u32, code: store::Code) {
+        let payload = self.read_payload();
         assert!(
-            wire == json!({"id":self.id,"type":"error","version":1,
-            "error":{"code":code,"message":"Session Store request failed"}}),
-            "wrong refusal ({method})"
+            checked(store::decode_error(id, &payload), "invalid error frame") == code,
+            "wrong refusal"
         );
     }
 
@@ -61,10 +64,7 @@ impl Peer {
         let mut bytes = checked(request.encode(), "encode");
         bytes.push(b'\n');
         checked(self.input.write_all(&bytes), "write");
-        bytes.clear();
-        let mut bounded = self.output.by_ref().take(4_194_304 + 1);
-        checked(bounded.read_until(b'\n', &mut bytes), "read");
-        assert!(bytes.pop() == Some(b'\n'), "missing or oversized reply");
+        let bytes = self.read_payload();
         let durability = match method {
             "initialize" | "store.configure" => None,
             _ => Some(store::Durability::Volatile),
@@ -357,23 +357,7 @@ fn probe_outer(frame: String, valid: bool) {
     with_peer(move |peer| {
         checked(writeln!(peer.input, "{frame}"), "raw frame");
         if valid {
-            let expected = checked(
-                store::encode_error(1, store::Code::UnknownMethod),
-                "expected error",
-            );
-            let mut line = vec![];
-            checked(
-                peer.output
-                    .by_ref()
-                    .take(store::MAX_FRAME_BYTES as u64 + 1)
-                    .read_until(b'\n', &mut line),
-                "unknown method",
-            );
-            assert!(
-                line.pop() == Some(b'\n')
-                    && checked::<Value, _>(serde_json::from_slice(&line), "response")
-                        == checked::<Value, _>(serde_json::from_slice(&expected), "expected")
-            );
+            peer.expect_error(1, store::Code::UnknownMethod);
         } else {
             assert!(
                 checked(peer.output.fill_buf(), "EOF").is_empty(),
@@ -557,6 +541,13 @@ fn peer_preserves_maximum_v1_record_with_opaque_floats() {
 fn peer_refuses_oversized_v1_encoding_before_publication() {
     with_peer(|peer| {
         let mut commit = owned(peer);
+        for bad in [
+            json!(["entry",OTHER,null,1,0,{"kind":"user","text":"x"}]),
+            json!({"type":"entry","id":OTHER,"parent_id":null,"sequence":1,"timestamp_ms":0,"data":["user","x"]}),
+        ] {
+            commit["entries"] = json!([bad.to_string()]);
+            peer.raw_rejection("store.commit", &commit, store::Code::InvalidParams);
+        }
         commit["entries"] = json!([super::codec::full_assistant(OTHER, 1)]);
         peer.raw_rejection("store.commit", &commit, store::Code::InvalidParams);
         let session = json!({"session_id":commit["session_id"]});

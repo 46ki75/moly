@@ -11,7 +11,7 @@ use std::fmt;
 use uuid::Uuid;
 
 mod codec;
-pub use codec::encode_error;
+pub use codec::{decode_error, encode_error};
 mod validation;
 
 /// Session Store semantics; independent of the envelope and history versions.

@@ -108,7 +108,16 @@ pub(crate) fn decode_record(line: &str) -> Result<HistoryRecord, HistoryError> {
     }
     check_integer_tokens(line)?;
     let value = crate::json::decode_unique_json(line).map_err(|_| HistoryError::InvalidRecord)?;
-    if value.get("type").and_then(Value::as_str) == Some("session")
+    // Internally tagged Serde enums also accept ["tag", ...fields].
+    // Both levels of the portable format require object discriminators.
+    let kind = value
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or(HistoryError::InvalidRecord)?;
+    if kind == "entry" && !value["data"]["kind"].is_string() {
+        return Err(HistoryError::InvalidRecord);
+    }
+    if kind == "session"
         && let Some(version) = value.get("format_version").and_then(Value::as_u64)
         && version != u64::from(FORMAT_VERSION)
     {

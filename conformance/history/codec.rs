@@ -333,7 +333,31 @@ fn semantic_structs_and_object_only_fields_reject_tuple_arrays_and_scalars() -> 
     let mut raw = records(SELECTED)?;
     raw[0]["forked_from"] = json!(["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", null]);
     assert_rejected(&jsonl(&raw)?, "fork tuple fallback");
-    for tuple in [json!([null, 0]), json!([]), Value::Null] {
+    let mut raw = records(EMPTY)?;
+    raw[0] = json!([
+        "session",
+        1,
+        raw[0]["session_id"],
+        0,
+        "full_tree",
+        null,
+        null,
+        null
+    ]);
+    assert_rejected(&jsonl(&raw)?, "tagged header tuple");
+    let mut raw = records(BRANCHED)?;
+    let item = entry_mut(&mut raw, 4);
+    *item = json!(["entry",item["id"],item["parent_id"],4,0,{"kind":"user","text":"x"}]);
+    assert_rejected(&jsonl(&raw)?, "tagged entry tuple");
+    let mut raw = records(BRANCHED)?;
+    entry_mut(&mut raw, 4)["data"] = json!(["user", "x"]);
+    assert_rejected(&jsonl(&raw)?, "tagged entry data tuple");
+    for tuple in [
+        json!(["selection", null, 0]),
+        json!([null, 0]),
+        json!([]),
+        Value::Null,
+    ] {
         let mut raw = records(EMPTY)?;
         *selection_mut(&mut raw) = tuple;
         assert_rejected(&jsonl(&raw)?, "selection is object-only");

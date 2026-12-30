@@ -51,6 +51,19 @@ pub fn encode_error(id: u32, code: Code) -> Result<Vec<u8>, Error> {
     ))
 }
 
+/// Validate an error for a raw or unsupported call without a typed command.
+pub fn decode_error(id: u32, bytes: &[u8]) -> Result<Code, Error> {
+    error_code(id, &frame(bytes)?)
+}
+
+fn error_code(id: u32, object: &Value) -> Result<Code, Error> {
+    let code = strict(object["error"]["code"].clone()).ok_or(Error::InvalidFrame)?;
+    if id == 0 || *object != envelope(id, "error", json!({"code":code,"message":MESSAGE})) {
+        return Err(Error::InvalidFrame);
+    }
+    Ok(code)
+}
+
 impl Request {
     /// Construct a call. [`Self::encode`] enforces the final wire size.
     pub fn new(id: u32, command: Command) -> Result<Self, Error> {
@@ -159,10 +172,7 @@ impl Request {
             return Err(Error::InvalidFrame);
         }
         if object["type"] == "error" {
-            let code = strict(object["error"]["code"].clone()).ok_or(Error::InvalidFrame)?;
-            if object != envelope(self.id, "error", json!({"code":code,"message":MESSAGE})) {
-                return Err(Error::InvalidFrame);
-            }
+            let code = error_code(self.id, &object)?;
             return Err(Error::Rejected { id: self.id, code });
         }
         if object["type"] != "response" || !object["result"].is_object() {
