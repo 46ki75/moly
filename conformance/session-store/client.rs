@@ -350,6 +350,31 @@ async fn local_refusals_preserve_the_channel_but_stale_ownership_and_bad_reads_d
     .await
 }
 
+#[tokio::test]
+async fn retirement_is_observable_without_risking_another_dispatch() -> Test {
+    bounded(async {
+        let mut client = launch(config(&peer().await?, "retirement")).await?;
+        let session_id = SessionId::new();
+        client.request(Command::Acquire { session_id }).await?;
+        let other = Command::Inspect {
+            session_id: SessionId::new(),
+        };
+        assert!(matches!(
+            client.request(other.clone()).await,
+            Err(Error::Rejected(Code::NotFound))
+        ));
+        assert!(!client.is_closed());
+        assert!(matches!(
+            client.request(other).await,
+            Err(Error::Rejected(Code::Denied))
+        ));
+        assert!(client.is_closed());
+        fenced(&mut client).await;
+        Ok(())
+    })
+    .await
+}
+
 async fn ready(listener: &TcpListener) -> Test<BufReader<TcpStream>> {
     let (mut socket, _) = listener.accept().await?;
     socket.write_all(b"?").await?;

@@ -123,6 +123,14 @@ impl StoreClient {
         })
     }
 
+    /// Whether the local binding has been retired. Check after any error,
+    /// including a correlated rejection, before using other claims. A true
+    /// result invalidates every claim on this channel. False is not proof
+    /// of child liveness or ownership.
+    pub fn is_closed(&self) -> bool {
+        self.process.is_none()
+    }
+
     /// Exchange one data operation using this binding. Local validation errors
     /// and ordinary read or acquisition conflicts leave the channel usable.
     /// Only a successful acquisition grants a claim. A dispatched create,
@@ -130,7 +138,7 @@ impl StoreClient {
     /// after dispatch drops the child; treat every claim as lost.
     /// Retain the exact original write and its operation ID until reconciled.
     pub async fn request(&mut self, command: Command) -> Result<Reply, Error> {
-        if self.process.is_none() {
+        if self.is_closed() {
             return Err(Error::Closed);
         }
         if matches!(

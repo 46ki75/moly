@@ -136,6 +136,16 @@ def main():
         gate().recv(1)
     elif SCENARIO in ("stale_owner", "revision_conflict"):
         reject(receive("store.commit")["id"], SCENARIO)
+    elif SCENARIO == "retirement":
+        req = receive("store.acquire")
+        session = req["params"]["session_id"]
+        header = dict(type="session", format_version=1, session_id=session,
+                      created_at_ms=0, scope="full_tree")
+        summary = dict(session_id=session, revision="0", head=None, count=0, availability="in_use")
+        send(response(req["id"], dict(summary=summary, header=json.dumps(header),
+                                      claim="00000000-0000-4000-8000-000000000001")))
+        reject(receive("store.inspect")["id"], "not_found")
+        reject(receive("store.inspect")["id"], "denied")
     elif SCENARIO == "release":
         reject(receive("store.release")["id"], "invalid_params")
     elif SCENARIO == "bad_read":

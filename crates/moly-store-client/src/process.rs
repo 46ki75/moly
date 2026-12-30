@@ -17,7 +17,7 @@ use tokio::{
 pub(super) type Process = Channel<ChildStdin, ChildStdout>;
 
 enum Supervisor {
-    Child(Child),
+    Child(Box<Child>),
     #[cfg(test)]
     InMemory,
 }
@@ -79,7 +79,7 @@ impl Process {
         let input = child.stdin.take().ok_or(Error::Unavailable)?;
         let output = BufReader::new(child.stdout.take().ok_or(Error::Unavailable)?);
         Ok(Self {
-            supervisor: Supervisor::Child(child),
+            supervisor: Supervisor::Child(Box::new(child)),
             input,
             output,
         })
@@ -148,6 +148,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Channel<W, R> {
         // Pipe EOF need not follow child exit (e.g., inherited handles).
         // Check the direct child at both boundaries and monitor it throughout.
         self.supervisor.check()?;
+        let expires = tokio::time::Instant::now() + deadline;
         let mut dispatched = false;
         let exchange = async {
             // Check already-readable bytes, not just BufReader's cache.
@@ -167,6 +168,9 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Channel<W, R> {
             self.input.flush().await.map_err(|_| Error::Unavailable)?;
             drop(bytes);
             let line = read_frame(&mut self.output).await?;
+            if tokio::time::Instant::now() >= expires {
+                return Err(Error::Timeout);
+            }
             if !self.output.buffer().is_empty() {
                 return Err(Error::Protocol);
             }
@@ -183,8 +187,11 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Channel<W, R> {
         };
         let result = tokio::select! {
             biased;
+            // timeout() polls the inner future first. A queued receipt must
+            // not win if both it and the deadline are ready on the same poll.
+            _ = tokio::time::sleep_until(expires)=>Err(Error::Timeout),
             _ = self.supervisor.lost()=>Err(Error::Unavailable),
-            result=timeout(deadline,exchange)=>result.unwrap_or(Err(Error::Timeout)),
+            result=exchange=>result,
         };
         let result = self.supervisor.check().and(result);
         // Pending is not proof of an empty OS pipe. An error carries only
@@ -417,7 +424,7 @@ for line in sys.stdin.buffer:
         let mut child = python("pass")?;
         assert!(timeout(HANDSHAKE, child.wait()).await??.success());
         let channel = Channel {
-            supervisor: Supervisor::Child(child),
+            supervisor: Supervisor::Child(Box::new(child)),
             input: helper.stdin.take().ok_or("stdin")?,
             output: BufReader::new(helper.stdout.take().ok_or("stdout")?),
         };
@@ -450,7 +457,7 @@ for line in sys.stdin.buffer:
         let mut child = Channel {
             input: peer.stdin.take().ok_or("stdin")?,
             output: BufReader::new(peer.stdout.take().ok_or("stdout")?),
-            supervisor: Supervisor::Child(peer),
+            supervisor: Supervisor::Child(Box::new(peer)),
         };
         // Preload unrelated output, so no byte of the create can be sent.
         assert!(
@@ -488,7 +495,7 @@ for line in sys.stdin.buffer:
         let mut channel = Channel {
             input,
             output: BufReader::new(output),
-            supervisor: Supervisor::Child(child),
+            supervisor: Supervisor::Child(Box::new(child)),
         };
         let mut peer = BufReader::new(peer);
         let bytes = call.encode()?;
@@ -506,6 +513,54 @@ for line in sys.stdin.buffer:
         .await?;
         released?;
         assert!(matches!(result, Err(Error::Uncertain)));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_deadline_beats_an_already_readable_receipt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use moly_protocol::{
+            SessionId,
+            store::{OperationId, Revision},
+        };
+        let session_id = SessionId::new();
+        let operation_id = OperationId(SessionId::new().0);
+        let call=Request::new(3,Call::Create{session_id,operation_id,
+            header:json!({"type":"session","format_version":1,"session_id":session_id,"created_at_ms":0,"scope":"full_tree"}).to_string()})?;
+        let (output, mut peer) = tokio::io::simplex(4096);
+        let mut channel = Channel {
+            input: Vec::new(),
+            output: BufReader::new(output),
+            supervisor: Supervisor::InMemory,
+        };
+        let mut pending = Box::pin(channel.exchange(
+            &call,
+            call.encode()?,
+            Some(Durability::Volatile),
+            OPERATION,
+        ));
+        tokio::select! {
+            biased;
+            _=&mut pending=>return Err("premature receipt".into()),
+            _=std::future::ready(())=>(),
+        }
+        tokio::time::advance(OPERATION + Duration::from_secs(1)).await;
+        let mut late = call.encode_reply(
+            &Reply::Receipt {
+                session_id,
+                operation_id,
+                revision: Revision(0),
+                durable_through: None,
+            },
+            Some(Durability::Volatile),
+        )?;
+        late.push(b'\n');
+        peer.write_all(&late).await?;
+        assert!(
+            matches!(pending.await, Err(Error::Uncertain)),
+            "accepted a late receipt"
+        );
+        assert!(channel.input.ends_with(b"\n"));
         Ok(())
     }
 
