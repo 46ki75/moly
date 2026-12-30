@@ -181,7 +181,7 @@ This is a cooperative contract, not authorization or enforcement against a
 dishonest Executor. Use shallow, fixed result shapes: byte capacity does not
 guarantee decoder depth in a different envelope, token limits, Provider
 availability or a successful response. Cancellation and disconnection still
-apply. There is no rollback, automatic retry, bundled editor or shell.
+apply. There is no rollback, automatic retry, Server-local editor or shell.
 
 ### Tool execution outcomes
 
@@ -346,6 +346,27 @@ These return the ordinary structured error shape. Because match diagnostics
 precede approval, registration itself permits content probing. Use only with
 documents already authorized for disclosure to the model. Reread on conflict;
 a lost reply is **not** such a result and is unsafe to retry blindly.
+
+### Selected-file editing
+
+The opt-in [Linux Client Executor](../crates/moly-client/README.md#selected-file-editing)
+uses the same two guarded contracts, input shapes, output bounds, exact
+matching, approval previews and success shape as the in-memory editor.
+It restricts each path schema to a one-element enum and independently
+enforces the exact relative name. No model input selects a filesystem path.
+
+The version is local to the selection, starts at one and advances for each
+commit and each observed change or failed snapshot refresh. Unrelated in-place changes before
+preparation are preserved. The Executor binds review to the parent, inode,
+owner, group, mode, modification and change times and full bytes. It rejects
+observable drift or an unverifiable snapshot as `stale_snapshot` at commit. This is not a durable change
+log: an unobserved edit and undo indistinguishable at filesystem timestamp
+resolution cannot be detected. An external inode replacement is **not** a
+new grant. Unavailable reads or preparations return `tool_file_not_found`.
+A known pre-rename refusal such as lock contention during execution can
+return `edit_unavailable`. Once rename is attempted, a failure to establish
+success is a fatal `edit_uncertain` callback error, not a recoverable edit
+conflict. Inspect disk before repeating work. No wire version changes.
 
 ## Canonical events and ordering
 

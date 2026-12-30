@@ -7,6 +7,7 @@ pub(super) use moly_protocol::workspace::LIST_DIRECTORY as LIST;
 use moly_protocol::workspace::{
     MAX_LIST_ENTRIES as MAX_ENTRIES, MAX_OBSERVATION_BYTES as MAX_OUTPUT, MAX_PATH_BYTES,
     MAX_PATH_COMPONENTS as MAX_COMPONENTS, MAX_SCAN_ENTRIES as MAX_SCAN,
+    visible_component as visible,
 };
 use serde_json::{Value, json};
 use std::{
@@ -36,29 +37,6 @@ pub(super) async fn execute(
     } else {
         Ok(json!({"content":read_content(&absolute).await?}))
     }
-}
-
-// Apply the same policy to every component, not just the final file. Do not
-// silently interpret Windows drive prefixes, streams or path separators.
-fn visible(name: &str) -> bool {
-    if name.is_empty()
-        || name.starts_with('.')
-        || name.contains(['/', '\\', ':'])
-        || name.chars().any(char::is_control)
-    {
-        return false;
-    }
-    #[cfg(windows)]
-    if name.ends_with(['.', ' ']) || name.contains('~') {
-        return false;
-    }
-    let lower = name.to_ascii_lowercase();
-    !matches!(
-        lower.as_str(),
-        "target" | "node_modules" | "credentials" | "credentials.json" | "id_rsa" | "id_ed25519"
-    ) && ![".pem", ".key", ".p12", ".pfx"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
 }
 
 fn allowed(metadata: &Metadata) -> bool {

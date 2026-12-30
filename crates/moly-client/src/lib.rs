@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 
 mod client;
+mod edit;
+mod file;
 mod memory;
 #[cfg(test)]
 mod tests;
@@ -9,6 +11,7 @@ mod transport;
 pub use client::{
     Client, Error, Events, GuardedTool, Interaction, Preparation, Tool, ToolApproval,
 };
+pub use file::{FileWorkspace, FileWorkspaceError};
 pub use memory::{MemorySnapshot, MemoryWorkspace, WorkspaceError};
 /// Shared identities, configuration, events, and protocol error types.
 ///

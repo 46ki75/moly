@@ -12,6 +12,8 @@ use std::sync::{
 use std::task::{Context, Wake, Waker};
 use tokio::io::{AsyncReadExt, BufReader};
 
+#[path = "file.rs"]
+mod file;
 #[path = "memory.rs"]
 mod memory;
 #[path = "prepared.rs"]

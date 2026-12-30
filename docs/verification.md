@@ -52,6 +52,15 @@ inspect the Client buffer after correction and readback and exercise an
 edit followed by an undo while another approval is pending. They use the
 actual in-memory Executor and scripted HTTP, not live inference or file editing.
 
+[Selected-file tests](../conformance/protocol/file.rs) use a duplex peer and
+real disposable Linux files. They check denied and stale edits, changes of
+content, inode, directory and mode, lock contention, metadata refusals,
+independent disk readback and a lost reply. [Commit tests](../crates/moly-client/src/file/linux/tests.rs)
+inject a competing save before the final check and sync failures on
+either side of rename. Other platforms check refusal,
+not file replacement. This is not live inference, a crash-durability test,
+or evidence of safety against writers ignoring the directory lock.
+
 [Interrupted-run tests](../conformance/state-transitions/interrupted.rs)
 use in-memory markers to show why the CLI warns before repeating an action.
 A callback can act after a terminal cancellation, lose its reply, or return
