@@ -51,7 +51,8 @@ pub fn encode_error(id: u32, code: Code) -> Result<Vec<u8>, Error> {
     ))
 }
 
-/// Validate an error for a raw or unsupported call without a typed command.
+/// Validate framing, correlation and shape for a raw or unsupported call.
+/// For a typed request use [`Request::decode_reply`] to check applicability too.
 pub fn decode_error(id: u32, bytes: &[u8]) -> Result<Code, Error> {
     error_code(id, &frame(bytes)?)
 }
@@ -62,6 +63,39 @@ fn error_code(id: u32, object: &Value) -> Result<Code, Error> {
         return Err(Error::InvalidFrame);
     }
     Ok(code)
+}
+
+impl Code {
+    // An impossible refusal cannot establish that a write did not commit.
+    fn applies(self, command: &Command) -> bool {
+        use Command::*;
+        match self {
+            Self::AlreadyInitialized | Self::IncompatibleVersion => {
+                matches!(command, Initialize { .. })
+            }
+            Self::NotInitialized => !matches!(command, Initialize { .. }),
+            Self::AlreadyConfigured => matches!(command, Configure { .. }),
+            Self::NotConfigured => !matches!(command, Initialize { .. } | Configure { .. }),
+            Self::InUse => matches!(command, Acquire { .. }),
+            Self::AlreadyExists => matches!(command, Create { .. }),
+            Self::NotFound => matches!(
+                command,
+                Inspect { .. } | Acquire { .. } | Release { .. } | Read { .. } | Commit { .. }
+            ),
+            Self::StaleOwner => matches!(command, Release { .. } | Commit { .. }),
+            Self::RevisionConflict => matches!(command, Read { .. } | Commit { .. }),
+            Self::OperationConflict | Self::Uncertain => {
+                matches!(command, Create { .. } | Commit { .. })
+            }
+            Self::UnknownMethod
+            | Self::InvalidParams
+            | Self::LimitExceeded
+            | Self::Corrupt
+            | Self::Unavailable
+            | Self::Denied
+            | Self::Unsupported => true,
+        }
+    }
 }
 
 impl Request {
@@ -173,6 +207,9 @@ impl Request {
         }
         if object["type"] == "error" {
             let code = error_code(self.id, &object)?;
+            if !code.applies(&self.command) {
+                return Err(Error::InvalidFrame);
+            }
             return Err(Error::Rejected { id: self.id, code });
         }
         if object["type"] != "response" || !object["result"].is_object() {

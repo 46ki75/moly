@@ -253,9 +253,23 @@ fn error_codes_match_schema_and_never_forward_peer_text() -> Test {
         let frame = encode_error(call.id(), code)?;
         let wire: Value = serde_json::from_slice(&frame)?;
         assert!(wire["error"]["message"] == defs["Error"]["properties"]["message"]["const"]);
-        assert!(
-            matches!(call.decode_reply(&frame,None),Err(Error::Rejected{id:1,code:actual}) if actual==code)
-        );
+        assert_eq!(moly_protocol::store::decode_error(call.id(), &frame)?, code);
+        let outcome = call.decode_reply(&frame, None);
+        if matches!(
+            code,
+            Code::AlreadyInitialized
+                | Code::IncompatibleVersion
+                | Code::AlreadyConfigured
+                | Code::AlreadyExists
+                | Code::InUse
+        ) {
+            assert!(
+                matches!(outcome, Err(Error::InvalidFrame)),
+                "unexpected commit refusal: {code:?}"
+            );
+        } else {
+            assert!(matches!(outcome,Err(Error::Rejected{id:1,code:actual}) if actual==code));
+        }
     }
     let raw = String::from_utf8(encode_error(1, Code::Uncertain)?)?;
     for bad in [
@@ -323,6 +337,24 @@ fn commits_and_pages_must_fit_after_v1_serialization() -> Test {
 fn commit_bounds_decoded_bytes_and_preserves_record_lexemes() -> Test {
     let mut call = commit();
     call["params"]["base_revision"] = json!("0");
+    // Per-record compact sizes include both omitted nulls, but the
+    // aggregate wire budget counts only the two original strings.
+    let mut pair = vec![];
+    for (id, seq) in [(ID, 1), (OP, 2)] {
+        let mut record = json!({"type":"entry","id":id,"parent_id":null,"sequence":seq,"timestamp_ms":0,
+            "data":{"kind":"assistant","text":"","tool_calls":[]}});
+        record["data"]["text"] = json!("a".repeat(MAX_RECORD_BYTES / 2 - record.to_string().len()));
+        assert_eq!(record.to_string().len(), MAX_RECORD_BYTES / 2);
+        pair.push(record.to_string());
+    }
+    call["params"]["entries"] = json!(pair);
+    Request::decode(call.to_string().as_bytes())?;
+    let read = request(
+        "store.read",
+        json!({"session_id":ID,"revision":"2","offset":0,"limit":2}),
+    );
+    let page = json!({"session_id":ID,"revision":"2","head":null,"count":2,"offset":0,"next_offset":null,"entries":pair});
+    Request::decode(read.to_string().as_bytes())?.decode_reply(&response(&page), None)?;
     let mut first = entry(1, ID);
     let second = entry(2, OP);
     first.push_str(&" ".repeat(MAX_RECORD_BYTES - first.len() - second.len()));

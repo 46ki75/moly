@@ -83,13 +83,14 @@ additional result tag.
   history v1 JSON record, including `type` (`session` or `entry` respectively).
   After outer JSON decoding each is 1–1,048,576 UTF-8 bytes, with no raw CR or
   LF, not even a final LF. Each commit or read page carries an array of at most
-  64 entries totaling at most 1,048,576 decoded UTF-8 bytes.
+  64 entries totaling at most 1,048,576 decoded UTF-8 bytes. This aggregate
+  batch budget counts original strings only, not their compact re-encodings.
 - Round-trip record strings losslessly, including whitespace and numeric lexemes,
   regardless of storage layout. Never round integers through floating point or
   normalize opaque data. Separately decode and validate under all v1 rules,
   including duplicate rejection, exact unsigned 64-bit fields and the
-  67,108,864-byte snapshot limit. Size limits apply to original records
-  and to their compact v1 re-encoding, which writes absent optional fields
+  67,108,864-byte snapshot limit. Per-record and snapshot size limits apply
+  to originals and to compact v1 re-encoding, which writes absent optional fields
   as null. For size checks, binary64 uses the shortest round-trip decimal,
   fixed notation for decimal exponents −5 through 15 (including `.0` for
   integral floats), otherwise `e` with explicit sign and unpadded exponent.
@@ -188,6 +189,23 @@ access refusal (`denied`), unavailable storage (`unavailable`), `corrupt` or
 Preflight encoded frames; never truncate or split a commit. Do not log payloads,
 credentials, or peer diagnostics. Errors imply no mutation except `uncertain`,
 which means publication may have occurred. A lost write reply is also uncertain.
+
+Treat an error for the wrong method as an invalid reply, not evidence of
+nonpublication. `unknown_method`, `invalid_params`, `limit_exceeded`, `corrupt`,
+`unavailable`, `denied` and `unsupported` are general. Other codes are restricted:
+
+| Codes | Applicable methods |
+| --- | --- |
+| `already_initialized`, `incompatible_version` | initialize |
+| `not_initialized` | all except initialize |
+| `already_configured` | configure |
+| `not_configured` | all except initialize and configure |
+| `in_use` | acquire |
+| `already_exists` | create |
+| `not_found` | inspect, acquire, release, read, commit |
+| `stale_owner` | release, commit |
+| `revision_conflict` | read, commit |
+| `operation_conflict`, `uncertain` | create, commit |
 
 The caller must check correlation, result shape, echoed identities, revisions,
 receipt durability and cursor progress. Reject unexpected replies and unknown
