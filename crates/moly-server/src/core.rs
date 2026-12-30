@@ -17,12 +17,19 @@ use tokio_util::sync::CancellationToken;
 
 mod guarded;
 mod messages;
+// Not a v3 entry point. Compile against the real Core under conformance
+// until saved-session activation can supply trusted, reconciled snapshots.
+#[cfg(test)]
+mod reconstruction;
 mod registry;
 use registry::{Authority, Registry};
 
 #[cfg(test)]
 #[path = "auth_tests.rs"]
 mod auth_tests;
+#[cfg(test)]
+#[path = "../../../conformance/history/projection.rs"]
+mod projection;
 #[cfg(test)]
 #[path = "../../../conformance/protocol/queued_tools.rs"]
 mod queued_tools;

@@ -24,7 +24,10 @@ Keep this directory outside implementation archives.
 - `history/`: independent v1 and [v2](../docs/conversation-history-v2.md)
   golden JSONL and public codec/semantic tests. V2 checks full-tree run order,
   bounded admission, attempt correlation, explicit closure and acknowledgment.
-  These snapshots do not test disk durability or runtime restoration.
+  [Projection cases](history/projection.rs) run in the Agent Server test
+  binary (`cargo test --locked -p moly-server --bin moly-server core::projection::`).
+  They check candidate messages and session-wide blockers, not Provider
+  replay, disk durability or runtime restoration.
 - `schemas/`: language-neutral Component and history contracts, including preserved
   Provider v1. History format versions are independent of MPP/Agent Server versions.
 - `traces/`: fixed-identity JSONL semantic fixtures, not production captures.

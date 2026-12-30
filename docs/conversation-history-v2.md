@@ -124,8 +124,11 @@ work.
 Preserve all raw history. For later context use only selected ancestry:
 completed runs contribute all messages; failed, cancelled and interrupted runs
 contribute only accepted users (`start` and delivered `steer`), never provisional
-assistant or tool messages. Agent Server reconstruction, live guards, persistence
-and execution restoration are not implemented here.
+assistant or tool messages. The [Agent Server projection tests](../conformance/history/projection.rs)
+exercise this rule without activating a session. Even a complete candidate
+requires independent checks for a trusted binding, replay compatibility,
+fresh authority and capacity before inference. The projection is not a live
+operation; there is no runtime saving or restoration here.
 
 Treat snapshots as untrusted and sensitive. Keep credentials, bearer handles
 and leases out of history. Never log payloads; report typed, redacted errors.
