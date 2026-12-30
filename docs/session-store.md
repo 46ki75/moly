@@ -3,7 +3,8 @@
 Status: **approved product direction, proposed implementation**.
 Moly does not yet save or resume live sessions. The flags and operations
 below are design targets, not supported commands. See the
-[owner decisions](https://github.com/46ki75/moly/issues/62#issuecomment-8212652623)
+[saving decisions](https://github.com/46ki75/moly/issues/62#issuecomment-8212652623),
+[run recovery and tool decisions](https://github.com/46ki75/moly/issues/68#issuecomment-8218242873),
 and requirements [§19](REQUIREMENTS.md#19-persistence) and
 [§25](REQUIREMENTS.md#25-model-provider-and-session-store-extension-surfaces).
 
@@ -231,11 +232,15 @@ while a write is outstanding; a late acknowledgment cannot restart work.
 - Save user input before publishing acceptance or starting inference.
   Include delivered steering; queued and held input is volatile. Do not
   restore pending work, callbacks or subscriptions.
-- Record assistant output and tool requests incrementally. After existing
-  admission checks, durably record dispatch intent before allowing each
-  effect. Record a result only after current lease, correlation and bound
-  checks. Preserve v3 results as opaque, unclassified replies: even an
-  `error` field need not indicate a failure. A separate success or failure
+- Record assistant output and tool requests incrementally. For saved sessions
+  require enforceable output bounds for **every** call, including trusted
+  bounds for bundled tools. Refuse unbounded batches before dispatch; leave
+  ephemeral v3 registration unchanged. Check storage capacity separately
+  from transport and model-continuation budgets. After admission, durably
+  record each dispatch intent before allowing the effect. Record a result
+  only after current lease, correlation and bound checks. Preserve v3 results
+  as opaque, unclassified replies: even an `error` field need not indicate
+  a failure. A separate success or failure
   classification would require an explicit Executor report. Intent without
   a confirmed outcome means **outcome unknown**, even after cancellation.
 - Persist terminal disposition before reporting it or advancing the queue.
@@ -266,6 +271,13 @@ write is confirmed or reconciled, freeze context promotion and queue
 advancement. A crash without a committed terminal record leaves an
 interrupted run, not a completed or automatically resumable one.
 
+After reconciliation and any required inspection and acknowledgment,
+allow the user to **close as interrupted**. Record the distinct disposition
+without removing evidence. Retain accepted user messages, including delivered
+steering, in that branch's context, not provisional assistant or tool content.
+Require a new user action to start another run. Neither a head change nor a
+fork may bypass an open run or an unacknowledged effect on another branch.
+
 For saved sessions, reserve a queued message in the mailbox **before**
 submitting its acceptance write. Discard wins only before reservation.
 While reserved, expose delivery as unresolved and refuse discard rather
@@ -282,15 +294,16 @@ History v1 cannot express all of this. For example, a tool may complete,
 a steer may be accepted, and the next model step may fail. The result belongs
 in history but not in the next turn's context; the steer belongs in both.
 A missing tool result alone cannot distinguish never dispatched from an
-effect whose reply was lost. Propose a new history version with run
-boundaries, dispatch attempts and terminal dispositions, not an implicit
-reinterpretation of v1. A checkpoint is separate again.
+effect whose reply was lost. [History v2](conversation-history-v2.md)
+represents run boundaries, admission, dispatch attempts, acknowledgments
+and terminal dispositions without reinterpreting v1. It accepts only full
+trees. A checkpoint is separate again.
 
 ## Before enabling real persistence
 
 The [wire conformance tests](../conformance/README.md#session-store-protocol)
 cover v1 records with a non-Rust peer and both bundled backends.
-Evolve history and negotiate its version, add warned prefix recovery
+Negotiate support for the new history version, add warned prefix recovery
 and exercise persistence through the Agent Server. Verify the CLI default and opt-out together,
 including unsupported peers, unavailable bindings and no Store access
 for `--no-session`. The [current probes](../conformance/README.md#session-store-experiment)

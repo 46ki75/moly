@@ -875,9 +875,10 @@ Additional requirements:
 ## 19.4 History format and serialization
 
 The initial [conversation history v1 contract](conversation-history.md) defines a
-limited independently versioned snapshot representation. Its pure validator is not
-Session Store ownership, durable saving, runtime restoration, or full compliance
-with the persistence requirements below.
+limited independently versioned snapshot representation. The separate
+[history v2 contract](conversation-history-v2.md) adds run and effect evidence
+for full trees. Neither pure validator implements ownership, durable saving,
+runtime restoration or all persistence requirements below.
 
 - The canonical history schema MUST be versioned independently of Component protocols, Rust APIs, and implementation-specific storage layouts.
 - Session metadata MUST include the format version, logical session identity, and creation time. It SHOULD include a display name, workspace association, and fork provenance where applicable.
@@ -910,6 +911,7 @@ A **Session Store** is a Component responsible for saved sessions, their usage/o
 ## 19.6 Saving, concurrency, and durability
 
 - Persistent sessions MUST save incrementally. Saving an accepted user message MUST NOT depend on receiving an assistant reply. Completed model/tool messages and other committed history changes MUST be saved without requiring successful completion of the entire run.
+- Before dispatching any tool in a persistent session, the Agent Server MUST establish enforceable output-size bounds for every call in the batch, including bundled tools. It MUST reject an unbounded batch before any dispatch. This does not impose a new registration requirement on ephemeral sessions.
 - The system MUST distinguish the latest live commit from the latest acknowledged durable commit. Each persistent implementation MUST document its failure model, synchronize each commit before acknowledging it and recover acknowledged history after process crashes under its stated assumptions. A successful live-state mutation alone MUST NOT imply durability. This minimum does not guarantee recovery from sudden power loss.
 - The session store MUST enforce expected-revision checks or equivalent conflict detection for appends and selected-head updates, in addition to validating ownership. Concurrent or stale writers MUST NOT silently overwrite history or lose updates.
 - Persistence operations MUST support idempotent retries using stable operation identities. Retrying after an uncertain outcome MUST NOT duplicate entries; reusing an identity with different content MUST fail explicitly. This does not imply exactly-once tool execution.
@@ -932,6 +934,7 @@ Sharing stored data MUST NOT be equated with sharing a running Session Store pro
 - Unavailable models, tools, attachments, or required replay metadata MUST be reported explicitly. The system MUST NOT silently rewrite history or substitute execution capabilities to make a restored conversation appear complete.
 - Restoring a conversation MUST NOT itself invoke a model, execute tools, revive connections or executor leases, or resume physical side effects.
 - Interrupted runs and tool calls with unestablished outcomes MUST remain distinguishable from completed work. The Agent Server MUST own execution recovery policy. When a tool may have acted but its outcome is unknown, it MUST block continuation until the user explicitly acknowledges the uncertainty after inspection. Acknowledgment MUST NOT be treated as a result, permission to repeat the effect, or permission to roll back workspace changes.
+- After reconciling storage and any required inspection and acknowledgment, users MUST be able to explicitly close an interrupted run as interrupted. Closing MUST preserve raw evidence and retain accepted user messages (including delivered steering) in that branch's context, without promoting provisional assistant or tool messages. It MUST NOT restart the run or initiate a new one.
 
 For example, session discovery follows:
 

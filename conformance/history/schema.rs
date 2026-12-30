@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-fn references(value: &Value, root: &Value) {
+pub(super) fn references(value: &Value, root: &Value) {
     match value {
         Value::Object(fields) => {
             if let Some(reference) = fields.get("$ref").and_then(Value::as_str) {
@@ -27,7 +27,7 @@ fn references(value: &Value, root: &Value) {
     }
 }
 
-fn string_set(value: &Value) -> BTreeSet<&str> {
+pub(super) fn string_set(value: &Value) -> BTreeSet<&str> {
     value
         .as_array()
         .expect("schema string array")

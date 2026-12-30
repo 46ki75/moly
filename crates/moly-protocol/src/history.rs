@@ -16,6 +16,7 @@ pub(crate) use codec::{check_integer_tokens, decode_record, entry_size};
 pub(crate) use validation::{data as validate_entry_data, value_depth};
 #[cfg(test)]
 mod tests;
+pub mod v2;
 mod validation;
 
 /// History format version, independent of all Component protocol versions.
@@ -86,7 +87,7 @@ pub struct ForkOrigin {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionHeader {
-    /// Independently negotiated history representation; currently one.
+    /// Independently negotiated history representation, validated by each version.
     pub format_version: u16,
     /// Preserved on restoration; replaced only by an explicit new session/fork.
     #[serde(deserialize_with = "codec::session_id")]

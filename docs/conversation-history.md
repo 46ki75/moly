@@ -12,6 +12,9 @@ the Agent Server owns activation, branch selection, and the agentic loop; only i
 may use a Session Store. Direct CLI mode remains ephemeral, with no Session Store
 access. Handling exported data is not permission to mutate a live session.
 
+[Run history v2](conversation-history-v2.md) is a separate full-tree contract
+with explicit run and dispatch evidence. It does not reinterpret v1 data.
+
 ## Three separate contracts
 
 | Contract | Responsibility |

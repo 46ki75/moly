@@ -35,8 +35,9 @@ terminology aliases Agent Server.
   or [selected-file editing on Linux](crates/moly-client/README.md#selected-file-editing)
   for one existing document. The CLI can [opt in with `--edit`](#editing-one-file).
   No shell tool.
-- Independent [conversation history v1](docs/conversation-history.md) schema and
-  pure JSONL snapshot validation; stable session IDs, branches, and opaque replay data.
+- Pure JSONL validation for [conversation history v1](docs/conversation-history.md)
+  and the separate [v2 run history](docs/conversation-history-v2.md), including
+  unfinished runs and unacknowledged tool attempts.
 - Experimental [Session Store protocol v1](docs/session-store-protocol.md)
   with an internal process client, a volatile reference, a Linux JSONL Store
   and a test-only Python peer. No runtime save/resume, Daemon, scheduler,

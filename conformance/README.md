@@ -21,9 +21,10 @@ Keep this directory outside implementation archives.
   stale replies, and disconnect. Gated processes verify scoped refresh serialization,
   concurrent Client secret writes, immediate replacement commits, logout, and denied
   writes during validation/status or without a selected reference.
-- `history/`: independent conversation-history v1 golden JSONL and public codec/
-  semantic-validation tests. They preserve identity, ancestry, selected heads, and
-  opaque replay/state; they do not test disk durability or runtime restoration.
+- `history/`: independent v1 and [v2](../docs/conversation-history-v2.md)
+  golden JSONL and public codec/semantic tests. V2 checks full-tree run order,
+  bounded admission, attempt correlation, explicit closure and acknowledgment.
+  These snapshots do not test disk durability or runtime restoration.
 - `schemas/`: language-neutral Component and history contracts, including preserved
   Provider v1. History format versions are independent of MPP/Agent Server versions.
 - `traces/`: fixed-identity JSONL semantic fixtures, not production captures.
