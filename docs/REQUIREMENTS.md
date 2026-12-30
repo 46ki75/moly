@@ -892,7 +892,9 @@ with the persistence requirements below.
 
 A **Session Store** is a Component responsible for saved sessions, their usage/ownership status, and stored checkpoints, distinct from Model Providers and Tool Executors. Implementations MAY use a filesystem, in-memory storage, or an external storage service such as DynamoDB.
 
-- The Agent Server MUST support interchangeable implementations through the same Session Store protocol. Client-side configuration SHOULD default to a filesystem implementation and MAY select DynamoDB or other supported implementations without changing history semantics or Client-facing operations.
+- The Agent Server MUST support interchangeable implementations through the same Session Store protocol. Users MUST be able to select the implementation through Client configuration without changing history semantics or Client-facing operations.
+- Client-side configuration SHOULD default to a filesystem implementation. The bundled local filesystem Store MUST use UTF-8 JSONL. Other implementations MUST NOT be required to use that physical layout.
+- The CLI MUST save new Agent Server-backed conversations by default, using the bundled local filesystem Store unless another policy is selected. An explicit ephemeral policy or `--no-session` MUST prevent Session Store persistence for that conversation. Saving by default MUST NOT implicitly resume a previous session or change direct mode (§3.3).
 - An in-memory implementation SHOULD support hermetic tests and explicitly ephemeral sessions. It MUST NOT claim durable persistence or ownership coordination beyond its instance.
 - The Session Store protocol MUST cover session creation and discovery, metadata, paginated history reads, ordered appends, selected-head updates, persistence acknowledgments, and usage/ownership operations. Explicit history deletion SHOULD be supported subject to retention policy.
 - The session store MUST report, for each session, whether it is available for activation, in use, or of unknown availability. In use means a valid ownership claim exists under the store's ownership rules, not merely that history exists or a Client is connected. Status MUST NOT imply proof that the owning process is alive.
@@ -908,7 +910,7 @@ A **Session Store** is a Component responsible for saved sessions, their usage/o
 ## 19.6 Saving, concurrency, and durability
 
 - Persistent sessions MUST save incrementally. Saving an accepted user message MUST NOT depend on receiving an assistant reply. Completed model/tool messages and other committed history changes MUST be saved without requiring successful completion of the entire run.
-- The system MUST distinguish the latest live commit from the latest acknowledged durable commit. Each persistent implementation MUST define the failure model covered by its durability acknowledgment; a successful live-state mutation alone MUST NOT imply durability.
+- The system MUST distinguish the latest live commit from the latest acknowledged durable commit. Each persistent implementation MUST document its failure model, synchronize each commit before acknowledging it and recover acknowledged history after process crashes under its stated assumptions. A successful live-state mutation alone MUST NOT imply durability. This minimum does not guarantee recovery from sudden power loss.
 - The session store MUST enforce expected-revision checks or equivalent conflict detection for appends and selected-head updates, in addition to validating ownership. Concurrent or stale writers MUST NOT silently overwrite history or lose updates.
 - Persistence operations MUST support idempotent retries using stable operation identities. Retrying after an uncertain outcome MUST NOT duplicate entries; reusing an identity with different content MUST fail explicitly. This does not imply exactly-once tool execution.
 - Readers MUST observe a consistent committed history revision, including its selected head, rather than partial logical writes. A durability acknowledgment MUST NOT advance past uncommitted or missing required records.
@@ -929,7 +931,7 @@ Sharing stored data MUST NOT be equated with sharing a running Session Store pro
 - Listing, reading, and restoring history MUST NOT require a working model provider or model credentials. Continuing inference MAY require provider configuration, credentials, and available tools.
 - Unavailable models, tools, attachments, or required replay metadata MUST be reported explicitly. The system MUST NOT silently rewrite history or substitute execution capabilities to make a restored conversation appear complete.
 - Restoring a conversation MUST NOT itself invoke a model, execute tools, revive connections or executor leases, or resume physical side effects.
-- Interrupted runs and tool calls with unestablished outcomes MUST remain distinguishable from completed work. Any execution recovery MUST follow an explicit Agent Server-owned policy rather than treating a missing result as permission to repeat a side effect.
+- Interrupted runs and tool calls with unestablished outcomes MUST remain distinguishable from completed work. The Agent Server MUST own execution recovery policy. When a tool may have acted but its outcome is unknown, it MUST block continuation until the user explicitly acknowledges the uncertainty after inspection. Acknowledgment MUST NOT be treated as a result, permission to repeat the effect, or permission to roll back workspace changes.
 
 For example, session discovery follows:
 
@@ -969,10 +971,10 @@ Every persistent Session Store implementation MUST pass a shared, implementation
 - implementation selection from supplied configuration without implicit discovery or fallback
 - Agent Server-mediated discovery and responses, with Agent Server-owned process spawning
 - available/in-use/unknown status, competing ownership claims, release, and stale-owner fencing
-- revision conflicts, duplicate retries, uncertain outcomes, and partial-write recovery
+- revision conflicts, duplicate retries, uncertain outcomes, partial-write recovery, and survival of acknowledged commits across process crashes
 - corruption and unsupported-version handling
 - portable export/import and storage migration
-- restoration without model calls or tool side effects
+- restoration without model calls or tool side effects, including refusal to continue past unacknowledged uncertain effects
 
 History fixtures and session-store conformance tests MUST survive implementation rewrites.
 
