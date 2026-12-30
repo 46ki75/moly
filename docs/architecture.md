@@ -371,6 +371,16 @@ This allows rotation without holding a credential lease across callbacks.
 The SDK still checks the actual frame. This is not an inference guarantee,
 approval policy, or defense against an untrusted Executor.
 
+Under conformance only, [saved-batch preflight](../crates/moly-server/src/core/guarded/saved.rs)
+applies the same next-step, route and MPP checks even to read-only batches.
+It requires ordered bounds for all calls within the history v2 output cap,
+including bundled limits for reads. A guarded mutation still requires guarded
+Client siblings. It separately sizes compact Client requests and responses
+with maximum-width IDs and generation. This assumes an already validated
+proposal; it cannot guarantee response shape, depth or peer encoding.
+The bounds are input to future storage planning, not a reservation,
+a durable admission or permission to execute. No live session uses this path.
+
 The optional [in-memory Executor](../crates/moly-client/README.md#in-memory-editing)
 binds both tools to a single Client-selected document, at most 64 KiB of
 UTF-8. Its mutex covers snapshot capture or atomic compare-and-commit,
