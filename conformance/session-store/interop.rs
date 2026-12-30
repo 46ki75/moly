@@ -21,6 +21,7 @@ struct Peer {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     id: u32,
+    phase: store::Phase,
 }
 
 impl Peer {
@@ -28,8 +29,10 @@ impl Peer {
         self.id += 1;
         let raw =
             json!({"type":"request","version":1,"method":method,"id":self.id,"params":params});
-        assert!(matches!(store::Request::decode(raw.to_string().as_bytes()),
-            Err(store::Error::Rejected{id,code:actual}) if id==self.id && code==actual));
+        assert!(
+            matches!(store::Request::decode_in(raw.to_string().as_bytes(),self.phase,self.id-1),
+            Err(store::Error::Rejected{id,code:actual}) if id==self.id && code==actual)
+        );
         checked(writeln!(self.input, "{raw}"), "raw request");
         let mut bytes = vec![];
         checked(
@@ -69,7 +72,14 @@ impl Peer {
         let decoded = request.decode_reply(&bytes, durability);
         let mut reply: Value = checked(serde_json::from_slice(&bytes), "reply JSON");
         match decoded {
-            Ok(_) => Ok(reply["result"].take()),
+            Ok(result) => {
+                match result {
+                    store::Reply::Initialized { .. } => self.phase = store::Phase::Initialized,
+                    store::Reply::Configured { .. } => self.phase = store::Phase::Configured,
+                    _ => {}
+                }
+                Ok(reply["result"].take())
+            }
             Err(store::Error::Rejected { id, .. }) if id == self.id => Err(reply["error"].take()),
             _ => panic!("invalid reply"),
         }
@@ -306,6 +316,16 @@ fn malformed_frames_do_not_reach_operations_or_leave_the_channel_open() {
         ),
         configure.to_string(), // EOF without LF
     ] {
+        assert!(
+            matches!(
+                store::Request::decode_in(
+                    frame.trim_end_matches('\n').as_bytes(),
+                    store::Phase::Initialized,
+                    1
+                ),
+                Err(store::Error::InvalidFrame | store::Error::TooLarge)
+            ) || !frame.ends_with('\n')
+        );
         with_peer(move |peer| {
             peer.call(
                 "initialize",
@@ -385,6 +405,30 @@ fn outer_keys_and_values_require_complete_unicode_scalars() {
         probe_outer(template.replace(key, r"\ud800"), false);
         probe_outer(template.replace(key, r"\udc00"), false);
     }
+}
+
+#[test]
+fn known_methods_check_channel_phase_before_invalid_parameters() {
+    use store::Code;
+    with_peer(|peer| {
+        peer.raw_rejection("initialize", &json!({}), Code::InvalidParams);
+        peer.raw_rejection("store.list", &json!({}), Code::NotInitialized);
+        peer.raw_rejection("store.configure", &json!({}), Code::NotInitialized);
+        peer.raw_rejection("unknown", &json!({}), Code::UnknownMethod);
+        peer.call(
+            "initialize",
+            &json!({"protocol_version":1,"history_version":1}),
+        );
+        peer.raw_rejection("initialize", &json!({}), Code::AlreadyInitialized);
+        peer.raw_rejection("store.list", &json!({}), Code::NotConfigured);
+        peer.raw_rejection("store.configure", &json!({}), Code::InvalidParams);
+        peer.call(
+            "store.configure",
+            &json!({"namespace":"fixture","options":{},"credential":null}),
+        );
+        peer.raw_rejection("store.configure", &json!({}), Code::AlreadyConfigured);
+        peer.raw_rejection("store.list", &json!({}), Code::InvalidParams);
+    });
 }
 
 #[test]
@@ -490,11 +534,22 @@ fn peer_preserves_maximum_v1_record_with_opaque_floats() {
             json!("a".repeat(moly_protocol::history::MAX_RECORD_BYTES - entry.to_string().len()));
         commit["entries"] = json!([entry.to_string()]);
         peer.write("store.commit", &commit, "1");
-        let page = peer.call(
-            "store.read",
-            &json!({"session_id":commit["session_id"],"revision":"1","offset":0,"limit":1}),
-        );
-        assert!(page["entries"] == commit["entries"]);
+        let mut second = commit.clone();
+        second["operation_id"] = json!(operation(2));
+        second["base_revision"] = json!("1");
+        second["revision"] = json!("2");
+        let next = json!({"type":"entry","id":operation(3),"parent_id":OTHER,"sequence":2,
+            "timestamp_ms":1,"data":{"kind":"user","text":"next"}});
+        second["entries"] = json!([next.to_string()]);
+        peer.write("store.commit", &second, "2");
+        // The count limit permits both; the decoded byte budget does not.
+        for (offset, expected, cursor) in [(0, &commit, json!(1)), (1, &second, Value::Null)] {
+            let page = peer.call(
+                "store.read",
+                &json!({"session_id":commit["session_id"],"revision":"2","offset":offset,"limit":2}),
+            );
+            assert!(page["entries"] == expected["entries"] && page["next_offset"] == cursor);
+        }
     });
 }
 
@@ -537,6 +592,7 @@ fn with_peer(exercise: impl FnOnce(&mut Peer) + Send + 'static) {
             input,
             output,
             id: 0,
+            phase: store::Phase::New,
         };
         exercise(&mut peer);
         drop(peer.input);

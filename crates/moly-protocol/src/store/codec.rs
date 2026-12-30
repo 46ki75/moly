@@ -76,13 +76,24 @@ impl Request {
 
     /// Parse a single request without its LF. Does not manage handshake state.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        Self::parse(bytes, None, 0)
+    }
+
+    /// Store-side decoding. Reject reused IDs before dispatch, and check
+    /// method availability before parameters. Track the largest ID even on
+    /// [`Error::Rejected`]; a malformed frame instead terminates the channel.
+    pub fn decode_in(bytes: &[u8], phase: Phase, previous_id: u32) -> Result<Self, Error> {
+        Self::parse(bytes, Some(phase), previous_id)
+    }
+
+    fn parse(bytes: &[u8], phase: Option<Phase>, previous_id: u32) -> Result<Self, Error> {
         let Value::Object(mut object) = frame(bytes)? else {
             return Err(Error::InvalidFrame);
         };
         let id = object
             .remove("id")
             .and_then(|n| u32::try_from(n.as_u64()?).ok())
-            .filter(|id| *id != 0)
+            .filter(|id| *id > previous_id)
             .ok_or(Error::InvalidFrame)?;
         if object.remove("type") != Some(json!("request"))
             || object.remove("version") != Some(json!(VERSION))
@@ -91,19 +102,30 @@ impl Request {
         {
             return Err(Error::InvalidFrame);
         }
-        match object
+        let method = object
             .get("method")
             .and_then(Value::as_str)
-            .ok_or(Error::InvalidFrame)?
-        {
-            "initialize" | "store.configure" | "store.create" | "store.list" | "store.inspect"
-            | "store.acquire" | "store.release" | "store.read" | "store.commit" => (),
-            _ => {
-                return Err(Error::Rejected {
-                    id,
-                    code: Code::UnknownMethod,
-                });
-            }
+            .ok_or(Error::InvalidFrame)?;
+        let rejection = match method {
+            "initialize" => match phase {
+                Some(Phase::Initialized | Phase::Configured) => Some(Code::AlreadyInitialized),
+                _ => None,
+            },
+            "store.configure" => match phase {
+                Some(Phase::New) => Some(Code::NotInitialized),
+                Some(Phase::Configured) => Some(Code::AlreadyConfigured),
+                _ => None,
+            },
+            "store.create" | "store.list" | "store.inspect" | "store.acquire" | "store.release"
+            | "store.read" | "store.commit" => match phase {
+                Some(Phase::New) => Some(Code::NotInitialized),
+                Some(Phase::Initialized) => Some(Code::NotConfigured),
+                _ => None,
+            },
+            _ => Some(Code::UnknownMethod),
+        };
+        if let Some(code) = rejection {
+            return Err(Error::Rejected { id, code });
         }
         let command = strict(Value::Object(object)).ok_or(Error::Rejected {
             id,

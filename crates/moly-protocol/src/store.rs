@@ -334,6 +334,18 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+/// Phase before receiving the next request. Advance only after successful
+/// initialization or configuration; a rejected call does not advance it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Awaiting a successful handshake.
+    New,
+    /// Handshake complete; no binding accepted yet.
+    Initialized,
+    /// Bound to one namespace.
+    Configured,
+}
+
 /// Single validated call. Channel sequencing remains the transport's job.
 pub struct Request {
     id: u32,
