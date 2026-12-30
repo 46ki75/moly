@@ -79,21 +79,7 @@ pub(super) fn decode(input: &str) -> Result<ConversationHistory, HistoryError> {
     let mut entries = Vec::new();
     let mut selection = None;
     for line in input.split_terminator('\n') {
-        if line.len() > MAX_RECORD_BYTES {
-            return Err(HistoryError::LimitExceeded);
-        }
-        check_integer_tokens(line)?;
-        let value =
-            crate::json::decode_unique_json(line).map_err(|_| HistoryError::InvalidRecord)?;
-        if value.get("type").and_then(Value::as_str) == Some("session")
-            && let Some(version) = value.get("format_version").and_then(Value::as_u64)
-            && version != u64::from(FORMAT_VERSION)
-        {
-            return Err(HistoryError::UnsupportedVersion);
-        }
-        let record: HistoryRecord =
-            serde_json::from_value(value).map_err(|_| HistoryError::InvalidRecord)?;
-        match record {
+        match decode_record(line)? {
             HistoryRecord::Session(value) if header.is_none() => header = Some(value),
             HistoryRecord::Entry(value) if header.is_some() && selection.is_none() => {
                 if entries.len() == MAX_ENTRIES {
@@ -116,10 +102,25 @@ pub(super) fn decode(input: &str) -> Result<ConversationHistory, HistoryError> {
     Ok(history)
 }
 
+pub(crate) fn decode_record(line: &str) -> Result<HistoryRecord, HistoryError> {
+    if line.len() > MAX_RECORD_BYTES {
+        return Err(HistoryError::LimitExceeded);
+    }
+    check_integer_tokens(line)?;
+    let value = crate::json::decode_unique_json(line).map_err(|_| HistoryError::InvalidRecord)?;
+    if value.get("type").and_then(Value::as_str) == Some("session")
+        && let Some(version) = value.get("format_version").and_then(Value::as_u64)
+        && version != u64::from(FORMAT_VERSION)
+    {
+        return Err(HistoryError::UnsupportedVersion);
+    }
+    serde_json::from_value(value).map_err(|_| HistoryError::InvalidRecord)
+}
+
 // Serde otherwise promotes overflowing integer tokens to rounded floats, even
 // inside opaque data. Inspect only numeric lexemes; the JSON decoder still owns
 // grammar validation. String contents (including escaped quotes) are untouched.
-fn check_integer_tokens(line: &str) -> Result<(), HistoryError> {
+pub(crate) fn check_integer_tokens(line: &str) -> Result<(), HistoryError> {
     let bytes = line.as_bytes();
     let (mut position, mut in_string, mut escaped) = (0, false, false);
     while position < bytes.len() {
@@ -184,15 +185,23 @@ impl io::Write for RecordSize {
     }
 }
 
+fn record_size(record: RecordRef<'_>) -> Result<usize, HistoryError> {
+    let mut size = RecordSize(0);
+    serde_json::to_writer(&mut size, &record).map_err(|_| HistoryError::LimitExceeded)?;
+    Ok(size.0)
+}
+
+pub(crate) fn entry_size(entry: &HistoryEntry) -> Result<usize, HistoryError> {
+    record_size(RecordRef::Entry(entry))
+}
+
 pub(super) fn check_sizes(history: &ConversationHistory) -> Result<(), HistoryError> {
     let mut total = 0usize;
     for record in std::iter::once(RecordRef::Session(&history.header))
         .chain(history.entries.iter().map(RecordRef::Entry))
         .chain(std::iter::once(RecordRef::Selection(&history.selection)))
     {
-        let mut size = RecordSize(0);
-        serde_json::to_writer(&mut size, &record).map_err(|_| HistoryError::LimitExceeded)?;
-        total = total.saturating_add(size.0 + 1);
+        total = total.saturating_add(record_size(record)? + 1);
         if total > MAX_SNAPSHOT_BYTES {
             return Err(HistoryError::LimitExceeded);
         }

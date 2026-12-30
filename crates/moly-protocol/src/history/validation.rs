@@ -13,7 +13,7 @@ fn provider_data(value: &Option<ProviderData>) -> bool {
     value.as_ref().is_none_or(|data| nonblank(&data.format))
 }
 
-fn value_depth(value: &Value) -> Result<(), HistoryError> {
+pub(crate) fn value_depth(value: &Value) -> Result<(), HistoryError> {
     let mut stack = vec![(value, 0usize)];
     while let Some((value, depth)) = stack.pop() {
         if depth > MAX_VALUE_DEPTH {
@@ -28,7 +28,7 @@ fn value_depth(value: &Value) -> Result<(), HistoryError> {
     Ok(())
 }
 
-fn data(entry: &HistoryEntry) -> Result<(), HistoryError> {
+pub(crate) fn data(entry: &HistoryEntry) -> Result<(), HistoryError> {
     // Check caller-constructed values before serialization: Serde's encoder has
     // no recursion limit, and successful exports must remain decodable.
     match &entry.data {

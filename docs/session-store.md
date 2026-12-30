@@ -168,10 +168,11 @@ implementations must share the contract, not a Rust ABI. Memory cannot
 promise durability or coordination beyond its instance. Only the Agent
 Server decides what constitutes a live session. Direct mode stays model-only.
 
-Proposed first protocol: role/version handshake and bounded, correlated
-JSONL requests and responses over supervised standard I/O. This wire
-encoding is independent of both the local journal and portable export.
-These are design names, not supported methods.
+[Experimental MSSP v1](session-store-protocol.md) defines a role/version
+handshake and bounded, correlated JSONL requests and responses over
+standard I/O. This wire encoding is independent of both the local journal
+and portable export. The following groups are design goals, not Agent Server
+methods.
 
 | Group | Required behavior |
 |---|---|
@@ -282,8 +283,9 @@ reinterpretation of v1. A checkpoint is separate again.
 
 ## Before enabling real persistence
 
-Specify the versioned contract, history evolution and error/size bounds.
-Exercise a non-Rust peer and in-memory reference Store, then test the
+The [wire conformance tests](../conformance/README.md#session-store-protocol)
+cover v1 records with a non-Rust peer. Evolve history and negotiate its
+version, exercise an in-memory reference Store, then test the
 filesystem implementation against the same logical cases plus process
 crash and durability tests. Verify the CLI default and opt-out together,
 including unsupported peers, unavailable bindings and no Store access

@@ -37,7 +37,9 @@ terminology aliases Agent Server.
   No shell tool.
 - Independent [conversation history v1](docs/conversation-history.md) schema and
   pure JSONL snapshot validation; stable session IDs, branches, and opaque replay data.
-- No Session Store, runtime save/resume, Daemon, scheduler, or remote gateway yet.
+- Experimental [Session Store protocol v1](docs/session-store-protocol.md)
+  with a test-only Python peer. No production Store, runtime save/resume,
+  Daemon, scheduler, or remote gateway yet.
 
 ## Workspace
 
