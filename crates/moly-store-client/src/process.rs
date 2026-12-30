@@ -405,6 +405,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_signals_independently_retire_the_channel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Control child exit independently of stdout. Both processes stay
+        // blocked on their own stdin until retirement unless scripted to exit.
+        let hold = "import sys; sys.stdin.buffer.read()";
+        let extra = "import sys; print('extra',flush=True); sys.stdin.buffer.read()";
+        for (child_script, writer_script, expected) in [
+            ("pass", hold, Error::Unavailable),
+            (hold, "pass", Error::Unavailable),
+            (hold, extra, Error::Protocol),
+        ] {
+            let mut child = python(child_script)?;
+            let mut writer = python(writer_script)?;
+            let channel = Channel {
+                input: child.stdin.take().ok_or("stdin")?,
+                output: BufReader::new(writer.stdout.take().ok_or("stdout")?),
+                supervisor: Supervisor::Child(Box::new(child)),
+            };
+            let mut client = crate::StoreClient {
+                process: Some(channel),
+                last_id: 2,
+                durability: Durability::Volatile,
+            };
+            let result = timeout(HANDSHAKE, client.wait_for_loss()).await;
+            // Close the helper's stdin and reap it even on timeout.
+            assert!(timeout(HANDSHAKE, writer.wait()).await??.success());
+            assert_eq!(result?, expected);
+            assert!(client.is_closed());
+            assert_eq!(client.wait_for_loss().await, Error::Closed);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn inherited_pipes_cannot_replace_a_supervised_child()
     -> Result<(), Box<dyn std::error::Error>> {
         // Keep a second real process on the pipes, like a descendant. Owning
