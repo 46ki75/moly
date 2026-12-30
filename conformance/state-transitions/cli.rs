@@ -89,6 +89,20 @@ async fn unmanaged_server_does_not_inherit_the_cli_api_key() -> Result<(), TestE
 }
 
 #[tokio::test]
+async fn named_selection_does_not_resolve_on_local_commands() -> Result<(), TestError> {
+    for args in [
+        &["--profile", "missing"][..],
+        &["--direct", "--profile", "missing"],
+        &["--profile", "missing", "--connect", "absent"],
+    ] {
+        let output = script(args, b"/help\n/new\n/quit\n").await?;
+        assert!(output.status.success() && output.stderr.is_empty());
+        assert!(String::from_utf8(output.stdout)?.contains("--profile"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn discovery_is_a_lazy_standalone_option_only() -> Result<(), TestError> {
     let output = script(&["--discover"], b"/help\n/quit\n").await?;
     assert!(output.status.success());

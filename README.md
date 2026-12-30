@@ -102,8 +102,10 @@ export MOLY_PROFILES='{"work":{"provider":"openai-x-api-key","model":"coding-mod
 export MOLY_PROFILE_BINDINGS='{"work":{"id":"TEAM","provider":"openai-x-api-key","sessionStore":"ephemeral","credentialStore":"memory","credentialRef":"team-key"}}'
 export MOLY_PROFILE_ENDPOINT_TEAM=https://gateway.example/v1/chat/completions
 # Supply MOLY_PROFILE_KEY_TEAM securely, separately from both JSON objects.
+./target/debug/moly --profile work
+# Or use the same selection for subsequent invocations:
 export MOLY_PROFILE=work
-./target/debug/moly
+./target/debug/moly --direct
 ```
 
 The [catalog](crates/moly-client/README.md#profile-catalog) is portable. The
@@ -116,8 +118,13 @@ reusing an ID. Keep host policy, destinations and keys out of untrusted
 workspaces. Never put secrets in either JSON object.
 
 - An already configured Agent Server wins, even with malformed local settings.
-  Otherwise `MOLY_PROFILE` selects one entry. Unset it for the existing
-  environment-only behavior below. There is no implicit default entry.
+  Otherwise `--profile NAME` wins over `MOLY_PROFILE`. Without either,
+  Moly uses the existing environment-only behavior below. There is no implicit
+  default entry or fallback after an invalid selection.
+- Use the flag once, before or after the mode (for example,
+  `moly --connect ADDRESS --profile work`). Use the environment variable
+  for names starting with a hyphen. Selection is lazy: local commands like
+  `/help` do not require a catalog.
 - A named profile ignores legacy Provider, model, executable, endpoint,
   API key and auth-state overrides. Missing or invalid bindings are errors,
   never permission to try another Provider or store.

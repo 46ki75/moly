@@ -23,19 +23,21 @@ pub(crate) struct Backend {
     pub(crate) events: Events,
     session: Option<(SessionId, bool)>,
     endpoint: String,
+    named: Option<String>,
     auth_state: Option<AuthState>,
     // Only the configuring CLI may persist a named OAuth registration.
     named_owner: Option<ResolvedConfig>,
 }
 
 impl Backend {
-    pub(crate) async fn connect(endpoint: &str) -> Result<Self, Error> {
+    pub(crate) async fn connect(endpoint: &str, named: Option<String>) -> Result<Self, Error> {
         let (client, events) = rpc(Client::connect(endpoint)).await?;
         Ok(Self {
             client,
             events,
             session: None,
             endpoint: endpoint.into(),
+            named,
             auth_state: None,
             named_owner: None,
         })
@@ -79,7 +81,7 @@ impl Backend {
         if current.config.is_some() {
             return Ok(current);
         }
-        let resolved = resolve_provider()?;
+        let resolved = resolve_provider(self.named.as_deref())?;
         let config = ResolvedConfig {
             provider: resolved.config,
             workspace: std::env::current_dir()?.to_string_lossy().into_owned(),
@@ -93,8 +95,9 @@ impl Backend {
                 .ok_or(Error::InvalidConfig("missing credential scope"))?;
             rpc(self.client.put_secret(slot, &secret)).await?;
         }
-        let named_owner =
-            (resolved.auth_state.is_some() && profiles::selected()).then(|| config.clone());
+        let named_owner = (resolved.auth_state.is_some()
+            && profiles::selected(self.named.as_deref()))
+        .then(|| config.clone());
         let snapshot = rpc(self.client.apply_config(current.revision, config)).await?;
         self.named_owner = named_owner;
         self.auth_state = resolved.auth_state;
@@ -103,7 +106,7 @@ impl Backend {
 
     /// Determine local ownership before auth; never adopt arbitrary Provider data.
     pub(crate) fn owns_auth_state(&mut self, snapshot: &ConfigSnapshot) -> Result<bool, Error> {
-        if profiles::selected() {
+        if profiles::selected(self.named.as_deref()) {
             return Ok(self.named_owner.is_some() && self.named_owner == snapshot.config);
         }
         // Invalid/unselected ambient policy cannot grant local persistence or
@@ -250,7 +253,10 @@ pub(crate) struct ResolvedProvider {
     pub(crate) auth_state: Option<AuthState>,
 }
 
-pub(crate) fn resolve_provider() -> Result<ResolvedProvider, Error> {
+pub(crate) fn resolve_provider(named: Option<&str>) -> Result<ResolvedProvider, Error> {
+    if let Some(name) = named {
+        return profiles::resolve(name);
+    }
     if let Some(name) = optional_env("MOLY_PROFILE")? {
         return profiles::resolve(&name);
     }

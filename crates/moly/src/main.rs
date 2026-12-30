@@ -52,6 +52,7 @@ enum Error {
 
 struct ServerTarget {
     endpoint: Option<String>,
+    named: Option<String>,
     profile: ServerProfile,
 }
 
@@ -80,18 +81,32 @@ impl ServerProfile {
 
 enum Mode {
     Server(ServerTarget),
-    Direct,
+    Direct(Option<String>),
 }
 
-const USAGE: &str =
-    "usage: moly [--connect <local endpoint> | --discover | --direct | --edit <relative-path>]";
+const USAGE: &str = "usage: moly [--profile <name>] [--connect <local endpoint> | --discover | --direct | --edit <relative-path>]";
 const UNSUPPORTED_EDIT: &str = "--edit is supported only on Linux";
 
 fn parse_args(args: &[String]) -> Result<Option<Mode>, &'static str> {
+    // Preserve the two-argument --connect form even for an endpoint
+    // literally called --profile. Do not inspect the catalog at startup.
+    let (named, args) = match args {
+        [flag, name, rest @ ..] if flag == "--profile" => (Some(name.clone()), rest),
+        [rest @ .., flag, name] if !rest.is_empty() && flag == "--profile" => {
+            (Some(name.clone()), rest)
+        }
+        _ => (None, args),
+    };
+    if named
+        .as_ref()
+        .is_some_and(|name| name.is_empty() || name.starts_with('-'))
+    {
+        return Err(USAGE);
+    }
     let (endpoint, profile) = match args {
         [] => (None, ServerProfile::Default),
         [flag] if flag == "--discover" => (None, ServerProfile::Discover),
-        [flag] if flag == "--direct" => return Ok(Some(Mode::Direct)),
+        [flag] if flag == "--direct" => return Ok(Some(Mode::Direct(named))),
         [flag, endpoint] if flag == "--connect" => (Some(endpoint.clone()), ServerProfile::Default),
         [flag, path]
             if flag == "--edit"
@@ -107,7 +122,11 @@ fn parse_args(args: &[String]) -> Result<Option<Mode>, &'static str> {
         [flag] if matches!(flag.as_str(), "--help" | "-h") => return Ok(None),
         _ => return Err(USAGE),
     };
-    Ok(Some(Mode::Server(ServerTarget { endpoint, profile })))
+    Ok(Some(Mode::Server(ServerTarget {
+        endpoint,
+        named,
+        profile,
+    })))
 }
 
 fn main() -> ExitCode {
@@ -159,7 +178,7 @@ fn start(mode: Mode) -> Result<(), Error> {
         .block_on(async move {
             match mode {
                 Mode::Server(target) => repl::run(target, first).await,
-                Mode::Direct => direct::run(first).await,
+                Mode::Direct(named) => direct::run(first, named.as_deref()).await,
             }
         })
 }
@@ -203,6 +222,7 @@ mod tests {
             (&["--discover"], None, &["--discover"]),
             (&["--connect", "address"], Some("address"), &[]),
             (&["--connect", "--edit"], Some("--edit"), &[]),
+            (&["--connect", "--profile"], Some("--profile"), &[]),
         ] {
             let Ok(Some(Mode::Server(target))) = parse(args) else {
                 panic!("expected server mode");
@@ -211,8 +231,44 @@ mod tests {
             assert_eq!(target.profile.server_args(), options);
             assert_eq!(target.profile.edit_path(), None);
         }
-        assert!(matches!(parse(&["--direct"]), Ok(Some(Mode::Direct))));
+        assert!(matches!(parse(&["--direct"]), Ok(Some(Mode::Direct(None)))));
         assert!(matches!(parse(&["--help"]), Ok(None)));
+    }
+
+    #[test]
+    fn selection_neither_confers_nor_removes_tools() {
+        for (args, expected) in [
+            (&["--profile", "work"][..], &[][..]),
+            (&["--discover", "--profile", "work"], &["--discover"]),
+            (&["--profile", "work", "--discover"], &["--discover"]),
+        ] {
+            let Ok(Some(Mode::Server(target))) = parse(args) else {
+                panic!("expected server")
+            };
+            assert_eq!(target.named.as_deref(), Some("work"));
+            assert_eq!(target.profile.server_args(), expected);
+        }
+        let editing = parse(&["--profile", "work", "--edit", "draft"]);
+        if cfg!(target_os = "linux") {
+            let Ok(Some(Mode::Server(target))) = editing else {
+                panic!("expected edit mode")
+            };
+            assert_eq!(target.named.as_deref(), Some("work"));
+            assert_eq!(target.profile.edit_path(), Some("draft"));
+            assert_eq!(target.profile.server_args(), ["--tools", "none"]);
+        } else {
+            assert!(matches!(editing, Err(UNSUPPORTED_EDIT)));
+        }
+        for args in [
+            &["--profile"][..],
+            &["--profile", ""],
+            &["--profile", "--direct"],
+            &["--profile", "a", "--profile", "b"],
+            &["--profile", "a", "--connect", "s", "--direct"],
+            &["--direct", "--profile", "a", "--discover"],
+        ] {
+            assert!(matches!(parse(args), Err(USAGE)));
+        }
     }
 
     #[test]
@@ -222,6 +278,7 @@ mod tests {
         if cfg!(target_os = "linux") {
             let Ok(Some(Mode::Server(ServerTarget {
                 endpoint: None,
+                named: None,
                 profile,
             }))) = mode
             else {

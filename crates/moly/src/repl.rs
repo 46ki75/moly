@@ -33,6 +33,8 @@ OAuth pilot: MOLY_PROVIDER=openai-codex requires MOLY_MODEL and MOLY_AUTH_STATE_
 URLs are presented for you to open; no browser is launched.
 The Agent Server manages the agentic loop (executable: moly-server).
 Tokens stay in host memory: Agent Server by default, CLI with --direct.
+--profile <name> selects a named configuration instead of MOLY_PROFILE.
+    A configured Agent Server still wins. Profile selection does not grant tools.
 --discover spawns an Agent Server with bounded read-only discovery in a trusted workspace.
 --edit <relative-path> lets the model read and edit one existing file under the current
     directory without prompting (Linux only). Cancellation does not undo writes.
@@ -257,7 +259,7 @@ async fn connect_backend<'a>(
         Some(address) => address,
         None => target.endpoint.insert(spawn_server(&target.profile).await?),
     };
-    Ok(backend.insert(Backend::connect(address).await?))
+    Ok(backend.insert(Backend::connect(address, target.named.clone()).await?))
 }
 
 async fn authenticate(

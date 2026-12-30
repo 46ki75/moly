@@ -31,8 +31,16 @@ impl Cli {
         directory: &std::path::Path,
         settings: &[(&str, V)],
     ) -> Result<Self, TestError> {
+        Self::spawn_with_args(&["--connect", endpoint], directory, settings)
+    }
+
+    fn spawn_with_args<V: AsRef<std::ffi::OsStr>>(
+        args: &[&str],
+        directory: &std::path::Path,
+        settings: &[(&str, V)],
+    ) -> Result<Self, TestError> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_moly"))
-            .args(["--connect", endpoint])
+            .args(args)
             .env_clear()
             .env("MOLY_PROVIDER", "openai-codex")
             .env("MOLY_MODEL", "explicit-model")
@@ -269,22 +277,29 @@ async fn racing_cli_configs_cannot_replace_each_others_api_keys() -> Result<(), 
 
 #[tokio::test]
 async fn named_oauth_owns_only_its_explicit_state_and_fresh_slot() -> Result<(), TestError> {
+    named_oauth(false).await?;
+    named_oauth(true).await
+}
+
+async fn named_oauth(flag: bool) -> Result<(), TestError> {
     tokio::time::timeout(Duration::from_secs(12), async {
         let directory = tempfile::tempdir()?;
         let endpoint = directory.path().join("auth.sock");
         let listener = UnixListener::bind(&endpoint)?;
         let state = directory.path().join("named.json");
-        let start = || Cli::spawn_with_env(
-            endpoint.to_str().ok_or("invalid endpoint")?,
-            directory.path(),
-            &[
-                ("MOLY_PROFILE", "chat"),
+        let mut args = vec!["--connect", endpoint.to_str().ok_or("invalid endpoint")?];
+        let mut settings = vec![
                 ("MOLY_PROFILES", r#"{"chat":{"provider":"openai-codex","sessionStore":"ephemeral","credentialStore":"memory","credentialRef":"pilot","model":"named"}}"#),
                 ("MOLY_PROFILE_BINDINGS", r#"{"chat":{"provider":"openai-codex","sessionStore":"ephemeral","credentialStore":"memory","credentialRef":"pilot","id":"CHAT"}}"#),
                 ("MOLY_PROFILE_AUTH_STATE_CHAT", state.to_str().ok_or("invalid path")?),
                 ("MOLY_PROFILE_KEY_CHAT", "must-never-be-sent"),
-            ],
-        );
+        ];
+        if flag {
+            args.extend(["--profile", "chat"]);
+        } else {
+            settings.push(("MOLY_PROFILE", "chat"));
+        }
+        let start = || Cli::spawn_with_args(&args, directory.path(), &settings);
         let mut cli = start()?;
         cli.prompt().await?;
         assert!(!state.exists());

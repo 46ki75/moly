@@ -9,8 +9,8 @@ use moly_client::{
 };
 use std::{env, path::PathBuf};
 
-pub(super) fn selected() -> bool {
-    env::var_os("MOLY_PROFILE").is_some()
+pub(super) fn selected(named: Option<&str>) -> bool {
+    named.is_some() || env::var_os("MOLY_PROFILE").is_some()
 }
 
 pub(super) fn resolve(name: &str) -> Result<ResolvedProvider, Error> {
