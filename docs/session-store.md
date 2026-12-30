@@ -284,8 +284,8 @@ reinterpretation of v1. A checkpoint is separate again.
 ## Before enabling real persistence
 
 The [wire conformance tests](../conformance/README.md#session-store-protocol)
-cover v1 records with a non-Rust peer. Evolve history and negotiate its
-version, exercise an in-memory reference Store, then test the
+cover v1 records with a non-Rust peer and the bundled volatile reference.
+Evolve history and negotiate its version, and test the
 filesystem implementation against the same logical cases plus process
 crash and durability tests. Verify the CLI default and opt-out together,
 including unsupported peers, unavailable bindings and no Store access

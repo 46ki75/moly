@@ -32,6 +32,7 @@ fn application_hosts_share_mpp_sdk_without_linking_executables()
             "moly-client",
             "moly-protocol",
             "moly-server",
+            "moly-store",
             "moly-store-client",
             "moly-provider-client",
             "moly-provider-openai",
@@ -43,6 +44,7 @@ fn application_hosts_share_mpp_sdk_without_linking_executables()
         ("moly-client", vec!["moly-protocol"]),
         ("moly-server", vec!["moly-protocol", "moly-provider-client"]),
         ("moly-provider-client", vec!["moly-protocol"]),
+        ("moly-store", vec!["moly-protocol"]),
         ("moly-store-client", vec!["moly-protocol"]),
         ("moly-provider-openai", vec!["moly-protocol"]),
         ("moly-provider-openai-codex", vec!["moly-protocol"]),
@@ -66,7 +68,7 @@ fn application_hosts_share_mpp_sdk_without_linking_executables()
         );
         let targets = package["targets"].as_array().ok_or("missing targets")?;
         let provider = matches!(role, "moly-provider-openai" | "moly-provider-openai-codex");
-        if matches!(role, "moly" | "moly-server") || provider {
+        if matches!(role, "moly" | "moly-server" | "moly-store") || provider {
             assert!(
                 targets
                     .iter()

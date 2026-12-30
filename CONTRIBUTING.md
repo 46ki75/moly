@@ -9,7 +9,7 @@ Humans and agents must read this guide before changing code.
   the component name and owns the agentic loop; older Server terminology aliases
   it. Keep `moly-server`, Rust symbols, wire identifiers, schema IDs/filenames, and
   protocol versions unchanged for compatibility.
-- Keep `moly`, `moly-server`, `moly-provider-openai`, and
+- Keep `moly`, `moly-server`, `moly-store`, `moly-provider-openai`, and
   `moly-provider-openai-codex` binary-only with private implementation modules.
   The CLI uses `moly-client` for Agent Server access and `moly-provider-client` for
   explicit direct MPP access. The Agent Server uses protocol and the MPP host SDK,
@@ -23,7 +23,8 @@ Humans and agents must read this guide before changing code.
   without an agentic loop. The internal `moly-store-client` owns private MSSP
   transport and direct child supervision for future Agent Server use only.
   It depends only on `moly-protocol` among project crates. Do not link it from
-  the CLI or either SDK. Runtime Store integration is not implemented yet.
+  the CLI or either SDK. The bundled `moly-store` executable depends only on
+  protocol among project crates. Runtime Store integration is not implemented yet.
 - Verify failures before fixing them; add deterministic, hermetic regression tests.
   No credentials or live providers in the ordinary test suite. OAuth fixtures must
   use local authorization/token/JWKS services; passing them is not live-service validation.
@@ -53,7 +54,7 @@ mise run --silent check
 
 Rerun a failed task without `--silent` for full diagnostics. `check` is the same
 native quality gate used by CI: formatting, Clippy, nextest, and library doctests, with
-locked dependencies. The test task first builds all four executables. Agent Server-path
+locked dependencies. The test task first builds all five executables. Agent Server-path
 fixtures launch `moly-server`, which owns its Providers; direct CLI/MPP SDK fixtures
 host independent Provider processes without an Agent Server. Tests never import
 executable internals across roles. Python 3 is required for cross-language Provider

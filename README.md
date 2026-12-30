@@ -38,7 +38,8 @@ terminology aliases Agent Server.
 - Independent [conversation history v1](docs/conversation-history.md) schema and
   pure JSONL snapshot validation; stable session IDs, branches, and opaque replay data.
 - Experimental [Session Store protocol v1](docs/session-store-protocol.md)
-  with an internal process client and a test-only Python peer. No production Store, runtime save/resume,
+  with an internal process client, a volatile reference Store and a test-only Python peer.
+  No durable Store, runtime save/resume,
   Daemon, scheduler, or remote gateway yet.
 
 ## Workspace
@@ -52,6 +53,7 @@ terminology aliases Agent Server.
   authentication/step operations, and private STDIO transport.
 - `moly-store-client`: internal MSSP process client for future Agent Server use.
   Not a user-facing SDK or a Store implementation.
+- `moly-store`: binary-only [volatile reference](docs/session-store-protocol.md#volatile-reference-implementation); not a saved-session CLI.
 - `moly-server`: standalone Agent Server; agentic-loop Core, credential authority,
   MPP host adapter, executors, and Agent Server transport are private modules.
 - `moly-provider-openai`: replaceable STDIO Provider executable; owns Chat Completions
@@ -61,7 +63,7 @@ terminology aliases Agent Server.
 - `moly-protocol`: shared Component/history schemas and pure validation; no transport
   or runtime ownership.
 
-All four executables remain binary-only; none links another executable's implementation.
+All five executables remain binary-only; none links another executable's implementation.
 Both SDKs depend only on `moly-protocol` among project crates. The Agent Server uses protocol
 and the MPP SDK, never the Agent Client SDK; bundled Providers use only protocol.
 Upstream HTTP/OAuth remains in Provider executables.

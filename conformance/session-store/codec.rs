@@ -290,16 +290,6 @@ fn entry(sequence: u64, id: &str) -> String {
     .to_string()
 }
 
-pub(super) fn full_assistant(id: &str, extra: usize) -> String {
-    // The compact v1 serializer writes both missing fields as explicit nulls.
-    let mut value = json!({"type":"entry","id":id,"parent_id":null,"sequence":1,"timestamp_ms":0,
-        "data":{"kind":"assistant","text":"","tool_calls":[]}});
-    let growth = r#","metadata":null,"attribution":null"#.len();
-    value["data"]["text"] =
-        json!("a".repeat(MAX_RECORD_BYTES - value.to_string().len() - growth + extra));
-    value.to_string()
-}
-
 #[test]
 fn commits_and_pages_must_fit_after_v1_serialization() -> Test {
     let mut append = commit();
@@ -314,7 +304,7 @@ fn commits_and_pages_must_fit_after_v1_serialization() -> Test {
         .next()
         .expect("header");
     for extra in [0, 1, 35] {
-        let record = full_assistant(OP, extra);
+        let record = super::interop::full_assistant(OP, extra);
         assert!(record.len() <= MAX_RECORD_BYTES);
         let snapshot = format!(
             "{header}\n{record}\n{{\"type\":\"selection\",\"head\":null,\"revision\":1}}\n"

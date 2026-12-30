@@ -12,8 +12,31 @@ MPP v2 and [conversation history v1](conversation-history.md) are unchanged.
 
 The executable Python stdio peer is a conformance fixture for synthetic inputs
 only. It does not establish crash durability or coordination across processes.
-There is no production Store, Agent Server integration, or CLI save/resume yet.
+There is no durable Store, Agent Server integration, or CLI save/resume yet.
 See the [Session Store proposal](session-store.md) for future product behavior.
+
+## Volatile reference implementation
+
+The bundled `moly-store --memory` executable implements this protocol over
+stdin/stdout. It requires the explicit mode, accepts only empty options
+(`{}`) and a null credential, and reports `volatile`. It is a reference
+for interoperability, **not** a way to save sessions. No other component
+starts it automatically.
+
+One process hosts one namespace on one channel. Requests are serialized.
+A claim is valid only in that instance for the acquired session until
+release or channel loss. Loss of the process or channel invalidates all
+claims and discards all history. There is no stale-owner override, shared
+state or coordination across instances, even for identical namespaces.
+Start a fresh instance empty, never as a fallback for a failed binding.
+
+In addition to the limits below, an instance allows at most 256 sessions,
+100,000 successful distinct commits (including head-only changes), and
+128 MiB of original UTF-8 header and entry strings in total. New writes
+over these limits fail with `limit_exceeded`. Exact retries do not consume
+capacity. These are not memory or latency guarantees: the reference
+rebuilds and validates the entire proposed snapshot on each new commit,
+including all branches. Transient decoded values and indexes cost extra.
 
 ## Version and channel
 
