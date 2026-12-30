@@ -11,18 +11,20 @@ surface = "sdk"
 stability = "experimental"
 
 [dependencies]
-moly-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+moly-protocol.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 interprocess.workspace = true
-thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.5", features = ["fs"] }
 
-[dev-dependencies]
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 tempfile.workspace = true
 
 [lints]

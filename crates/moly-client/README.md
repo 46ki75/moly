@@ -9,7 +9,8 @@ Rust API yet. Wire compatibility is a separate contract.
 
 Contributors must read [CONTRIBUTING.md](../../CONTRIBUTING.md) before making changes.
 
-The public surface is `Client`, `Events`, `Update`, `Tool`, `GuardedTool`, `Preparation`,
+The native surface includes the portable [profile catalog](#profile-catalog),
+`Client`, `Events`, `Update`, `Tool`, `GuardedTool`, `Preparation`,
 `ToolApproval`, `Interaction`, `Error`, the `protocol` schema re-export, and
 `MemoryWorkspace`, `MemorySnapshot` and `WorkspaceError` for optional
 [in-memory editing](#in-memory-editing), plus `FileWorkspace` and
@@ -21,6 +22,36 @@ The SDK never imports Agent Server code, launches processes, discovers configura
 connects directly to Providers, installs tracing subscribers, or owns the agentic
 loop or authoritative agent state. Session Store access remains Agent Server-only;
 storage integration and CLI save/resume are not implemented.
+
+## Profile catalog
+
+`profile::Catalog::parse` accepts at most 64 KiB of in-memory UTF-8 JSON.
+`Catalog::names` lists the names in byte order. On WebAssembly targets only
+the portable `profile` module is available; the rest of this guide is native.
+
+```json
+{
+  "work": {
+    "provider": "gateway",
+    "model": "family/model",
+    "sessionStore": "workspace",
+    "credentialStore": "account",
+    "credentialRef": "work-api-key"
+  }
+}
+```
+
+A catalog is a nonempty object of named profiles. Only `credentialRef` can be
+omitted. Names, backend identifiers and references are case-sensitive,
+1–64 ASCII letters, digits, hyphens or underscores. Models are nonblank UTF-8
+strings of at most 256 bytes without control characters. Unknown fields,
+duplicates, nulls and invalid unselected entries reject the entire catalog.
+No inheritance, ambient expansion or default profile is implied.
+
+Use only nonsecret labels. There are no fields for keys, OAuth state,
+commands, history or upstream continuation IDs; validation cannot recognize a
+secret disguised as a model name. Parsing neither grants access to a backend
+nor checks that it exists. Do not forward the catalog as Provider options.
 
 ## Connect and use a session
 
