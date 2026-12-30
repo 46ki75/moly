@@ -7,11 +7,12 @@ use serde_json::Value;
 use std::fmt;
 
 /// Parse an Agent Server JSON payload before decoding its [`crate::Message`].
-/// Guarded requests and acknowledgments require unique keys throughout, even
-/// with escaped spellings. The caller still enforces framing and version limits.
+/// Guarded registrations, their acknowledgments, and queue commands require
+/// unique keys throughout, even with escaped spellings. The caller still
+/// enforces framing and version limits.
 pub fn decode_agent_json(bytes: &[u8]) -> serde_json::Result<Value> {
     let parsed: Parsed = serde_json::from_slice(bytes)?;
-    if parsed.guarded {
+    if parsed.require_unique {
         parsed.unique()
     } else {
         // Preserve ordinary v3 decoding, including opaque data.
@@ -30,7 +31,7 @@ struct Parsed {
     // Duplicates anywhere in the subtree matter. Only the outermost object's
     // method/result can identify an envelope; never infer it from nested data.
     duplicate: bool,
-    guarded: bool,
+    require_unique: bool,
 }
 
 impl Parsed {
@@ -95,8 +96,17 @@ impl<'de> Deserialize<'de> for Parsed {
                 let mut values = serde_json::Map::new();
                 while let Some((key, item)) = map.next_entry::<String, Parsed>()? {
                     // Observe every spelling before insertion: a second method
-                    // must not silently downgrade a guarded registration.
-                    parsed.guarded |= (key == "method" && item.value == "tools.register_guarded")
+                    // cannot change registration or delivery semantics.
+                    parsed.require_unique |= (key == "method"
+                        && matches!(
+                            item.value.as_str(),
+                            Some(
+                                "tools.register_guarded"
+                                    | "message.send"
+                                    | "message.cancel"
+                                    | "message.list_pending"
+                            )
+                        ))
                         || (key == "result" && item.value.get("guarded").is_some());
                     parsed.duplicate |= item.duplicate;
                     parsed.duplicate |= values.insert(key, item.value).is_some();

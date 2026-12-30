@@ -41,6 +41,111 @@ async fn connected() -> Result<(Client, crate::Events, Peer, Inbox), TestError> 
     Ok((client, events, peer, inbox))
 }
 
+#[tokio::test]
+async fn malformed_message_event_fails_closed() -> Result<(), TestError> {
+    use moly_protocol::{MessageId, RunId};
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for state in ["queued", "held", "canceled"] {
+            let (_client, mut events, peer, _inbox) = connected().await?;
+            peer.event(
+                "message.event",
+                json!({
+                    "session_id":SessionId::new(),"message_id":MessageId::new(),
+                    "revision":1,"state":state,"run_id":RunId::new()
+                }),
+            )
+            .await?;
+            assert!(
+                events.recv_update().await.is_none(),
+                "accepted spurious run ID"
+            );
+        }
+        Ok::<_, TestError>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn malformed_message_acknowledgments_are_not_acceptance() -> Result<(), TestError> {
+    use moly_protocol::{MessageId, MessageMode, MessageSend, RunId};
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let session = SessionId::new();
+        let run = RunId::new();
+        for (target, extra) in [
+            (None, json!({"state":"held"})),
+            (None, json!({"state":"canceled"})),
+            (None, json!({"state":"queued","run_id":run})),
+            (
+                None,
+                json!({"state":"queued","session_id":SessionId::new()}),
+            ),
+            (None, json!({"state":"queued","revision":0})),
+            (
+                Some(run),
+                json!({"state":"delivered","run_id":RunId::new()}),
+            ),
+        ] {
+            let (client, _events, peer, mut inbox) = connected().await?;
+            let request = MessageSend {
+                session_id: session,
+                mode: MessageMode::Steer,
+                message: "test".into(),
+                expected_run_id: target,
+            };
+            let mut response =
+                json!({"session_id":session,"message_id":MessageId::new(),"revision":1});
+            response
+                .as_object_mut()
+                .ok_or("object")?
+                .extend(extra.as_object().ok_or("extra fields")?.clone());
+            let serve = async {
+                peer.respond(request_id(&mut inbox).await?, Ok(response))
+                    .await?;
+                Ok::<_, TestError>(())
+            };
+            let (sent, served) = tokio::join!(client.send_message(request), serve);
+            served?;
+            assert!(sent.is_err(), "invalid acknowledgment accepted");
+        }
+        Ok::<_, TestError>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn reconciliation_rejects_foreign_or_incomplete_receipt_suffixes() -> Result<(), TestError> {
+    let session = SessionId::new();
+    let receipt = |session_id, revision| {
+        json!({
+            "session_id":session_id,"revision":revision,
+            "state":"canceled","message_id":moly_protocol::MessageId::new()
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for recent in [
+            vec![receipt(SessionId::new(), 1), receipt(session, 2)],
+            vec![receipt(session, 1), receipt(session, 1)],
+            vec![receipt(session, 1), receipt(session, 3)],
+            vec![receipt(session, 2)],
+            vec![],
+        ] {
+            let (client, _events, peer, mut inbox) = connected().await?;
+            let serve = async {
+                let response =
+                    json!({"active_run_id":null,"revision":2,"pending":[],"recent":recent});
+                peer.respond(request_id(&mut inbox).await?, Ok(response))
+                    .await?;
+                Ok::<_, TestError>(())
+            };
+            let (snapshot, served) = tokio::join!(client.list_pending(session), serve);
+            served?;
+            assert!(snapshot.is_err(), "accepted foreign or incomplete suffix");
+        }
+        Ok::<_, TestError>(())
+    })
+    .await?
+}
+
 fn probe(label: &'static str) -> Tool {
     counted_probe(label, Arc::default())
 }

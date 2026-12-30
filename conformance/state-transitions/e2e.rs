@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 mod guarded;
 #[path = "memory.rs"]
 mod memory;
+#[path = "messages.rs"]
+mod messages;
 #[path = "pressure.rs"]
 mod pressure;
 #[path = "../support/provider_process.rs"]

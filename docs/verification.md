@@ -33,6 +33,13 @@ with scripted HTTP. It checks the schema, exact bytes, malformed arguments,
 missing resources, UTF-8 and escaped-output limits. This compares the common
 contract, not filesystem visibility or another host's access control.
 
+[Message queue tests](../conformance/state-transitions/messages.rs) compare
+actual inputs at a gated local HTTP endpoint through real Server and Provider
+processes. They cover competing Clients, ordered batches, separate runs,
+target expiry, overflow, cancellation, failure and reconciliation. The
+admission fixture also inserts steering after a mutation lease, at the exact
+continuation limit and one byte over, with and without credential rotation.
+
 [Guarded admission tests](../conformance/protocol/admission.rs) exercise
 Agent Server step and frame boundaries with a deliberately missing Provider.
 [Process tests](../conformance/state-transitions/guarded.rs) check mixed

@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 mod guarded;
+mod messages;
 mod registry;
 use registry::{Authority, Registry};
 
@@ -33,6 +34,8 @@ const MAX_MODEL_STEPS: usize = 16;
 pub enum Output {
     /// A canonical event already committed by the session actor.
     Event(SessionEvent),
+    /// Live queue transition, independent of canonical session event replay.
+    Message(MessageReceipt),
     /// Authentication-only interaction routed to its initiating Client.
     Interaction {
         /// Presentation request; never part of canonical conversation history.
@@ -335,6 +338,7 @@ impl Server {
                     subscribers: HashMap::new(),
                     registry: Registry::new(self.0.executor.as_ref()),
                     messages: Vec::new(),
+                    queue: messages::Queue::default(),
                     active: None,
                     provider: self.0.provider.clone(),
                     secrets: self.0.secrets.clone(),
@@ -350,6 +354,9 @@ impl Server {
             method,
             "run.start"
                 | "run.cancel"
+                | "message.send"
+                | "message.list_pending"
+                | "message.cancel"
                 | "subscribe"
                 | "unsubscribe"
                 | "tools.register"
@@ -518,6 +525,7 @@ struct Session {
     registry: Registry,
     messages: Vec<ModelMessage>,
     active: Option<Active>,
+    queue: messages::Queue,
     provider: Arc<ModelProvider>,
     secrets: SecretStore,
     tx: mpsc::Sender<Command>,
@@ -629,43 +637,17 @@ impl Session {
                     Ok(json!({"executor_id": executor_id}))
                 }
             }
+            "message.send" | "message.list_pending" | "message.cancel" => {
+                self.message_command(method, params, snapshot)
+            }
             "run.start" => {
                 let request: RunStart = decode(params)?;
                 if self.active.is_some() {
                     return Err(error("run_busy", "session already has an active run"));
                 }
-                if request.message.is_empty() || request.message.len() > 64 * 1024 {
-                    return Err(error(
-                        "invalid_params",
-                        "message must contain 1..65536 bytes",
-                    ));
-                }
-                let config = snapshot
-                    .config
-                    .ok_or_else(|| error("not_configured", "apply resolved configuration first"))?;
-                let id = RunId::new();
-                self.messages.push(ModelMessage::User {
-                    text: request.message.clone(),
-                });
-                self.commit(EventKind::MessageAccepted {
-                    message: request.message,
-                });
-                self.commit(EventKind::RunStarted {
-                    run_id: id,
-                    config_revision: snapshot.revision,
-                });
-                let (tools, authorities) = self.registry.snapshot();
-                self.active = Some(Active {
-                    id,
-                    config,
-                    messages: self.messages.clone(),
-                    tools,
-                    authorities,
-                    pending_tools: VecDeque::new(),
-                    expected: None,
-                    steps: 0,
-                    cancel: self.shutdown.child_token(),
-                });
+                messages::validate(&request.message)?;
+                let config = snapshot.config.ok_or_else(messages::not_configured)?;
+                let id = self.begin_run(request.message, snapshot.revision, config);
                 self.start_model();
                 Ok(json!({"run_id":id}))
             }
@@ -679,10 +661,41 @@ impl Session {
                 self.commit(EventKind::RunCancelled {
                     run_id: request.run_id,
                 });
+                self.hold_pending();
                 Ok(Value::Null)
             }
             _ => Err(error("unknown_method", "unknown session operation")),
         }
+    }
+    fn begin_run(
+        &mut self,
+        message: String,
+        config_revision: u64,
+        config: ResolvedConfig,
+    ) -> RunId {
+        debug_assert!(self.active.is_none());
+        let id = RunId::new();
+        self.messages.push(ModelMessage::User {
+            text: message.clone(),
+        });
+        self.commit(EventKind::MessageAccepted { message });
+        self.commit(EventKind::RunStarted {
+            run_id: id,
+            config_revision,
+        });
+        let (tools, authorities) = self.registry.snapshot();
+        self.active = Some(Active {
+            id,
+            config,
+            messages: self.messages.clone(),
+            tools,
+            authorities,
+            pending_tools: VecDeque::new(),
+            expected: None,
+            steps: 0,
+            cancel: self.shutdown.child_token(),
+        });
+        id
     }
     fn start_model(&mut self) {
         let active = self
@@ -747,6 +760,7 @@ impl Session {
                 self.commit(EventKind::AssistantMessage { run_id, text });
                 self.commit(EventKind::RunCompleted { run_id });
                 self.active.take();
+                self.advance_queue();
             }
             Ok(ModelStep::AwaitHostTools {
                 text,
@@ -781,6 +795,7 @@ impl Session {
             .as_mut()
             .expect("tool dispatch requires active run");
         let Some(call) = active.pending_tools.pop_front() else {
+            self.steer();
             self.start_model();
             return;
         };
@@ -887,6 +902,7 @@ impl Session {
                 run_id: active.id,
                 error,
             });
+            self.hold_pending();
         }
     }
 }

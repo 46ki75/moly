@@ -21,7 +21,7 @@ sessions, replay, tool execution, or multi-client authority. It is incompatible 
 ownership remain exclusively with the Agent Server. Session Store integration,
 conversation persistence, and CLI save/resume are not implemented.
 
-Canonical Rust schemas: `crates/moly-protocol/src/lib.rs`, `model.rs`, and `auth.rs`. Rust source compatibility,
+Canonical Rust schemas: `crates/moly-protocol/src/lib.rs`, `messages.rs`, `model.rs`, and `auth.rs`. Rust source compatibility,
 wire compatibility, and future checkpoint compatibility are separate promises.
 There is no checkpoint format in the current implementation. JSONL is the initial codec, not the semantic
 boundary. A later codec must preserve operations, identities, errors, and ordering.
@@ -35,7 +35,7 @@ boundary. A later codec must preserve operations, identities, errors, and orderi
   invalid envelope, oversized payload, or unsupported envelope version triggers a
   best-effort uncorrelated `invalid_frame` error and closure. Flushing that error
   has a one-second deadline; an unwritable peer may only observe closure.
-- Unknown object fields are tolerated. Unknown methods receive correlated
+- Unknown object fields are tolerated unless explicitly restricted below. Unknown methods receive correlated
   `unknown_method` errors. Unknown envelope types are invalid. Clients ignore
   unknown event stream names, but fail closed on an invalid known event payload.
 - Exactly one bounded writer queue writes a connection's frames. RPC is duplex:
@@ -79,6 +79,9 @@ have equivalent authority. There is no daemon-specific code path.
 | `unsubscribe` | `session_id` | null |
 | `run.start` | `session_id`, `message` | `run_id` |
 | `run.cancel` | `session_id`, `run_id` | null |
+| `message.send` | `session_id`, `mode`, `message`, optional `expected_run_id` | message receipt |
+| `message.list_pending` | `session_id` | `revision`, `active_run_id`, `pending`, `recent` |
+| `message.cancel` | `session_id`, `message_id` | null |
 | `tools.register` | `session_id`, `tools` | `executor_id` |
 | `tools.register_guarded` (additive) | `session_id`, `tools` (guarded records) | `executor_id`, `guarded: true` |
 | `tool.execute` (reverse) | `session_id`, `lease`, `name`, `arguments` | matching `lease`, `output` |
@@ -367,6 +370,69 @@ A known pre-rename refusal such as lock contention during execution can
 return `edit_unavailable`. Once rename is attempted, a failure to establish
 success is a fatal `edit_uncertain` callback error, not a recoverable edit
 conflict. Inspect disk before repeating work. No wire version changes.
+
+## Steering and follow-ups
+
+These additive v3 commands use named parameter objects. Queue requests require
+unique JSON keys throughout (including escaped spellings); ambiguous frames
+are invalid. Send and cancel reject unknown parameters rather than ignoring
+a misspelled constraint. Older Servers return `unknown_method`; do not fall
+back to starting or canceling a run.
+
+- `message.send` accepts 1–65,536 UTF-8 bytes, like `run.start`. The session
+  mailbox orders competing sends, cancellations and completions. Either mode
+  without a target starts a run immediately if idle. Otherwise input queues.
+  `run.start` itself still rejects overlapping work with `run_busy`.
+- `mode: "steer"` takes priority. After **all** accepted foreground calls
+  have matching results, append at most one steer as a user turn before the
+  next model step of that run. No interruption or extra step. Check the actual
+  continuation with the same worst-case credential allowance as guarded
+  admission. If the head cannot fit, defer it without bypassing it, failing
+  the underlying continuation, or spending its reserved capacity.
+- Optional non-null `expected_run_id` is for steering only. Reject a nonactive
+  target with `stale_run`. A final answer ends the run; it does not create
+  another in-run model step. Any undelivered targeted input is now held with
+  outcome `target_ended`, never retargeted.
+- `mode: "follow_up"` always requests a separate run. On normal completion
+  the Server immediately starts the next eligible input: untargeted steering
+  first, then follow-ups, FIFO within each mode. Further steering can enter
+  the new run. Continuous steering can delay follow-ups. A new run uses the
+  configuration snapshot captured for that send, with current available tool
+  registrations at delivery. In-run steering retains the active run's config.
+- Run cancellation or failure **holds** all still-pending input. Held entries
+  never schedule, even after another run. Inspect with `message.list_pending`;
+  save the desired text, discard the old ID with `message.cancel`, and only
+  if intended submit a fresh send (new ID, explicitly choose any new target).
+  Discard and resend are not atomic. Canceling a pending or held message
+  never cancels a run. A delivered, unknown, or already discarded ID gives
+  `not_pending`. Cancellation never rolls back external effects.
+
+Pending input is in memory, outside history. Per session the combined limit
+is 16 entries and 131,072 UTF-8 bytes of text including held entries;
+`queue_full` rejects overflow without eviction. Immediate delivery needs no
+queue slot. Disconnecting the sender does not withdraw work. All attached
+peers with the session ID can inspect and discard pending text. Treat it as
+sensitive. There is no durable queue or retry deduplication.
+
+A send returns `{session_id, message_id, revision, state, run_id?}` with
+`state` either `queued` or `delivered`. Session subscribers receive each
+transition as a live `message.event` with the same receipt shape. Other
+states: `canceled` (explicit discard), `held`, `target_ended`. Only
+`delivered` and `target_ended` include `run_id`. Delivery means accepted
+into model input, **not** successful inference. It commits canonical
+`message_accepted` (also mid-run), and, for new runs, `run_started`, before
+the delivery receipt and next `model_call_started`. Accepted user messages
+survive subsequent cancellation or failure; partial assistant/tool context does not.
+
+Queue revisions start at zero and increment once per transition. Receipts
+may precede RPC replies. They neither consume canonical sequence numbers
+nor replay on subscribe. Subscribe first, then reconcile via
+`message.list_pending`: one atomic snapshot of queue revision, nullable
+active run ID, pending entries (`message_id`, `mode`, `message`, nullable
+`expected_run_id`, `held`; eligible in priority order then held), and the
+last 64 receipts oldest first. Ignore already reconciled revisions. A lost
+acknowledgment or truncated receipt window can leave an uncertain outcome;
+never blindly repeat a request.
 
 ## Canonical events and ordering
 

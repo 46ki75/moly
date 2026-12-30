@@ -128,6 +128,15 @@ impl Active {
                 output,
             });
         }
+        self.check_continuation(request, provider)
+    }
+
+    /// Admission and optional steering must use identical credential bounds.
+    pub(super) fn check_continuation(
+        &self,
+        request: ModelRequest,
+        provider: &ModelProvider,
+    ) -> Result<(), ProtocolError> {
         // A callback can rotate the selected credential via nested RPC. Holding
         // the slot here would deadlock. NUL costs six JSON bytes per input byte.
         let worst = self
