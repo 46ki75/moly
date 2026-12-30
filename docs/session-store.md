@@ -1,9 +1,44 @@
 # Append-only Session Store proposal
 
-Status: **design and disposable experiments**, [#62](https://github.com/46ki75/moly/issues/62).
-Moly does not yet save or resume live sessions. Nothing here adds an RPC,
-changes a default or authorizes recording user data. The requirements are
-[§19](REQUIREMENTS.md#19-persistence) and [§25](REQUIREMENTS.md#25-model-provider-and-session-store-extension-surfaces).
+Status: **approved product direction, proposed implementation**.
+Moly does not yet save or resume live sessions. The flags and operations
+below are design targets, not supported commands. See the
+[owner decisions](https://github.com/46ki75/moly/issues/62#issuecomment-8212652623)
+and requirements [§19](REQUIREMENTS.md#19-persistence) and
+[§25](REQUIREMENTS.md#25-model-provider-and-session-store-extension-surfaces).
+
+## Saving by default
+
+For a new Agent Server-backed conversation, resolve the effective policy
+before sending conversation content. Respect existing Server configuration
+and [trusted profile bindings](../README.md#named-profiles). Keep the
+prompt and local commands [lazy](REQUIREMENTS.md#32-cli-startup).
+Saving a new session does not select an old one for resumption.
+
+| User choice | Expected behavior |
+|---|---|
+| No storage preference | Automatically save to the bundled local filesystem Store. |
+| Explicit persistent backend | Save to that trusted binding and namespace only. |
+| Explicit ephemeral policy | Keep history volatile. An in-memory Store cannot claim durability. |
+| `--no-session` | Start a volatile conversation without reading or writing a Session Store for it. |
+| Direct mode | No Agent Server session or Store access. |
+
+`--no-session` opts out even with a persistent backend configured. It applies
+to each new conversation in that invocation, including after `/new`. It
+neither erases saved data nor disables Provider-side retention. It cannot
+turn an existing saved session into a volatile one. Reject incompatible
+requests, including resume with `--no-session` or a host policy that forbids
+opting out, before submitting content. If a required Store is unavailable,
+unsupported or rejected by the Server, report it. Never silently switch
+backends, start unsaved or persist against the user's choice.
+
+**JSONL is the local layout, not a requirement on other Stores.** Select
+backends through trusted Client configuration. For example,
+SQLite or PostgreSQL could store entries in rows and commit the new head
+in the same transaction. DynamoDB or a custom service could use conditional
+writes. Each must provide the same logical guarantees, including consistent
+reads and exclusive ownership. These are possible implementations, not
+bundled database adapters. Selecting a backend does not migrate data.
 
 ## What survives
 
@@ -72,11 +107,14 @@ of an RPC ID, claim, connection or tool call. Serialize decisions per session:
    Gaps are allowed. Check identities, parents, correlations and head against
    the resulting tree. Empty entry lists allow a selection-only change,
    including selecting the virtual root.
-4. Publish all entries and the selection together or none. Acknowledge only
-   after the promised synchronization. Track live and durable revisions
-   separately. A lost reply or write/sync failure after possible publication
-   is **uncertain**, not a rollback. Stop new work and reconcile under
-   ownership. A retry of a Store operation is never a retry of a tool.
+4. Publish all entries and the selection together or none. Persistent Stores
+   synchronize each commit before acknowledgment, using a file sync or
+   equivalent durable database commit. Acknowledged history must survive
+   a process crash under the Store's documented assumptions. Track live
+   and durable revisions separately. A lost reply or write/sync failure
+   after possible publication is **uncertain**, not a rollback. Stop new
+   work and reconcile under ownership. Retrying a Store operation never
+   means retrying a tool.
 
 ### First filesystem candidate
 
@@ -112,7 +150,8 @@ loss. Sync each commit before acknowledgment. Network filesystems, hostile
 directory replacement and external deletion are outside this failure model.
 
 Use owner-only directories and files outside tool-accessible workspaces.
-Opt-in includes consent to retain prompts, source code, tool data and
+Before saving, make the destination, retention policy and opt-out visible.
+Warn that local JSONL retains plaintext prompts, source code, tool data and
 opaque replay metadata, potentially including secrets embedded in content.
 Keep authentication material, leases and launch configuration out of the
 history schema and exports. Do not log payloads. Treat saved data as
@@ -129,9 +168,10 @@ implementations must share the contract, not a Rust ABI. Memory cannot
 promise durability or coordination beyond its instance. Only the Agent
 Server decides what constitutes a live session. Direct mode stays model-only.
 
-Proposed first protocol: role/version handshake, bounded correlated JSONL
-requests and responses over supervised standard I/O, and the following
-operations. These are design names, not supported methods.
+Proposed first protocol: role/version handshake and bounded, correlated
+JSONL requests and responses over supervised standard I/O. This wire
+encoding is independent of both the local journal and portable export.
+These are design names, not supported methods.
 
 | Group | Required behavior |
 |---|---|
@@ -199,8 +239,15 @@ while a write is outstanding; a late acknowledgment cannot restart work.
 - Restoration itself must not call a model, execute tools, revive leases,
   restart runs or reuse upstream state blindly. Preserve session identity;
   future work needs fresh authority and a compatible Provider binding.
-  Report missing tools, attachments and replay data explicitly. Block
-  continuation of unresolved effects pending explicit reconciliation.
+  Report missing tools, attachments and replay data explicitly.
+
+If a tool may have acted without a confirmed outcome, allow inspection
+but block further inference and dispatch. After inspecting the affected
+resource, the user must explicitly acknowledge the identified uncertainty.
+Record that decision separately; the original outcome remains unknown.
+Neither acknowledgment nor reopening retries the tool, restores permissions
+or rolls back files. Acknowledgment does not bypass the checks for a
+[valid continuation boundary](#which-heads-can-continue).
 
 ### Cancellation races
 
@@ -235,10 +282,10 @@ reinterpretation of v1. A checkpoint is separate again.
 
 ## Before enabling real persistence
 
-Decide storage consent, supported durability and recovery policy, history
-evolution and interrupted-run handling with the owner. Then specify schemas
-and error/size bounds, test a non-Rust peer and an in-memory implementation,
-and run the same ownership, conflict, recovery and restoration suite against
-the filesystem backend. Only then expose opt-in saved sessions through the
-Agent Server and CLI. The [current probes](../conformance/README.md#session-store-experiment)
+Specify the versioned contract, history evolution and error/size bounds.
+Exercise a non-Rust peer and in-memory reference Store, then test the
+filesystem implementation against the same logical cases plus process
+crash and durability tests. Verify the CLI default and opt-out together,
+including unsupported peers, unavailable bindings and no Store access
+for `--no-session`. The [current probes](../conformance/README.md#session-store-experiment)
 exercise a candidate, not a conforming backend.
