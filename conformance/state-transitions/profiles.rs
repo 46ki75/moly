@@ -265,6 +265,45 @@ async fn authenticated_bindings_cannot_publish_keyless_configuration() -> Result
     .await?
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn invalid_executable_override_never_falls_back_on_fresh_setup() -> Result<(), TestError> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (directory, endpoint, mut server, listener, observer) = fixture(false).await?;
+        let url = format!("http://{}/legacy", listener.local_addr()?);
+        for args in [&["--direct"][..], &["--connect", &endpoint]] {
+            let mut cli = Cli::spawn_with_args(
+                args,
+                directory.path(),
+                &[
+                    ("MOLY_MODEL_ENDPOINT", OsStr::new(&url)),
+                    ("MOLY_MODEL", OsStr::new("legacy")),
+                    (
+                        "MOLY_PROVIDER_EXECUTABLE",
+                        OsStr::from_bytes(b"private-canary-\xff"),
+                    ),
+                ],
+            )?;
+            cli.prompt().await?;
+            cli.send("first\n").await?;
+            tokio::select! {
+                biased;
+                _ = listener.accept() => return Err("legacy executable fallback".into()),
+                prompt = cli.prompt() => assert_eq!(prompt?, "moly> "),
+            }
+            let (_, error) = cli.finish().await?;
+            assert!(error.contains("invalid_config") && error.contains("Unicode"));
+            assert!(!error.contains("private-canary"));
+            assert_eq!(observer.config().await?.revision, 0);
+        }
+        observer.close();
+        server.stop().await?;
+        Ok::<_, TestError>(())
+    })
+    .await?
+}
+
 // APFS rejects creation of the invalid UTF-8 directory itself.
 #[cfg(target_os = "linux")]
 #[tokio::test]
