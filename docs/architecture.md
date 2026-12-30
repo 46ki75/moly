@@ -26,6 +26,16 @@ attempt correlation across branches. Inspection reports unfinished runs and
 unacknowledged dispatches independently of the selected path. Neither version
 implements runtime save/resume or direct-mode persistence.
 
+[Agent Server Core's projection](../crates/moly-server/src/core/reconstruction.rs)
+is compiled only for conformance until saved-session integration. It validates
+the entire v2 tree, requires a settled session and a between-run boundary or
+root, and derives a candidate from the selected path. Completed runs contribute
+all messages in order. Other closed runs contribute only accepted users,
+including delivered steering. The candidate keeps Provider metadata and
+separate historical assistant attribution; it is neither a ModelRequest nor
+proof of replay compatibility. It can exceed one MPP frame. No current
+authority, Provider binding, credentials or queue state are derived from it.
+
 The experimental [Moly Session Store Protocol (MSSP) v1](session-store-protocol.md)
 defines a separate boundary. `moly-protocol::store` checks individual payloads
 (up to 4 MiB excluding LF) and correlates replies, not transport, channel
