@@ -141,7 +141,18 @@ async fn invalid_launch_inputs_are_local_errors() -> Test {
         options.options = json!([]);
         let mut namespace = config(&peer, "unused");
         namespace.namespace = "not/valid".into();
-        for invalid in [relative, bad_env, options, namespace] {
+        let mut oversized = config(&peer, "unused");
+        // The decoded text fits, but each NUL expands to six JSON bytes.
+        oversized.options =
+            json!({"escaped": "\0".repeat(moly_protocol::store::MAX_FRAME_BYTES / 6)});
+        #[cfg(windows)]
+        for script in ["missing.cmd", "missing.bat"] {
+            let mut shell = config(&peer, "unused");
+            shell.command.executable = dir.path().join(script).to_string_lossy().into_owned();
+            shell.command.args.clear();
+            assert!(matches!(launch(shell).await, Err(Error::InvalidConfig)));
+        }
+        for invalid in [relative, bad_env, options, namespace, oversized] {
             assert!(matches!(launch(invalid).await, Err(Error::InvalidConfig)));
         }
         Ok(())
