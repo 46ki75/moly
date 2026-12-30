@@ -39,6 +39,29 @@ pub const MAX_FILES: usize = 16;
 /// Maximum UTF-8 byte length of one literal search query.
 pub const MAX_QUERY_BYTES: usize = 256;
 
+/// Whether one name passes the discovery and selected-file visibility filter
+/// on this host. This does not authorize a path or check filesystem metadata.
+pub fn visible_component(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.contains(['/', '\\', ':'])
+        || name.chars().any(char::is_control)
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    if name.ends_with(['.', ' ']) || name.contains('~') {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    !matches!(
+        lower.as_str(),
+        "target" | "node_modules" | "credentials" | "credentials.json" | "id_rsa" | "id_ed25519"
+    ) && ![".pem", ".key", ".p12", ".pfx"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
 /// Parse the single nonempty, NUL-free path of `read_file` or `list_directory`.
 /// This does not authorize a path, check visibility, or access a workspace.
 pub fn path_argument(arguments: &serde_json::Value) -> Option<&str> {

@@ -12,7 +12,9 @@ Contributors must read [CONTRIBUTING.md](../../CONTRIBUTING.md) before making ch
 The public surface is `Client`, `Events`, `Tool`, `GuardedTool`, `Preparation`,
 `ToolApproval`, `Interaction`, `Error`, the `protocol` schema re-export, and
 `MemoryWorkspace`, `MemorySnapshot` and `WorkspaceError` for optional
-[in-memory editing](#in-memory-editing). JSONL framing, correlation, IPC
+[in-memory editing](#in-memory-editing), plus `FileWorkspace` and
+`FileWorkspaceError` for [selected-file editing](#selected-file-editing).
+JSONL framing, correlation, IPC
 types and dispatch tasks stay private.
 
 The SDK never imports Agent Server code, launches processes, discovers configuration,
@@ -413,6 +415,51 @@ Cloning a workspace or registering it for another session shares its state.
 Make separate workspaces for isolation. An edit already dispatched may
 outlive cancellation. Inspect the snapshot before proposing further changes;
 neither cancellation nor a missing reply implies rollback.
+
+### Selected-file editing
+
+`FileWorkspace` is a separate, opt-in Executor for one existing file on
+Linux. It changes **real bytes on disk**. Run a dedicated Agent Server
+with `--tools none`. Trust all peers. Only select a file the model may
+read and modify: the relative path appears in both schemas, and even
+denied edits can reveal information through pre-review diagnostics.
+
+```no_run
+use moly_client::{Client, FileWorkspace, protocol::SessionId};
+
+# async fn install(client: &Client, session: SessionId) -> Result<(), Box<dyn std::error::Error>> {
+let file = FileWorkspace::open(&std::env::current_dir()?, "src/lib.rs").await?;
+client.register_guarded_tools(session, file.tools()).await?; // no prompt
+# Ok(())
+# }
+```
+
+Use `register_guarded_tools_with_approval` for the same local review as
+the in-memory editor. Only choose a trusted, stable local workspace where
+**every writer** takes an exclusive Linux `flock` on the parent directory
+around changes (or work alone with other writers stopped). Ordinary editors
+may not cooperate. A check followed by rename is not compare-and-swap:
+an uncooperative writer can lose changes. Otherwise keep edits in memory
+and apply a reviewed patch outside Moly.
+
+- Use an absolute symlink-free root and a visible relative path under it,
+  with the [discovery name restrictions](../../README.md#bounded-workspace-discovery).
+  No links or mount crossings below the root. Requires Linux `openat2`,
+  directory locking and sync, inode flag and extended attribute queries.
+  Unsupported platforms return `UnsupportedPlatform`; there is no fallback.
+- Select a regular, single-link, owner-writable UTF-8 file up to 64 KiB
+  without special mode bits, visible extended attributes (including ACLs)
+  or special inode flags. Use plain local files, not files with other
+  metadata that must survive replacement. Not a sandbox or secret detector.
+- The Executor stages a sibling, checks owner, group and ordinary mode,
+  syncs, rechecks the selection and snapshot, then renames, syncs the
+  directory and verifies the installed bytes. Inode and timestamps change.
+  A crash or cleanup failure can leave a sensitive `.moly-edit-*` sibling.
+  No backup or automatic rollback is provided.
+- A different inode at the same path requires deliberate reselection.
+  Clones share the selection. See [outcomes](../../docs/protocol.md#selected-file-editing).
+  Cancellation or a lost response can leave a write in flight. Stop other
+  writers and verify the actual file independently before any retry.
 
 ### Prepared invocations
 

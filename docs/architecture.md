@@ -266,6 +266,14 @@ stays local; the Server sees ordinary guarded outputs, bounded to 393,230
 bytes for reads and 256 for edits. Neither the Client's memory workspace
 nor the Server's bundled tools write files or run commands.
 
+The opt-in [physical Executor](../crates/moly-client/README.md#selected-file-editing)
+is also Client-owned. Both editors share pure exact replacement validation;
+only this Executor resolves a physical path. Linux-specific descriptor and
+metadata checks, directory locks, staging and independent readback run off
+the async runtime. The selected parent and file stay pinned across calls.
+No lock spans approval. A dispatched blocking operation may outlive its
+callback; even closing the Client is not rollback.
+
 Known local tool execution failures are typed in the executor and returned as
 sanitized `output.error` data with the original lease. Core commits the result,
 retains the Provider call ID, finishes the accepted tool batch, and resumes inference
