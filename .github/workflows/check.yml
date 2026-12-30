@@ -30,3 +30,8 @@ jobs:
       - run: rustup toolchain install --no-self-update
       - run: mise run setup
       - run: mise run check
+      - name: Check portable Client profiles
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check --locked -p moly-client --target wasm32-unknown-unknown --lib --test profiles

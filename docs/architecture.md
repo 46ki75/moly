@@ -48,6 +48,12 @@ connection management, Provider implementation, or transport dependencies.
 Bundled Providers depend only on protocol among project crates; upstream HTTP/OAuth
 belongs in those executables, not either SDK or the Agent Server.
 
+The [portable profile catalog](../crates/moly-client/README.md#profile-catalog)
+belongs to the Agent Client SDK. It accepts explicit data, never discovers
+configuration and does not change the wire protocol. The SDK library's WASM
+build excludes IPC, native Executors and the UUID-based protocol facade. It is
+not a browser Agent Server connection or a WASM agent loop.
+
 ```text
 crates/
 ├── moly/src/

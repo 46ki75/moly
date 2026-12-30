@@ -50,7 +50,7 @@ mise run --silent check
 ```
 
 Rerun a failed task without `--silent` for full diagnostics. `check` is the same
-quality gate used by CI: formatting, Clippy, nextest, and library doctests, with
+native quality gate used by CI: formatting, Clippy, nextest, and library doctests, with
 locked dependencies. The test task first builds all four executables. Agent Server-path
 fixtures launch `moly-server`, which owns its Providers; direct CLI/MPP SDK fixtures
 host independent Provider processes without an Agent Server. Tests never import
@@ -58,6 +58,12 @@ executable internals across roles. Python 3 is required for cross-language Provi
 conformance (no external Python packages). For direct test invocations, build Agent Server
 and Provider first, or set test-only `MOLY_TEST_SERVER_BIN` and
 `MOLY_TEST_PROVIDER_BIN` overrides (see [conformance](conformance/README.md)).
+
+Linux CI additionally checks the portable Client library and profile tests
+with `rustup target add wasm32-unknown-unknown` followed by
+`cargo check --locked -p moly-client --target wasm32-unknown-unknown --lib --test profiles`.
+This is a compile check, not browser execution. Native development does not
+require the WebAssembly target.
 
 Formatting covers the entire active Rust workspace; review unrelated local edits
 before formatting. Archives are excluded. Markdown, YAML,
