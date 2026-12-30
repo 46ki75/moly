@@ -135,6 +135,39 @@ Client lifetimes, and separately supply Store credentials. Pending commands
 do not survive loss of the Agent Server process. These checks cannot prove
 Store honesty, detect silent remote lease loss or validate user consent.
 
+### Saved turn cancellation conformance
+
+A [private mailbox](../crates/moly-server/src/core/recording/owned/mailbox.rs)
+exercises the [saved cancellation rules](session-store.md#cancellation-races)
+for a start and one synthetic final model response. It requires an owned,
+settled tree at a boundary. Its activation is an in-process identity, not
+a public address. It retains up to 1,024 nonzero submission IDs per live
+connection and activation, including early cancellations and rejected
+starts. A new scope is needed at exhaustion. Retire the scope on disconnect
+without cancelling the turn. The submission, live run, durable start entry
+and Store operation have separate identities.
+
+The mailbox owns one writer, either idle or in one worker. The join handle
+ties a completion to the pending step; no second turn can replace it.
+Poll the completion or idle loss alongside requests. Dropping the wait
+does not drop the exchange. Arm idle monitoring before handing the input
+receipt back to the mailbox and check again before signaling work. This
+can detect **observed** loss, not prove that a pipe or remote lease is
+still live. A checked final proposal belongs to the exact
+installed view. If cancellation wins before the mailbox accepts it, discard
+the proposal. Otherwise record it and then the completed end. A rejected
+candidate instead leads to a failed end. An uncertain write stops the
+mailbox; take the writer for explicit reconciliation, never resume the
+old run automatically.
+
+This is test-only, not the live v3 session actor. It neither starts work
+nor handles tool steps, steering, queue delivery or Client notifications.
+The host must retain the mailbox through settlement. Synchronous validation
+and Store I/O use a blocking worker per outstanding step in these tests;
+a runtime host must budget workers **and** pipe capacity, handle shutdown
+and limit concurrent bindings. A worker failure stops progress and may
+lose in-memory evidence; it is not proof of nonpublication.
+
 ## Dependency boundaries
 
 | Crate | Responsibility | Surface / stability | Allowed project dependencies |

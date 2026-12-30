@@ -22,6 +22,9 @@ use serde_json::json;
 use std::{env, fs::Permissions, os::unix::fs::PermissionsExt};
 use tempfile::TempDir;
 
+#[path = "mailbox_linux.rs"]
+mod mailbox;
+
 type Test = Result<(), Failure>;
 
 struct Fixture {

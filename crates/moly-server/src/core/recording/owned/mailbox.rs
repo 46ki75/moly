@@ -1,0 +1,486 @@
+//! Receipt-gated mailbox transitions for a single model step. No Client
+//! transport, real activation, queue advancement or execution authority.
+use super::{Failure, Proposal, Refusal, Writer};
+use crate::core::{Connection, messages};
+use moly_protocol::{
+    ConnectionId, RunId,
+    history::{
+        Attribution, EntryId, ProviderData,
+        v2::{Disposition, EntryData, HistoryEntry, HistoryRecord},
+    },
+    model::ProviderMetadata,
+};
+use std::{
+    collections::HashMap,
+    num::NonZeroU64,
+    sync::Arc,
+    task::{Context, Waker},
+};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+#[path = "../../../../../../conformance/session-store/mailbox.rs"]
+pub(super) mod tests;
+
+pub(super) const MAX_SUBMISSIONS: usize = 1024;
+
+// An in-process address for exactly this session incarnation, not a claim.
+#[derive(Clone)]
+pub(in crate::core) struct Activation(Arc<()>);
+
+#[derive(Clone, Copy)]
+pub(in crate::core) struct Submission<'a> {
+    pub(in crate::core) activation: &'a Activation,
+    pub(in crate::core) connection: &'a Connection,
+    pub(in crate::core) id: NonZeroU64,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(in crate::core) enum Reject {
+    #[error("stale saved-session target")]
+    Stale,
+    #[error("submission limit reached")]
+    Limit,
+    #[error("terminal decision already made")]
+    TooLate,
+    #[error("submission already used")]
+    Reused,
+    #[error("submission cancelled before reservation")]
+    Preempted,
+    #[error("saved session busy")]
+    Busy,
+    #[error("invalid input")]
+    Invalid,
+    #[error("saved session unavailable")]
+    Fenced,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::core) enum Cancellation {
+    Preempted,
+    Stopping,
+}
+
+// Internal observations, not wire events. Only Ended may publish an
+// answer, promote context or allow another turn. Work is revocable.
+pub(in crate::core) enum Progress {
+    Accepted {
+        run: RunId,
+        work: Option<CancellationToken>,
+    },
+    Frozen,
+    Closing,
+    InvalidAnswer,
+    Ended {
+        run: RunId,
+        disposition: Disposition,
+        answer: Option<String>,
+    },
+}
+
+enum Used {
+    Preempted,
+    Submitted,
+}
+
+struct Turn {
+    owner: (ConnectionId, NonZeroU64),
+    run: RunId,
+    start: EntryId,
+    work: CancellationToken,
+    cancelled: Option<u64>,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.work.cancel();
+    }
+}
+
+enum Step {
+    Start,
+    Check(u64),
+    Answer(u64),
+    End(Disposition),
+}
+
+enum Outcome {
+    Recorded,
+    Checked(Proposal),
+}
+
+// A task owns the *only* writer. Its join handle is the one outstanding
+// completion slot; neither a Client nor a run owns or aborts it.
+type Job = JoinHandle<(Box<Writer>, Result<Outcome, Failure>)>;
+enum Lane {
+    Ready(Box<Writer>),
+    Pending(Step, Job),
+    Stopped(Option<Box<Writer>>),
+}
+
+pub(in crate::core) struct Mailbox {
+    activation: Activation,
+    seen: HashMap<ConnectionId, HashMap<NonZeroU64, Used>>,
+    turn: Option<Turn>,
+    lane: Lane,
+    // Conformance observer for readiness during the input handoff.
+    // Waking alone is never treated as evidence of loss.
+    handoff: Waker,
+}
+
+// Failed activation must not drop a claim, inspection or uncertain command.
+#[derive(thiserror::Error)]
+#[error("{reason}")]
+pub(in crate::core) struct Unavailable {
+    reason: Failure,
+    pub(in crate::core) writer: Box<Writer>,
+}
+
+impl std::fmt::Debug for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.reason, f)
+    }
+}
+
+// Poll exactly once, both to arm the reader and to check for observed
+// loss on receipt consumption. The join can spend the last cooperative
+// tick: even a select! with a ready branch could yield and lose the writer.
+// Pending is not proof of health. Keep monitoring while work is active.
+fn probe(writer: &mut Writer, waker: &Waker) {
+    let loss = std::pin::pin!(tokio::task::unconstrained(writer.wait_for_loss()));
+    let _ = loss.poll(&mut Context::from_waker(waker));
+}
+
+impl Mailbox {
+    // Only for a newly reconciled, idle writer. Never use stored messages
+    // as submissions or continue an open run from history.
+    pub(in crate::core) fn new(writer: Writer) -> Result<Self, Unavailable> {
+        let reason = if writer.is_fenced() {
+            Some(Failure::Fenced)
+        } else {
+            match writer.view.recording.history.inspect() {
+                Ok(v) if v.at_boundary && v.open_run.is_none() && v.unacknowledged.is_none() => {
+                    None
+                }
+                Ok(_) => Some(Failure::Refused(Refusal::Invalid)),
+                Err(_) => Some(Failure::Inconsistent),
+            }
+        };
+        if let Some(reason) = reason {
+            return Err(Unavailable {
+                reason,
+                writer: Box::new(writer),
+            });
+        }
+        Ok(Self {
+            activation: Activation(Arc::default()),
+            seen: HashMap::new(),
+            turn: None,
+            lane: Lane::Ready(Box::new(writer)),
+            handoff: Waker::noop().clone(),
+        })
+    }
+
+    pub(in crate::core) fn activation(&self) -> Activation {
+        self.activation.clone()
+    }
+
+    pub(in crate::core) fn disconnect(&mut self, connection: &Connection) {
+        if connection.closed.is_cancelled() {
+            self.seen.remove(&connection.id());
+        }
+    }
+
+    fn scope(&mut self, target: Submission<'_>) -> Result<&mut HashMap<NonZeroU64, Used>, Reject> {
+        if matches!(self.lane, Lane::Stopped(_)) {
+            return Err(Reject::Fenced);
+        }
+        if !Arc::ptr_eq(&self.activation.0, &target.activation.0)
+            || target.connection.closed.is_cancelled()
+        {
+            return Err(Reject::Stale);
+        }
+        let ids = self.seen.entry(target.connection.id()).or_default();
+        if ids.len() == MAX_SUBMISSIONS && !ids.contains_key(&target.id) {
+            return Err(Reject::Limit);
+        }
+        Ok(ids)
+    }
+
+    // Success reserves the input, not acceptance. Even a local rejection
+    // consumes its identity so a delayed duplicate cannot start later.
+    pub(in crate::core) fn start(
+        &mut self,
+        target: Submission<'_>,
+        text: String,
+        time: u64,
+    ) -> Result<(), Reject> {
+        let ids = self.scope(target)?;
+        match ids.get(&target.id) {
+            Some(Used::Preempted) => return Err(Reject::Preempted),
+            Some(Used::Submitted) => return Err(Reject::Reused),
+            None => ids.insert(target.id, Used::Submitted),
+        };
+        if self.turn.is_some() {
+            return Err(Reject::Busy);
+        }
+        messages::validate(&text).map_err(|_| Reject::Invalid)?;
+        let start = EntryId::new();
+        self.turn = Some(Turn {
+            owner: (target.connection.id(), target.id),
+            run: RunId::new(),
+            start,
+            work: CancellationToken::new(),
+            cancelled: None,
+        });
+        self.record(Step::Start, start, EntryData::Start { text }, time);
+        Ok(())
+    }
+
+    pub(in crate::core) fn cancel(
+        &mut self,
+        target: Submission<'_>,
+        time: u64,
+    ) -> Result<Cancellation, Reject> {
+        let ids = self.scope(target)?;
+        if !matches!(ids.get(&target.id), Some(Used::Submitted)) {
+            ids.insert(target.id, Used::Preempted);
+            return Ok(Cancellation::Preempted);
+        }
+        let Some(turn) = self.turn.as_mut() else {
+            return Err(Reject::TooLate);
+        };
+        if turn.owner != (target.connection.id(), target.id)
+            || turn.cancelled.is_some()
+            || matches!(self.lane, Lane::Pending(Step::Answer(_) | Step::End(_), _))
+        {
+            return Err(Reject::TooLate);
+        }
+        turn.cancelled = Some(time);
+        turn.work.cancel();
+        if matches!(self.lane, Lane::Ready(_)) {
+            self.end(Disposition::Cancelled, time);
+        }
+        Ok(Cancellation::Stopping)
+    }
+
+    // A trusted host supplies an MPP-decoded (frame/depth bounded)
+    // final model result and its provenance.
+    // Submission for validation is NOT the completion decision.
+    pub(in crate::core) fn answer(
+        &mut self,
+        run: RunId,
+        text: String,
+        metadata: Option<ProviderMetadata>,
+        attribution: Attribution,
+        time: u64,
+    ) -> Result<(), Reject> {
+        if matches!(self.lane, Lane::Stopped(_)) {
+            return Err(Reject::Fenced);
+        }
+        if !matches!(self.lane, Lane::Ready(_)) || !self.turn.as_ref().is_some_and(|t| t.run == run)
+        {
+            return Err(Reject::Stale);
+        }
+        let data = EntryData::Assistant {
+            text: Some(text),
+            tool_calls: Vec::new(),
+            metadata: metadata.map(|m| ProviderData {
+                format: m.format,
+                value: m.value,
+            }),
+            attribution: Some(attribution),
+        };
+        self.record(Step::Check(time), EntryId::new(), data, time);
+        Ok(())
+    }
+
+    fn launch<F, Fut>(&mut self, step: Step, job: F)
+    where
+        F: FnOnce(Box<Writer>) -> Fut + Send + 'static,
+        Fut: Future<Output = (Box<Writer>, Result<Outcome, Failure>)>,
+    {
+        let Lane::Ready(writer) = std::mem::replace(&mut self.lane, Lane::Stopped(None)) else {
+            unreachable!("mailbox serializes writes")
+        };
+        // Conformance: one isolated worker, including synchronous tree
+        // validation. A live host must budget workers and pipe capacity.
+        let runtime = tokio::runtime::Handle::current();
+        self.lane = Lane::Pending(
+            step,
+            tokio::task::spawn_blocking(move || runtime.block_on(job(writer))),
+        );
+    }
+
+    fn record(&mut self, step: Step, id: EntryId, data: EntryData, time: u64) {
+        let preview = matches!(step, Step::Check(_));
+        let handoff = matches!(step, Step::Start).then(|| self.handoff.clone());
+        self.launch(step, move |mut writer| async move {
+            let result = async {
+                let base = &writer.view.grant.summary;
+                let sequence = base
+                    .revision
+                    .0
+                    .checked_add(1)
+                    .ok_or(Failure::Refused(Refusal::Capacity))?;
+                let entry = HistoryRecord::Entry(HistoryEntry {
+                    id,
+                    parent_id: base.head,
+                    sequence,
+                    timestamp_ms: time,
+                    data,
+                });
+                let raw = serde_json::to_string(&entry).map_err(|_| Failure::Inconsistent)?;
+                let command = writer.proposal(Some(id), vec![raw])?;
+                if preview {
+                    return Ok(Outcome::Checked(command));
+                }
+                writer.publish(command).await?;
+                if let Some(waker) = handoff {
+                    // A cold Windows pipe read can require a blocking
+                    // task. Arm it before the receipt sits in the slot.
+                    probe(&mut writer, &waker);
+                    writer
+                        .view
+                        .recording
+                        .check_model()
+                        .map_err(|_| Failure::Inconsistent)?;
+                }
+                Ok(Outcome::Recorded)
+            }
+            .await;
+            (writer, result)
+        });
+    }
+
+    fn end(&mut self, disposition: Disposition, time: u64) {
+        let turn = self.turn.as_ref().expect("terminal run");
+        turn.work.cancel();
+        let data = EntryData::End {
+            run_id: turn.start,
+            disposition,
+        };
+        self.record(Step::End(disposition), EntryId::new(), data, time);
+    }
+
+    fn stop(&mut self, error: Failure) -> Failure {
+        self.turn = None;
+        if let Lane::Ready(writer) = std::mem::replace(&mut self.lane, Lane::Stopped(None)) {
+            self.lane = Lane::Stopped(Some(writer));
+        }
+        error
+    }
+
+    // Poll alongside mailbox requests. Dropping this wait never drops
+    // an outstanding exchange. After consuming the join result, install
+    // its transition without yielding the mailbox.
+    pub(in crate::core) async fn next(&mut self) -> Result<Progress, Failure> {
+        let result = match &mut self.lane {
+            Lane::Pending(_, job) => job.await,
+            Lane::Ready(writer) => {
+                let error = writer.wait_for_loss().await;
+                return Err(self.stop(error));
+            }
+            Lane::Stopped(_) => return Err(Failure::Fenced),
+        };
+        let Ok((mut writer, result)) = result else {
+            return Err(self.stop(Failure::WorkerLost));
+        };
+        // A confirmed input cannot be erased, but an already-observable
+        // channel loss while its receipt was queued must not start work.
+        if matches!(self.lane, Lane::Pending(Step::Start, _)) && result.is_ok() {
+            probe(&mut writer, Waker::noop());
+        }
+        let Lane::Pending(step, _) = std::mem::replace(&mut self.lane, Lane::Ready(writer)) else {
+            unreachable!()
+        };
+        self.advance(step, result)
+    }
+
+    fn advance(
+        &mut self,
+        step: Step,
+        result: Result<Outcome, Failure>,
+    ) -> Result<Progress, Failure> {
+        let turn = self.turn.as_ref().expect("pending run");
+        let run = turn.run;
+        match (step, result) {
+            (Step::Start, Err(error @ Failure::Refused(_))) => {
+                self.turn = None;
+                Err(error)
+            }
+            (Step::Start, Ok(Outcome::Recorded)) => {
+                let work = if matches!(&self.lane, Lane::Ready(writer) if writer.is_fenced()) {
+                    self.stop(Failure::Fenced);
+                    None
+                } else if let Some(time) = turn.cancelled {
+                    self.end(Disposition::Cancelled, time);
+                    None
+                } else {
+                    Some(turn.work.child_token())
+                };
+                Ok(Progress::Accepted { run, work })
+            }
+            (Step::Check(_), Ok(Outcome::Checked(_)) | Err(Failure::Refused(_)))
+                if turn.cancelled.is_some() =>
+            {
+                self.end(Disposition::Cancelled, turn.cancelled.expect("cancelled"));
+                Ok(Progress::Closing)
+            }
+            (Step::Check(time), Ok(Outcome::Checked(command))) => {
+                // The mailbox accepts the checked answer here. No later
+                // cancellation can win, even before its first write.
+                turn.work.cancel();
+                self.launch(Step::Answer(time), move |mut writer| async move {
+                    let result = writer.publish(command).await.map(|()| Outcome::Recorded);
+                    (writer, result)
+                });
+                Ok(Progress::Frozen)
+            }
+            (Step::Check(time), Err(Failure::Refused(_))) => {
+                self.end(Disposition::Failed, time);
+                Ok(Progress::InvalidAnswer)
+            }
+            (Step::Answer(time), Ok(Outcome::Recorded)) => {
+                self.end(Disposition::Completed, time);
+                Ok(Progress::Closing)
+            }
+            (Step::End(disposition), Ok(Outcome::Recorded)) => {
+                self.turn = None;
+                let answer = if disposition == Disposition::Completed {
+                    let Lane::Ready(writer) = &self.lane else {
+                        unreachable!()
+                    };
+                    let entries = &writer.view.recording.history.entries;
+                    match entries.iter().rev().nth(1).map(|entry| &entry.data) {
+                        Some(EntryData::Assistant {
+                            text: Some(text), ..
+                        }) => Some(text.clone()),
+                        _ => return Err(self.stop(Failure::Inconsistent)),
+                    }
+                } else {
+                    None
+                };
+                Ok(Progress::Ended {
+                    run,
+                    disposition,
+                    answer,
+                })
+            }
+            (_, Err(error)) => Err(self.stop(error)),
+            _ => Err(self.stop(Failure::Inconsistent)),
+        }
+    }
+
+    // Retire this incarnation. A fenced writer must be reconciled
+    // explicitly, never made runnable by a late or recovered receipt.
+    pub(in crate::core) fn take_writer(&mut self) -> Result<Box<Writer>, Reject> {
+        if self.turn.is_some() {
+            return Err(Reject::Busy);
+        }
+        match std::mem::replace(&mut self.lane, Lane::Stopped(None)) {
+            Lane::Ready(w) | Lane::Stopped(Some(w)) => Ok(w),
+            _ => Err(Reject::Fenced),
+        }
+    }
+}

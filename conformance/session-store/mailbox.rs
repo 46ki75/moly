@@ -1,0 +1,386 @@
+//! Saved-turn receipt ordering against a scripted Store, not crash durability.
+use super::super::{Failure, Reconciled, Writer, peer::child};
+use super::{Cancellation, Lane, Mailbox, Progress, Reject, Step, Submission};
+use crate::core::Connection;
+use moly_protocol::{
+    RunId, SessionId,
+    history::{Attribution, v2::Disposition},
+    store::{Code, Command, Durability},
+};
+use moly_store_client::{Config, Error};
+use serde_json::json;
+use std::{num::NonZeroU64, time::Duration};
+use tokio::{net::TcpListener, time::timeout};
+
+type Test<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+const LIMIT: Duration = Duration::from_secs(15);
+
+async fn open(scenario: &str, argument: String) -> Test<Mailbox> {
+    let session = SessionId::new();
+    let mut command = child::fixture("mailbox.py").await?;
+    command
+        .args
+        .extend([session.to_string(), scenario.into(), argument]);
+    let binding = Config {
+        command,
+        namespace: "fixture".into(),
+        options: json!({}),
+        durability: Durability::ProcessCrash,
+    };
+    Ok(Mailbox::new(Writer::open(binding, None, session).await?)?)
+}
+
+async fn gated(scenario: &str) -> Test<(Mailbox, TcpListener)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mailbox = open(scenario, listener.local_addr()?.port().to_string()).await?;
+    Ok((mailbox, listener))
+}
+
+async fn next(mailbox: &mut Mailbox) -> Test<Progress> {
+    Ok(timeout(LIMIT, mailbox.next()).await??)
+}
+
+// Poll again after dropping the owner's first wait. No timer races the receipt:
+// the peer has checked the whole commit and cannot reply until we drop the gate.
+async fn still_waiting(mailbox: &mut Mailbox) {
+    assert!(matches!(mailbox.take_writer(), Err(Reject::Busy)));
+    tokio::select! {
+        biased;
+        _ = mailbox.next() => panic!("progress before receipt"),
+        () = std::future::ready(()) => {}
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_reserved_start_publishes_input_but_never_authorizes_work() -> Test {
+    let (mut mailbox, listener) = gated("cancel").await?;
+    let (conn, _rx) = Connection::new();
+    let turn = Submission {
+        activation: &mailbox.activation(),
+        connection: &conn,
+        id: NonZeroU64::MIN,
+    };
+    mailbox.start(turn, "fixture".into(), 10)?;
+    let start = timeout(LIMIT, child::cancel(mailbox.next(), &listener)).await??;
+    assert_eq!(mailbox.cancel(turn, 20)?, Cancellation::Stopping);
+    conn.close();
+    mailbox.disconnect(&conn);
+    assert_eq!(mailbox.cancel(turn, 21), Err(Reject::Stale));
+    still_waiting(&mut mailbox).await;
+    drop(start);
+    let Progress::Accepted { run, work: None } = next(&mut mailbox).await? else {
+        return Err("expected accepted input without work".into());
+    };
+    let end = timeout(LIMIT, child::cancel(mailbox.next(), &listener)).await??;
+    still_waiting(&mut mailbox).await;
+    drop(end);
+    assert!(matches!(next(&mut mailbox).await?, Progress::Ended {
+        run: ended, disposition: Disposition::Cancelled, answer: None,
+    } if ended == run));
+    mailbox.take_writer()?.release().await?;
+    Ok(())
+}
+
+fn answer(mailbox: &mut Mailbox, run: RunId) -> Result<(), Reject> {
+    let attribution = Attribution {
+        provider: "mock".into(),
+        binding: "fixture".into(),
+        model: "synthetic".into(),
+    };
+    mailbox.answer(run, "result".into(), None, attribution, 30)
+}
+
+async fn freeze(mailbox: &mut Mailbox) -> Test<RunId> {
+    let Progress::Accepted {
+        run,
+        work: Some(work),
+    } = next(mailbox).await?
+    else {
+        return Err("expected accepted input with work".into());
+    };
+    assert!(!work.is_cancelled());
+    answer(mailbox, run)?;
+    assert!(matches!(next(mailbox).await?, Progress::Frozen));
+    assert!(work.is_cancelled());
+    Ok(run)
+}
+
+#[tokio::test]
+async fn cancellation_loses_at_freeze_but_only_the_end_receipt_reveals_the_answer() -> Test {
+    let (mut mailbox, listener) = gated("complete").await?;
+    let (conn, _rx) = Connection::new();
+    let turn = Submission {
+        activation: &mailbox.activation(),
+        connection: &conn,
+        id: NonZeroU64::MIN,
+    };
+    mailbox.start(turn, "fixture".into(), 10)?;
+    let run = freeze(&mut mailbox).await?;
+    let candidate = timeout(LIMIT, child::cancel(mailbox.next(), &listener)).await??;
+    assert_eq!(mailbox.cancel(turn, 40), Err(Reject::TooLate));
+    still_waiting(&mut mailbox).await;
+    drop(candidate);
+    assert!(matches!(next(&mut mailbox).await?, Progress::Closing));
+    let end = timeout(LIMIT, child::cancel(mailbox.next(), &listener)).await??;
+    assert_eq!(mailbox.cancel(turn, 50), Err(Reject::TooLate));
+    let fresh = Submission {
+        id: NonZeroU64::new(2).expect("id"),
+        ..turn
+    };
+    assert_eq!(mailbox.start(fresh, "next".into(), 60), Err(Reject::Busy));
+    still_waiting(&mut mailbox).await;
+    drop(end);
+    assert!(matches!(next(&mut mailbox).await?, Progress::Ended {
+        run: ended, disposition: Disposition::Completed, answer: Some(text),
+    } if ended == run && text == "result"));
+    mailbox.take_writer()?.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_store_loss_revokes_work_and_rejects_a_late_completion() -> Test {
+    let (mut mailbox, listener) = gated("idle_loss").await?;
+    let (conn, _rx) = Connection::new();
+    let turn = Submission {
+        activation: &mailbox.activation(),
+        connection: &conn,
+        id: NonZeroU64::MIN,
+    };
+    mailbox.start(turn, "fixture".into(), 10)?;
+    let Progress::Accepted {
+        run,
+        work: Some(work),
+    } = next(&mut mailbox).await?
+    else {
+        return Err("no model signal".into());
+    };
+    let peer = timeout(LIMIT, child::ready(&listener)).await??;
+    assert!(!work.is_cancelled());
+    drop(peer);
+    assert!(matches!(
+        timeout(LIMIT, mailbox.next()).await?,
+        Err(Failure::Store(Error::Unavailable))
+    ));
+    assert!(work.is_cancelled());
+    assert_eq!(answer(&mut mailbox, run), Err(Reject::Fenced));
+    let writer = mailbox.take_writer()?;
+    assert!(writer.is_fenced() && writer.pending.is_none());
+    assert_eq!(writer.view.entries.len(), 1);
+    Ok(())
+}
+
+// Observe completion without polling the join or advancing the mailbox.
+#[cfg(target_os = "linux")]
+pub(in crate::core::recording::owned) async fn queued(mailbox: &Mailbox) -> Test {
+    let Lane::Pending(_, job) = &mailbox.lane else {
+        return Err("no pending decision".into());
+    };
+    timeout(LIMIT, async {
+        while !job.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+pub(in crate::core::recording::owned) async fn accept_without_work_on_last_tick(
+    mut mailbox: Mailbox,
+) -> Test<Mailbox> {
+    use std::{future::poll_fn, pin::pin, task::ready};
+    use tokio::task::coop::{has_budget_remaining, poll_proceed};
+
+    timeout(
+        LIMIT,
+        tokio::spawn(async move {
+            let accepted = poll_fn(|cx| {
+                // Leave exactly one tick for the join. Drop the wait on
+                // Pending, just as if another mailbox command won select!.
+                loop {
+                    let tick = ready!(poll_proceed(cx));
+                    if !has_budget_remaining() {
+                        break;
+                    }
+                    tick.made_progress();
+                }
+                pin!(mailbox.next()).poll(cx)
+            })
+            .await?;
+            assert!(matches!(accepted, Progress::Accepted { work: None, .. }));
+            Ok(mailbox)
+        }),
+    )
+    .await??
+}
+
+#[tokio::test]
+async fn ownership_loss_while_a_receipt_is_queued_preserves_input_without_work() -> Test {
+    use std::{
+        pin::Pin,
+        sync::Arc,
+        task::{Context, Wake, Waker},
+    };
+    use tokio::sync::Notify;
+
+    struct Signal(Notify);
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+    let (mut mailbox, listener) = gated("stdout_loss").await?;
+    let (conn, _rx) = Connection::new();
+    let turn = Submission {
+        activation: &mailbox.activation(),
+        connection: &conn,
+        id: NonZeroU64::MIN,
+    };
+    // Observe the actual worker arming its idle monitor. Never poll
+    // the Store ourselves: that would mask a cold Windows pipe read.
+    let loss = Arc::new(Signal(Notify::new()));
+    mailbox.handoff = Waker::from(loss.clone());
+    mailbox.start(turn, "fixture".into(), 10)?;
+    let before_receipt = timeout(LIMIT, child::ready(&listener)).await??;
+    let Lane::Pending(_, job) = &mut mailbox.lane else {
+        return Err("no worker".into());
+    };
+    let done = Arc::new(Signal(Notify::new()));
+    let waker = Waker::from(done.clone());
+    assert!(
+        Pin::new(&mut *job)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    drop(before_receipt);
+    timeout(LIMIT, done.0.notified()).await?;
+    assert!(job.is_finished());
+
+    // Close stdout with the confirmed input still queued. Keep the child
+    // alive so process exit cannot mask a missing pipe-loss check.
+    drop(timeout(LIMIT, child::ready(&listener)).await??);
+    let _after_close = timeout(LIMIT, child::ready(&listener)).await??;
+    timeout(LIMIT, loss.0.notified()).await?;
+    let mut mailbox = accept_without_work_on_last_tick(mailbox).await?;
+    assert_eq!(mailbox.cancel(turn, 50), Err(Reject::Fenced));
+    let writer = mailbox.take_writer()?;
+    assert!(writer.is_fenced() && writer.pending.is_none());
+    assert_eq!(writer.view.entries.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lost_worker_cannot_leave_a_live_run_or_authorize_replacement_work() -> Test {
+    let (mut mailbox, _listener) = gated("complete").await?;
+    let (conn, _rx) = Connection::new();
+    let turn = Submission {
+        activation: &mailbox.activation(),
+        connection: &conn,
+        id: NonZeroU64::MIN,
+    };
+    mailbox.start(turn, "fixture".into(), 10)?;
+    let Progress::Accepted {
+        run,
+        work: Some(work),
+    } = next(&mut mailbox).await?
+    else {
+        return Err("expected work".into());
+    };
+    mailbox.launch(Step::Check(30), |_| async {
+        panic!("synthetic worker failure")
+    });
+    assert!(matches!(
+        timeout(LIMIT, mailbox.next()).await?,
+        Err(Failure::WorkerLost)
+    ));
+    assert!(work.is_cancelled());
+    assert_eq!(answer(&mut mailbox, run), Err(Reject::Fenced));
+    assert!(matches!(mailbox.take_writer(), Err(Reject::Fenced)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_replies_fence_the_exact_write_until_explicit_reconciliation() -> Test {
+    let dir = tempfile::tempdir()?;
+    use Reconciled::{NotPublished, Published};
+    for (scenario, confirmed, outcome) in [
+        ("lose_start", 0, Published),
+        ("refuse_start", 0, NotPublished),
+        ("lose_cancel", 1, Published),
+        ("lose_answer", 1, Published),
+        ("lose_end", 2, Published),
+        ("miss_end", 2, NotPublished),
+    ] {
+        let marker = dir.path().join(scenario);
+        let mut mailbox = open(scenario, marker.to_str().ok_or("marker path")?.into()).await?;
+        let (conn, _rx) = Connection::new();
+        let turn = Submission {
+            activation: &mailbox.activation(),
+            connection: &conn,
+            id: NonZeroU64::MIN,
+        };
+        mailbox.start(turn, "fixture".into(), 10)?;
+        let run = if confirmed == 0 {
+            assert_eq!(mailbox.cancel(turn, 20)?, Cancellation::Stopping);
+            RunId::new() // No run has been published.
+        } else if scenario == "lose_cancel" {
+            assert_eq!(mailbox.cancel(turn, 20)?, Cancellation::Stopping);
+            let Progress::Accepted { run, work: None } = next(&mut mailbox).await? else {
+                return Err("expected accepted input without work".into());
+            };
+            run
+        } else {
+            freeze(&mut mailbox).await?
+        };
+        if confirmed == 2 {
+            assert!(matches!(next(&mut mailbox).await?, Progress::Closing));
+        }
+        let Err(Failure::Store(error)) = timeout(LIMIT, mailbox.next()).await? else {
+            return Err("expected unconfirmed change".into());
+        };
+        assert_eq!(
+            error,
+            if scenario == "refuse_start" {
+                Error::Unconfirmed(Code::LimitExceeded)
+            } else {
+                Error::Uncertain
+            }
+        );
+        let fresh = Submission {
+            id: NonZeroU64::new(2).expect("id"),
+            ..turn
+        };
+        assert_eq!(mailbox.start(fresh, "next".into(), 40), Err(Reject::Fenced));
+        assert_eq!(mailbox.cancel(turn, 50), Err(Reject::Fenced));
+        assert_eq!(answer(&mut mailbox, run), Err(Reject::Fenced));
+        assert!(matches!(
+            timeout(LIMIT, mailbox.next()).await?,
+            Err(Failure::Fenced)
+        ));
+
+        let writer = mailbox.take_writer()?;
+        assert!(writer.is_fenced());
+        assert_eq!(writer.view.entries.len(), confirmed);
+        assert_eq!(writer.view.grant.summary.revision.0, confirmed as u64);
+        assert!(
+            matches!(&writer.pending, Some(Command::Commit { claim, .. })
+            if *claim == writer.view.grant.claim)
+        );
+        // At the old base the new peer refuses any retry. Otherwise
+        // it requires the exact operation, old base and entry bytes.
+        let Err(refused) = Mailbox::new(*writer) else {
+            return Err("reused a fenced writer".into());
+        };
+        let mut writer = refused.writer;
+        assert_eq!(writer.reconcile(None).await?, outcome);
+        assert!(writer.pending.is_none() && !writer.is_fenced());
+        assert_eq!(
+            writer.view.entries.len(),
+            confirmed + usize::from(outcome == Published)
+        );
+        let unsettled = matches!(scenario, "lose_start" | "lose_answer" | "miss_end");
+        assert_eq!(writer.inspect_recovery()?.is_some(), unsettled);
+        assert!(matches!(mailbox.next().await, Err(Failure::Fenced)));
+        writer.release().await?;
+    }
+    Ok(())
+}
