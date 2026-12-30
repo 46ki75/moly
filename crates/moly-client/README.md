@@ -74,6 +74,39 @@ A selection is a request, not a grant. Keep each credential reference scoped
 to its approved profile, Provider and credential store. Never interpret a
 label as a native command, URL, file, environment variable or global secret key.
 
+### Host bindings
+
+Supply a **separate trusted allowlist** to `profile::Bindings::parse`. For
+example, for the catalog above:
+
+```json
+{
+  "work": {
+    "id": "approved",
+    "provider": "gateway",
+    "sessionStore": "workspace",
+    "credentialStore": "account",
+    "credentialRef": "work-api-key"
+  }
+}
+```
+
+`bindings.bind(selected)?` requires an exact match on the name, all three
+backend labels and the optional reference, including its absence. The host
+chooses a single implementation bundle rather than authorizing every
+combination of individually permitted backends. Models can vary within that
+scope; enforce narrower model restrictions in the host if required.
+`bound.binding()` returns the host's opaque bundle ID. Look it up in trusted
+host code and reject unavailable implementations. Nothing is started or
+opened by this API. Never treat a serialized match as proof of authorization
+across a trust boundary.
+
+The allowlist has the same size and name limits as the catalog, with an
+`id` instead of a model. IDs must be unique even ignoring ASCII case.
+An empty object denies everything. Never let a profile supply the allowlist,
+command, destination, or secret source. These example labels are illustrative,
+not installed backends.
+
 ## Connect and use a session
 
 The caller supplies a Tokio runtime with I/O and timers. `Client::connect` takes a
