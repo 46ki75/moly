@@ -73,8 +73,8 @@ fn application_hosts_share_mpp_sdk_without_linking_executables()
             assert!(
                 dependencies
                     .iter()
-                    .any(|d| d["name"] == "moly-store-client" && d["kind"] == "dev"),
-                "Store integration is confined to Agent Server conformance"
+                    .any(|d| d["name"] == "moly-store-client" && d["kind"].is_null()),
+                "Agent Server hosts read-only Store access at runtime"
             );
         }
         let targets = package["targets"].as_array().ok_or("missing targets")?;

@@ -21,7 +21,7 @@ with explicit run and dispatch evidence. It does not reinterpret v1 data.
 | --- | --- |
 | Conversation history | Durable conversation identity, typed entries, branches, selected head, replay data |
 | MPP | Inference input/results, host session identity, Provider-specific encoding |
-| [Session Store protocol v1/v2](session-store-protocol.md) (no runtime integration) | Discovery, saving/loading, ownership, revisions, durability |
+| [Session Store protocol v1/v2](session-store-protocol.md) (runtime discovery only) | Discovery, saving/loading, ownership, revisions, durability |
 
 MPP remains envelope v1 / Provider v2; the Agent Server protocol remains v3.
 History v1 is not a capture of those envelopes or an alias for `ModelRequest`.

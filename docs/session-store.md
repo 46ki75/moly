@@ -2,7 +2,11 @@
 
 Status: **approved product direction, proposed implementation**.
 Moly does not yet save or resume live sessions. The flags and operations
-below are design targets, not supported commands. See the
+below are design targets, not supported commands. The exception is
+[read-only discovery](../README.md#standalone-saved-discovery) through an
+explicitly enabled standalone Agent Server. It uses one
+[operator-approved binding](https://github.com/46ki75/moly/issues/68#issuecomment-8254078861),
+not the proposed CLI defaults. See the
 [saving decisions](https://github.com/46ki75/moly/issues/62#issuecomment-8212652623),
 [run recovery and tool decisions](https://github.com/46ki75/moly/issues/68#issuecomment-8218242873),
 [capacity decisions](https://github.com/46ki75/moly/issues/68#issuecomment-8222490745),

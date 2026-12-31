@@ -1,5 +1,6 @@
-//! Connection-scoped discovery state, not a public RPC route.
+//! Operator-pinned, connection-scoped discovery.
 use super::{Connection, Fault, Next, Operation, Stop, Workers};
+use crate::core::Server;
 use moly_protocol::{
     ConnectionId, MAX_FRAME_BYTES, ProtocolError,
     saved::{
@@ -7,9 +8,12 @@ use moly_protocol::{
         catalog::Scan,
         handshake::{Binding, Negotiation, Query},
     },
-    store::HistoryVersion,
+    store::{Code, HistoryVersion},
 };
-use moly_store_client::discovery::Config;
+use moly_store_client::{
+    Error,
+    discovery::{Config, check_command},
+};
 use serde_json::Value;
 use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock},
@@ -56,9 +60,75 @@ impl From<Invalid> for Refusal {
     }
 }
 
+impl From<Refusal> for ProtocolError {
+    fn from(refusal: Refusal) -> Self {
+        use Error::Rejected;
+        use Fault::Store;
+        let code = match refusal {
+            Refusal::Offer(error) => return error,
+            Refusal::Invalid => "invalid_params",
+            Refusal::Denied | Refusal::Worker(Store(Rejected(Code::Denied))) => "discovery_denied",
+            Refusal::Full | Refusal::Worker(Fault::Busy) => "discovery_busy",
+            Refusal::Worker(Fault::Unconfirmed) => "discovery_unconfirmed",
+            Refusal::Worker(Fault::Timeout | Store(Error::Timeout)) => "discovery_timeout",
+            Refusal::Worker(Store(Error::Incompatible | Rejected(Code::Unsupported))) => {
+                "discovery_incompatible"
+            }
+            Refusal::Worker(Store(Error::Protocol)) => "discovery_protocol",
+            Refusal::Worker(Store(Rejected(Code::NotFound))) => "discovery_not_found",
+            Refusal::Worker(Store(Rejected(Code::RevisionConflict))) => "discovery_view_lost",
+            Refusal::Worker(Store(Rejected(Code::Corrupt))) => "discovery_corrupt",
+            Refusal::Worker(Store(Rejected(Code::LimitExceeded))) => "discovery_limit",
+            Refusal::Closed | Refusal::Worker(Fault::Closed | Store(_)) => "discovery_unavailable",
+        };
+        Self::new(code, "Saved discovery request failed")
+    }
+}
+
+// Compare exactly the bytes from which we reconstruct the Store command.
+// Unlike Value equality, this distinguishes the signs of floating zero.
+fn compact(mut binding: Binding) -> Result<Box<[u8]>, Refusal> {
+    binding.options.sort_all_objects();
+    let bytes = serde_json::to_vec(&binding).map_err(|_| Refusal::Invalid)?;
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(Refusal::Full);
+    }
+    Ok(bytes.into_boxed_slice())
+}
+
+pub(crate) enum Dispatch {
+    Ordinary(Result<Value, ProtocolError>),
+    Discovery(Result<Reply, ProtocolError>),
+}
+
+impl Server {
+    /// After initialization, preserve the guarded handoff for every discovery success.
+    pub(crate) async fn dispatch(
+        &self,
+        peer: &Connection,
+        method: &str,
+        params: Value,
+    ) -> Dispatch {
+        if let Some(host) = self.discovery() {
+            let allow = |bytes: &[u8]| bytes == host.approved.as_ref();
+            let state = &host.state;
+            let staged = match method {
+                "saved.discovery.negotiate" => state.stage_offer(peer, params),
+                "saved.discovery.query" => state.stage_query(peer, params, allow).await,
+                "saved.discovery.next" => state.stage_next(peer, params, allow).await,
+                "saved.discovery.read" => state.stage_read(peer, params, allow).await,
+                _ => return Dispatch::Ordinary(self.request(peer, method, params).await),
+            };
+            return Dispatch::Discovery(staged.map_err(Into::into));
+        }
+        Dispatch::Ordinary(self.request(peer, method, params).await)
+    }
+}
+
 // Only Shared owns this handle. Its background task must never keep
 // the Server itself alive, or final-owner shutdown could not run.
 pub(crate) struct Host {
+    approved: Box<[u8]>,
     state: Arc<Discovery>,
     drained: watch::Receiver<bool>,
 }
@@ -86,7 +156,11 @@ impl Supervisor {
 }
 
 impl Host {
-    fn start() -> Self {
+    pub(in crate::core) fn start(input: &[u8]) -> Result<Self, ProtocolError> {
+        let invalid = || ProtocolError::new("invalid_config", "Invalid saved discovery binding");
+        let binding = Binding::decode(input).map_err(|_| invalid())?;
+        check_command(&binding.command).map_err(|_| invalid())?;
+        let approved = compact(binding).map_err(|_| invalid())?;
         let state = Arc::new(Discovery::new());
         let (done, drained) = watch::channel(false);
         let supervisor = Supervisor {
@@ -94,7 +168,11 @@ impl Host {
             done,
         };
         tokio::spawn(supervisor.run());
-        Self { state, drained }
+        Ok(Self {
+            approved,
+            state,
+            drained,
+        })
     }
 
     pub(in crate::core) fn close(&self) {
@@ -417,15 +495,9 @@ impl Discovery {
             ),
             Query::Inspect { session_id } => (&self.inspections, Operation::Inspect(session_id)),
         };
-        let binding = serde_json::to_vec(&binding)
-            .map_err(|_| Refusal::Invalid)?
-            .into_boxed_slice();
-        if binding.len() > MAX_FRAME_BYTES {
-            return Err(Refusal::Full);
-        }
         let pin = Pin {
             history,
-            binding,
+            binding: compact(binding)?,
             _slot: pool
                 .clone()
                 .try_acquire_owned()

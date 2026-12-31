@@ -23,7 +23,7 @@ types and dispatch tasks stay private.
 The SDK never imports Agent Server code, launches processes, discovers configuration,
 connects directly to Providers, installs tracing subscribers, or owns the agentic
 loop or authoritative agent state. Session Store access remains Agent Server-only;
-the bundled Agent Server does not yet implement Store access or save/resume.
+the bundled Agent Server can opt in to read-only discovery, not save/resume.
 
 ## Profile catalog
 
@@ -223,7 +223,8 @@ match client.apply_config(snapshot.revision, config).await {
 ## Read-only saved discovery
 
 Use `Client::list_saved` and `Client::inspect_saved` only with a trusted
-local Agent Server. The bundled Server currently returns `unknown_method`.
+local Agent Server. The [standalone Server](../../README.md#standalone-saved-discovery)
+returns `unknown_method` unless its operator opted in at startup.
 The SDK requires a fresh [read-only agreement](../../docs/protocol.md#saved-discovery-negotiation-v1)
 for each operation before sending a binding, workspace or session ID.
 The four discovery v1 methods cannot be sent via `request`.
@@ -233,6 +234,10 @@ Resolve the binding in the host application. Choose a trusted, absolute
 local executable with literal arguments, a complete environment, an
 existing namespace and nonsecret options. Never use credentials or take
 launch settings from history. Syntax checks cannot establish trust.
+The complete binding must match the operator's pin; the Server neither
+supplies the binding nor learns its launch policy from the first Client.
+Choose another Server for a different binding. Handle [remote refusals](../../docs/protocol.md#discovery-refusals)
+as errors, not empty listings or completed inspections.
 
 ```no_run
 use moly_client::{Client, Error, SavedPage, protocol::{

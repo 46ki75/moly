@@ -65,7 +65,7 @@ impl<W, R: AsyncRead> Channel<W, R> {
 }
 
 impl Process {
-    pub(super) fn spawn(command: &ComponentCommand) -> Result<Self, Error> {
+    pub(super) fn prepare(command: &ComponentCommand) -> Result<Command, Error> {
         if !command.is_valid() {
             return Err(Error::InvalidConfig);
         }
@@ -82,7 +82,11 @@ impl Process {
         if launch.as_std().get_envs().count() != command.env.len() {
             return Err(Error::InvalidConfig);
         }
-        let mut child = launch
+        Ok(launch)
+    }
+
+    pub(super) fn spawn(command: &ComponentCommand) -> Result<Self, Error> {
+        let mut child = Self::prepare(command)?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

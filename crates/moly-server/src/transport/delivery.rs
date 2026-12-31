@@ -1,5 +1,5 @@
 //! Guarded discovery handoff. The ordinary FIFO holds only a place in line.
-use super::{Body, Error, Message, Peer, Write, encode_frame};
+use super::{Body, Error, Message, Peer, ProtocolError, Write, encode_frame};
 use crate::core::DiscoveryReply;
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
@@ -12,7 +12,7 @@ pub(super) struct Turn(oneshot::Sender<oneshot::Sender<Delivery>>);
 struct Delivery {
     bytes: Box<[u8]>,
     reply: DiscoveryReply,
-    flushed: oneshot::Sender<()>,
+    flushed: oneshot::Sender<Result<(), Error>>,
 }
 
 impl Peer {
@@ -20,10 +20,32 @@ impl Peer {
         self.0.closed.clone()
     }
 
+    /// Resolve the RPC or fail the connection. Never follow an ambiguous
+    /// response with a second frame for the same request.
+    pub(crate) async fn answer_discovery(
+        &self,
+        id: u64,
+        result: Result<DiscoveryReply, ProtocolError>,
+    ) -> Result<(), Error> {
+        let error = match result {
+            Err(error) => error,
+            Ok(reply) => match self.deliver(id, reply).await {
+                Err(Error::Unsent | Error::Frame(_)) => {
+                    ProtocolError::new("discovery_unavailable", "Saved discovery reply not sent")
+                }
+                other => return other,
+            },
+        };
+        self.send_error(Some(id), error).await
+    }
+
     /// Wait for local flush, not Client receipt. No ordinary reply on this path.
     pub(crate) async fn deliver(&self, id: u64, mut reply: DiscoveryReply) -> Result<(), Error> {
-        if !reply.for_connection(&self.0.closed) || !reply.live() {
+        if !reply.for_connection(&self.0.closed) {
             return Err(Error::Closed);
+        }
+        if !reply.live() {
+            return Err(Error::Unsent);
         }
         let _cancel = reply.abandon_on_drop();
         let result = reply.result.take();
@@ -33,7 +55,7 @@ impl Peer {
         self.0
             .writer
             .try_send(Write::Discovery(Turn(ask)))
-            .map_err(|_| Error::Closed)?;
+            .map_err(|_| Error::Unsent)?;
 
         // One task per charged reply until the writer is ready. A stalled
         // earlier frame cannot retain the payload or its permit indefinitely,
@@ -41,7 +63,12 @@ impl Peer {
         tokio::spawn(async move {
             let writer = tokio::select! {
                 biased;
-                _ = reply.stopped() => return,
+                _ = reply.stopped() => {
+                    drop(bytes);
+                    drop(reply);
+                    let _ = flushed.send(Err(Error::Unsent));
+                    return;
+                }
                 ready = turn => match ready { Ok(writer) => writer, Err(_) => return },
             };
             let _ = writer.send(Delivery {
@@ -50,7 +77,7 @@ impl Peer {
                 flushed,
             });
         });
-        done.await.map_err(|_| Error::Closed)
+        done.await.map_err(|_| Error::Closed)?
     }
 }
 
@@ -76,7 +103,13 @@ impl Turn {
                 _ = reply.stopped() => {
                     // Before the first byte we can skip this slot. After
                     // progress there can be no next frame on this connection.
-                    return if remaining.len() == bytes.len() { Ok(()) } else { Err(Error::Closed) };
+                    if remaining.len() != bytes.len() {
+                        return Err(Error::Closed);
+                    }
+                    drop(bytes);
+                    drop(reply);
+                    let _ = flushed.send(Err(Error::Unsent));
+                    return Ok(());
                 }
                 result = writer.write(remaining) => result?,
             };
@@ -95,7 +128,7 @@ impl Turn {
         }
         drop(bytes);
         reply.flushed();
-        let _ = flushed.send(());
+        let _ = flushed.send(Ok(()));
         Ok(())
     }
 }

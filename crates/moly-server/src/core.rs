@@ -15,11 +15,8 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-// Read-only worker ownership. Not yet reachable from Client requests.
-#[cfg(test)]
 mod discovery;
-#[cfg(test)]
-pub(crate) use discovery::Reply as DiscoveryReply;
+pub(crate) use discovery::{Dispatch, Reply as DiscoveryReply};
 mod guarded;
 mod messages;
 // Not a v3 entry point. Compile against the real Core under conformance
@@ -192,7 +189,6 @@ struct Shared {
     provider: Arc<ModelProvider>,
     executor: Option<Arc<LocalExecutor>>,
     secrets: SecretStore,
-    #[cfg(test)]
     discovery: Option<discovery::Host>,
     shutdown: CancellationToken,
 }
@@ -210,9 +206,16 @@ impl Server {
     pub fn new() -> Result<Self, ProtocolError> {
         Self::with_local_executor(Some(LocalExecutor::new()))
     }
-    /// Compose live authority with an optional local executor; read no configuration.
-    /// Without it, hosted tools are supplied entirely by ordinary Clients.
+    #[cfg(test)]
     pub fn with_local_executor(executor: Option<LocalExecutor>) -> Result<Self, ProtocolError> {
+        Self::with_components(executor, None)
+    }
+
+    /// Only the operator may opt in, once, before accepting any Clients.
+    pub(crate) fn with_components(
+        executor: Option<LocalExecutor>,
+        discovery: Option<&[u8]>,
+    ) -> Result<Self, ProtocolError> {
         Ok(Self(Arc::new(Shared {
             id: ServerId::new(),
             config: Mutex::new(ConfigSnapshot {
@@ -223,8 +226,7 @@ impl Server {
             provider: Arc::new(ModelProvider),
             executor: executor.map(Arc::new),
             secrets: SecretStore::default(),
-            #[cfg(test)]
-            discovery: None,
+            discovery: discovery.map(discovery::Host::start).transpose()?,
             shutdown: CancellationToken::new(),
         })))
     }
@@ -234,13 +236,11 @@ impl Server {
     }
     /// Abort live work on explicit Server shutdown, not Client disconnection.
     pub fn shutdown(&self) {
-        #[cfg(test)]
         if let Some(host) = self.discovery() {
             host.close();
         }
         self.0.shutdown.cancel();
     }
-    #[cfg(test)]
     pub(crate) fn discovery(&self) -> Option<&discovery::Host> {
         self.0.discovery.as_ref()
     }

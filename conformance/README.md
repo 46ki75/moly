@@ -4,8 +4,8 @@ Keep this directory outside implementation archives.
 
 - `architecture/`: dependency graph checks for nine crates: protocol, two distinct
   SDKs, an internal Store client, and five binary-only executables. CLI uses Agent Client and MPP SDKs; Agent Server
-  uses protocol and MPP SDK, never Agent Client SDK. Its tests also use the
-  internal Store client. Each SDK and bundled Provider
+  uses protocol, MPP SDK and the internal Store client, never Agent Client SDK.
+  Each SDK and bundled Provider
   uses only protocol among project crates; only Providers own upstream HTTP/OAuth.
 - `protocol/`: framing and duplex contract tests for the Agent Client SDK and Agent Server
   private local-IPC transports; MPP framing is a separate host–Provider boundary.
@@ -142,9 +142,12 @@ opening a connection, launching a Store or granting execution authority.
 [Native SDK cases](protocol/saved_client.rs) exercise negotiations, page
 and chunk validation, cancellation, identity reuse and connection lifetime
 against a scripted duplex peer. [Writer gates](protocol/saved_writes.rs)
-cover premature replies and cancellation before and after the first byte. The [public API suite](sdk/public_api.rs)
-checks refusal by the actual default Agent Server, not a working Store
-connection.
+cover premature replies and cancellation before and after the first byte.
+The [public API suite](sdk/public_api.rs) checks default Server refusal.
+[Opt-in cases](sdk/discovery.rs) run the standalone Server with a scripted
+Store and observe launches before Store negotiation. They check invalid
+startup input, mismatched bindings, page and inspection lifetimes and
+remote errors without a Provider.
 
 Run `cargo test --locked -p moly-store-client` for the internal process host.
 These tests use the same volatile peer and an independent [fault script](session-store/fault.py).
@@ -174,18 +177,22 @@ methods with fixture permissions, not a live Server RPC or launch policy.
 The [reply tests](session-store/discovery_delivery.rs) drive the single
 connection writer over in-memory streams. They gate earlier events,
 first and partial writes, and flush to check shared reply limits,
-expiry, shutdown and follow-ups that race delivery.
+expiry, shutdown, correlated refusals and follow-ups that race delivery.
 The [lifecycle tests](session-store/discovery_lifecycle.rs) install the
-private host on one Server. They use real local connections for signal,
+host on one Server. They use real local connections for signal,
 explicit shutdown and dropped service tasks, and inject a listener error
-alongside a stalled writer and a scripted Store read. The public route
-remains unavailable even in this composition.
+alongside a stalled writer and a scripted Store read.
+[Routing cases](session-store/discovery_routing.rs) exercise the v3
+dispatcher, including cross-connection denial, exact operator pins,
+concurrent ordinary requests and disconnect during a Store read.
 Run `cargo test --locked -p moly-server --bin moly-server core::discovery`.
 
 The Agent Server test binary exercises the internal writer and Linux
 [read-only discovery host](session-store/owned_linux.rs) with real
 supervised Store processes. Discovery inspects a multi-page history
 alongside an independent writer and checks a warned prefix after release.
+An enabled v3 connection over an in-memory stream also checks missing
+namespace refusal and a warned inspection against the Linux Store.
 Run `cargo build --locked --workspace --bins`
 then `cargo test --locked -p moly-server --bin moly-server core::recording::owned`.
 [Fresh creation tests](session-store/creation.rs) use a [scripted
@@ -283,7 +290,7 @@ context and opaque metadata, `/new` preserving login, failed/cancelled turn disc
 queued input, and cancellation/child cleanup. They must verify `tools: []`, rejection
 of returned tools before effects, and no agentic loop, Agent Server/Session Store
 access, sessions/replay, multi-client authority, automatic host/model fallback, or
-transparent retries. Session Store integration and CLI save/resume are not implemented.
+transparent retries. CLI save/resume is not implemented.
 
 ## Retained contracts and fixture limits
 

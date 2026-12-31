@@ -1,4 +1,4 @@
-//! Private Server composition. No Client method enables discovery.
+//! Server lifetime. No Client method enables discovery.
 use super::super::Host;
 use super::*;
 use crate::{core::Server, transport::supervise};
@@ -9,12 +9,15 @@ use std::{
 };
 use tokio::time::timeout;
 
-fn enabled() -> Test<Server> {
-    let mut server = Server::with_local_executor(None)?;
-    Arc::get_mut(&mut server.0)
-        .ok_or("shared during construction")?
-        .discovery = Some(Host::start());
-    Ok(server)
+pub(super) fn enabled() -> Test<Server> {
+    let binding = json!({
+        "command":{"executable": std::env::current_exe()?, "args":[], "env":{}},
+        "namespace":"fixture", "options":{}
+    });
+    Ok(Server::with_components(
+        None,
+        Some(&serde_json::to_vec(&binding)?),
+    )?)
 }
 
 fn host(server: &Server) -> &Host {
@@ -146,11 +149,8 @@ async fn serving_owns_shutdown_but_an_individual_disconnect_does_not() -> Test {
             let (peer, inbox) = Peer::spawn(local::connect(&endpoint.name).await?);
             peer.request("initialize", json!({"protocol_version":3}))
                 .await?;
-            let error = peer
-                .request("saved.discovery.negotiate", offer(V2))
-                .await
-                .expect_err("public discovery route");
-            assert!(matches!(error, transport::Error::Remote(e) if e.code == "unknown_method"));
+            let ack = peer.request("saved.discovery.negotiate", offer(V2)).await?;
+            Negotiation::confirm(V2, ack)?;
             assert_eq!(
                 peer.request("config.get", Value::Null).await?["revision"],
                 0

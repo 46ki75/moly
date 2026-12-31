@@ -57,6 +57,7 @@ enum Block {
 
 struct Gate {
     writer: WriteHalf<DuplexStream>,
+    initialize: bool,
     block: Block,
     entered: Option<oneshot::Sender<()>>,
     release: oneshot::Receiver<()>,
@@ -78,6 +79,9 @@ impl AsyncWrite for Gate {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.initialize {
+            return Pin::new(&mut self.writer).poll_write(cx, buf);
+        }
         if self.block == Block::Zero {
             return Poll::Ready(Ok(0));
         }
@@ -96,6 +100,11 @@ impl AsyncWrite for Gate {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.initialize {
+            std::task::ready!(Pin::new(&mut self.writer).poll_flush(cx))?;
+            self.initialize = false;
+            return Poll::Ready(Ok(()));
+        }
         if self.block == Block::FlushError {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
@@ -138,6 +147,7 @@ fn with_flush_stop(
         reader,
         Gate {
             writer,
+            initialize: false,
             block,
             entered: Some(entered),
             release: wait,
@@ -153,6 +163,130 @@ fn with_flush_stop(
         blocked,
         release,
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn routed_delivery_must_resolve_the_rpc_or_close_without_a_second_reply() -> Test {
+    use crate::transport::{encode_frame, serve_connection};
+    use moly_protocol::Message;
+    use tokio::io::AsyncWriteExt;
+
+    for (block, recover) in [
+        (Block::First, true),
+        (Block::First, false),
+        (Block::Partial, false),
+        (Block::Flush, false),
+    ] {
+        let server = super::lifecycle::enabled()?;
+        let state = &server.discovery().ok_or("disabled")?.state;
+        let (local, remote) = duplex(4096);
+        let (reader, writer) = tokio::io::split(local);
+        let (entered, blocked) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        let stream = tokio::io::join(
+            reader,
+            Gate {
+                writer,
+                initialize: true,
+                block,
+                entered: Some(entered),
+                release: wait,
+                cancel_on_flush: None,
+            },
+        );
+        let service = tokio::spawn(serve_connection(server.clone(), stream));
+        let mut reader = BufReader::new(remote);
+        let frame = |id, method: &str, params| {
+            encode_frame(&Message::new(Body::Request {
+                id,
+                method: method.into(),
+                params,
+            }))
+        };
+        reader
+            .get_mut()
+            .write_all(&frame(1, "initialize", json!({"protocol_version":3}))?)
+            .await?;
+        response(&mut reader, 1).await?;
+        reader
+            .get_mut()
+            .write_all(&frame(2, "saved.discovery.negotiate", offer(V1))?)
+            .await?;
+        timeout(Duration::from_secs(1), blocked).await??;
+        assert_eq!(state.replies.available_permits(), 7);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        released(state).await?;
+        assert!(state.sweep().is_empty());
+        if recover {
+            release.send(()).map_err(|_| "lost writer")?;
+            let reply = timeout(Duration::from_secs(1), read_frame(&mut reader)).await??;
+            assert!(matches!(reply.ok_or("no refusal")?.body,
+                Body::Error {id: Some(2),error} if error.code == "discovery_unavailable"));
+            reader
+                .get_mut()
+                .write_all(&frame(3, "config.get", Value::Null)?)
+                .await?;
+            assert_eq!(response(&mut reader, 3).await?["revision"], 0);
+            drop(reader);
+        } else {
+            timeout(Duration::from_secs(2), async {
+                if block == Block::Partial {
+                    assert_eq!(reader.read_u8().await?, b'{');
+                } else if block == Block::Flush {
+                    response(&mut reader, 2).await?;
+                }
+                assert!(read_frame(&mut reader).await?.is_none());
+                Test::Ok(())
+            })
+            .await??;
+        }
+        timeout(Duration::from_secs(1), service).await??;
+        server.shutdown();
+        assert!(server.discovery().ok_or("disabled")?.settled().await);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn refusal_deadline_covers_queue_admission_and_flush() -> Test {
+    for block in [Block::First, Block::Flush] {
+        let server = Discovery::new();
+        let mut g = gated(block);
+        g.wire.event("prior", Value::Null).await?;
+        g.blocked.await?;
+        for _ in 0..128 {
+            g.wire.respond(9, Ok(Value::Null)).await?;
+        }
+        let reply = server.stage_offer(&g.peer, offer(V2))?;
+        let mut send = Box::pin(g.wire.answer_discovery(7, Ok(reply)));
+        pending(&mut send);
+        released(&server).await?;
+        assert!(server.sweep().is_empty());
+        if block == Block::First {
+            assert!(timeout(Duration::from_secs(2), send).await?.is_err());
+        } else {
+            g.release.send(()).map_err(|_| "lost writer")?;
+            timeout(Duration::from_secs(1), send).await??;
+            assert!(matches!(
+                read_frame(&mut g.reader).await?.ok_or("event")?.body,
+                Body::Event { .. }
+            ));
+            for _ in 0..128 {
+                response(&mut g.reader, 9).await?;
+            }
+            assert!(
+                matches!(read_frame(&mut g.reader).await?.ok_or("refusal")?.body,
+                Body::Error{id:Some(7),error} if error.code == "discovery_unavailable")
+            );
+        }
+        server.shutdown().await?;
+    }
+    let g = gated(Block::Flush);
+    let mut refusal = Box::pin(g.wire.answer_discovery(8, Err(Refusal::Full.into())));
+    pending(&mut refusal);
+    g.blocked.await?;
+    assert!(timeout(Duration::from_secs(2), refusal).await?.is_err());
+    Ok(())
 }
 
 async fn released(server: &Discovery) -> Test {
@@ -480,7 +614,7 @@ async fn misdirected_oversized_and_queue_full_results_never_become_usable() -> T
     let mut full = Box::pin(g.wire.deliver(3, offer()?));
     assert!(matches!(
         full.as_mut().poll(&mut Context::from_waker(Waker::noop())),
-        Poll::Ready(Err(crate::transport::Error::Closed))
+        Poll::Ready(Err(crate::transport::Error::Unsent))
     ));
     assert!(server.sweep().is_empty());
     released(&server).await?;

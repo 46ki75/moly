@@ -18,7 +18,7 @@ only. It does not establish crash durability or coordination across processes.
 The Rust executable implements the modes below. Both bundled writer modes
 and the Python peer support either MSSP version with either history v1 or
 [history v2](conversation-history-v2.md), one negotiated pair per channel.
-There is no Agent Server integration or CLI save/resume yet.
+There is no Agent Server writer integration or CLI save/resume yet.
 For the separate Linux reader see [read-only discovery v1](#read-only-discovery-v1).
 See the [Session Store proposal](session-store.md) for future product behavior.
 
@@ -420,8 +420,9 @@ alone cannot establish safe run boundaries or resolve unknown tool outcomes.
 
 This separate [wire profile](../conformance/schemas/session-store-discovery-v1.json)
 has a Rust codec (`moly_protocol::store::discovery`) and a standalone
-[Linux implementation](#linux-discovery-channel), not yet an Agent Server
-API. It does **not** extend a writer channel.
+[Linux implementation](#linux-discovery-channel). The Agent Server exposes a
+[separate Client API](protocol.md#saved-discovery-negotiation-v1). Discovery
+does **not** extend a writer channel.
 MSSP v1/v2 methods, replies and failure behavior above are unchanged.
 
 Use the same [framing and correlation](#version-and-channel), [values and
@@ -444,8 +445,9 @@ Launch `moly-store --jsonl-discovery` on Linux only. This mode accepts
 discovery v1 with either history format and has no writer dispatch.
 Use the [JSONL root option, file policies and filesystem assumptions](#linux-jsonl-implementation)
 with an **existing** root and namespace. Omit the credential field entirely.
-The other modes reject discovery methods. No Agent Server or Client SDK
-starts this mode yet.
+The other modes reject discovery methods. Only an
+[opted-in Agent Server](../README.md#standalone-saved-discovery) may launch
+this reader for a Client.
 
 The reader checks the namespace under the ordinary transaction lock on
 each list or inspection. Listing charges candidate and journal size budgets

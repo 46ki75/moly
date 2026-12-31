@@ -63,9 +63,9 @@ actual Store cursor on the Agent Server side. Clients see a listing ID and
 page number, not omitted session IDs. The [Agent handshake codec](protocol.md#saved-discovery-negotiation-v1)
 checks a one-use agreement before a trusted Client supplies the resolved
 Store binding and initial query. The [native SDK](../crates/moly-client/README.md#read-only-saved-discovery)
-implements the Client side. The bundled Agent Server still refuses
-discovery. Its worker and connection-state tests use trusted fixtures,
-not a runtime launch policy.
+implements the Client side. On the standalone Agent Server, this requires
+[operator opt-in](../README.md#standalone-saved-discovery) for a single
+trusted local binding.
 
 Each SDK connection remembers up to 4,096 accepted discovery agreements
 and at most one initial transfer ID per agreement, without eviction.
@@ -287,7 +287,7 @@ lose in-memory evidence; it is not proof of nonpublication.
 | `moly-provider-client` | Common MPP host SDK; explicit Provider child supervision and private STDIO transport | SDK / experimental, unpublished | `moly-protocol` only |
 | `moly-store` | Bundled volatile and Linux JSONL Stores, private STDIO service | Protocol implementation / experimental, unpublished | Protocol only |
 | `moly-store-client` | Internal MSSP transport and explicitly selected Store process | Internal / experimental, unpublished | `moly-protocol` only |
-| `moly-server` | Agent Server executable; agentic-loop Core, credential authority, Provider host policy, executors, and Agent Server-side transport | Product / experimental, unpublished | `moly-protocol`, `moly-provider-client`; `moly-store-client` in tests only |
+| `moly-server` | Agent Server executable; agentic-loop Core, credential authority, Provider host policy, executors, and Agent Server-side transport | Product / experimental, unpublished | `moly-protocol`, `moly-provider-client`, `moly-store-client` |
 | `moly-provider-openai` | Standalone STDIO Model Provider; Chat Completions HTTP | Protocol implementation / experimental, unpublished | Protocol only |
 | `moly-provider-openai-codex` | Standalone STDIO Provider; ChatGPT OAuth and Responses SSE | Protocol implementation / experimental, unpublished | Protocol only |
 
@@ -326,6 +326,7 @@ crates/
 ├── moly-server/src/
 │   ├── main.rs        Agent Server composition root
 │   ├── core.rs        authoritative live state machine
+│   ├── core/discovery.rs  optional read-only Store supervision and connection state
 │   ├── core/registry.rs session capabilities and execution routes
 │   ├── core/guarded.rs  registration contracts and batch admission
 │   ├── model_provider.rs  MPP SDK adapter; binds UI, Core retains leases/deadlines
@@ -377,7 +378,8 @@ moly executable
 moly-server executable: Agent Server-side transport / connection adapter
     │ ordinary command / connection-scoped effect channels
     ▼
-Agent Server router → session mailbox → sequential live state machine
+Agent Server router → optional discovery host → Store client → read-only Store
+                    → session mailbox → sequential live state machine
                                          │
                                          ├ model step → MPP SDK → Agent Server-owned Provider → HTTP
                                          └ hosted tool → local executor / Client reverse RPC
@@ -400,7 +402,7 @@ The Agent Server alone owns the agentic loop and is authoritative for agent runs
 routed through it. Direct CLI hosting provides only model-chat/authentication, not
 an agentic loop or access to Agent Server sessions, history, ToolRuns, or subscriptions.
 Session Store access remains Agent Server-only under [the requirements](REQUIREMENTS.md);
-Session Store integration, conversation persistence, and CLI save/resume are not implemented.
+runtime access is read-only. Live sessions have no persistence or CLI save/resume.
 The [append-only Store proposal](session-store.md) and its disposable
 experiments do not change the current ephemeral policy.
 
@@ -434,10 +436,11 @@ sidecars by ID. Invalid journal names, directory failures and unclassified
 I/O errors fail the page. There is no snapshot across pages. A
 [workspace filter](session-store.md#first-filesystem-candidate) can produce
 empty nonfinal pages. Ordinary MSSP operations still reject torn journals.
-Neither the CLI nor the running Agent Server starts a Store yet.
+The CLI does not start or access a Store.
 
-The internal `moly-store-client` is reserved for the Agent Server. The
-Agent Server links it only for conformance; no product binary uses it.
+The internal `moly-store-client` is reserved for the Agent Server. Only
+its [discovery path](#discovery-supervision) serves runtime requests.
+The following writer behavior is exercised in conformance only.
 Unlike a one-shot Provider invocation, `StoreClient` keeps
 the same explicitly launched process and binding across operations. The
 host supplies an absolute trusted executable (on Windows, an `.exe`),
@@ -473,6 +476,18 @@ blocking workers per channel including overlapping cleanup, in addition
 to unrelated work. Explicit release and reconciliation under fresh ownership
 remain host responsibilities.
 
+### Discovery supervision
+
+Only the standalone Server's final `--saved-discovery-stdin` option
+enables the four [discovery RPCs](protocol.md#saved-discovery-negotiation-v1).
+It reads one trusted binding through EOF before binding the listener.
+Invalid input or a native command syntax failure stops startup. The
+operator must trust the executable, dependencies, working directory,
+configuration and all endpoint users. A path pin cannot detect a replaced
+binary or make a Store read-only. Startup does not launch or probe it.
+Neither ordinary initialization, Provider configuration, a tool profile
+nor the first Client can enable or redirect discovery.
+
 The [read-only host](../crates/moly-store-client/src/discovery.rs)
 uses the same process supervision and frame checks, not a writer binding.
 Each explicit list page or inspection starts its own child. It validates the
@@ -507,9 +522,9 @@ snapshot does not encode the possible-loss warning; keep the exact view
 with it. History size limits are not process memory limits.
 
 [Agent Server discovery workers](../crates/moly-server/src/core/discovery.rs)
-are compiled only for conformance. One pool admits at most two operations,
-with no queue. Each runs on a dedicated thread with a private Tokio runtime
-and two blocking workers available for pipes. The thread drives the exchange,
+share a pool admitting at most two operations, with no queue. Each runs
+on a dedicated thread with a private Tokio runtime and two blocking workers
+available for pipes. The thread drives the exchange,
 cleanup and full-tree checks even if the requesting task goes away. Runtime
 teardown joins outstanding blocking work before releasing capacity. A successful
 result waiting in the reply channel still occupies its slot. An unconfirmed
@@ -522,14 +537,15 @@ unconfirmed settlement on lost capacity or a drain timeout, without aborting
 workers. A stuck syscall can outlive that wait.
 
 The [discovery state machine](../crates/moly-server/src/core/discovery/state.rs)
-is also conformance-only. It shares one worker pool across connections.
+uses the same pool across all connections.
 It accepts up to 64 pending negotiations (16 per connection) for 30 s.
 Taking a matching ID consumes that connection's state before decoding
 the rest of the request, even on failure. Negotiation never starts a Store.
 
-A trusted host checks the whole compact binding (up to 1 MiB) before
-admission and again before handing back a result. Pin the exact command,
-namespace, options and history format. A catalog continuation launches a
+The Server compares the entire compact Client binding (up to 1 MiB)
+against the operator pin before worker admission and again before
+publication. It retains the approved command, namespace, options and
+negotiated history format for the transfer. A catalog continuation launches a
 fresh reader for the next page; an inspection continuation reads only the
 retained snapshot. Neither accepts replacement configuration.
 
@@ -542,9 +558,8 @@ maintenance loop sweeps idle state every second. Shutdown clears the table
 and drains workers.
 
 [Discovery reply delivery](../crates/moly-server/src/transport/delivery.rs)
-also runs only in conformance. Reserve one of eight host-wide reply slots
-without waiting before starting an observation. Include offers, final pages
-and final chunks. Keep the slot until local flush or discard. The ordinary
+reserves one of eight host-wide reply slots without waiting before
+starting an observation. Include offers, final pages and final chunks. Keep the slot until local flush or discard. The ordinary
 128-frame connection queue holds only a ticket; a separate task holds
 the bounded frame until the single writer reaches that ticket. A stalled
 earlier event cannot prevent expiry or cancellation of the queued data.
@@ -559,10 +574,13 @@ Only local flush opens the gate for the next request, even if the Client
 saw the complete frame earlier. A waiting follow-up consumes the position
 immediately but leaves the snapshot in the table for cleanup on failure,
 abandonment or expiry. Local flush does not prove Client receipt. Failed
-handoffs leave no usable position.
+handoffs leave no usable position. If no response bytes were accepted,
+the dispatcher can send a correlated refusal instead. Discovery refusals
+use the ordinary writer with a one-second budget for enqueue and flush
+together. Close on failure or ambiguous progress, never send two replies.
 
-Only an explicit test fixture installs a discovery host on the shared
-Server. Its maintenance task owns the registry, not a Server clone.
+One discovery host belongs to the enabled Server. Its maintenance task
+owns the registry, not a Server clone.
 Server shutdown, final owner drop, losing the task, or exiting the
 [listener](../crates/moly-server/src/transport/server.rs) even by failure
 or cancellation closes admission, interrupts work and clears idle state.
@@ -575,8 +593,8 @@ the drain. The listener preserves its I/O failure; if settlement is
 unconfirmed, it reports that instead and retains the I/O failure as the
 source. Task loss cannot confirm settlement. This needs a running host
 runtime and does not join unrelated traffic or guarantee OS termination.
-Runtime launch policy, host installation, RPC routing and public error
-handling are still absent.
+
+### Live execution
 
 Each Agent Server session actor alone commits its canonical sequence. Different sessions
 progress independently. Provider/executor tasks return results through that
@@ -606,7 +624,7 @@ settings to a trusted host binding. The CLI maps that bundle to a bundled
 Provider, volatile context and in-memory credential policy or rejects it.
 Neither the catalog nor a claim of authorization goes over IPC. The Server
 validates the same resolved v3 configuration as before, including Provider
-validation. There is no v3 Session Store field: the CLI cannot select a
+validation. There is no Session Store field in Provider configuration: the CLI cannot select a
 persistence backend. API keys and named OAuth use fresh slots for each setup,
 not portable credential labels. The unmanaged Server does not inherit
 `MOLY_PROFILE*`. Named selection never changes tool profiles or queue policy.
