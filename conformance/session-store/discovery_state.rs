@@ -20,6 +20,8 @@ use std::time::Duration;
 
 #[path = "discovery_delivery.rs"]
 mod delivery;
+#[path = "discovery_lifecycle.rs"]
+mod lifecycle;
 
 // These registry tests model immediate local flush. The delivery suite
 // drives the same staged operations through the connection writer.

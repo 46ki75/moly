@@ -6,7 +6,7 @@ pub(crate) mod local;
 mod server;
 pub(crate) use server::serve;
 #[cfg(test)]
-pub(crate) use server::serve_connection;
+pub(crate) use server::{serve_connection, supervise};
 
 use moly_protocol::{Body, MAX_FRAME_BYTES, Message, ProtocolError, VERSION};
 use serde_json::Value;

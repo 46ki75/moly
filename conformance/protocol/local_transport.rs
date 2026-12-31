@@ -14,14 +14,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 type BoxError = Box<dyn StdError + Send + Sync>;
 type TestResult = Result<(), BoxError>;
 
-struct Endpoint {
+pub(crate) struct Endpoint {
     // Own the directory for at least as long as every listener and connection.
     _directory: TempDir,
-    name: String,
+    pub(crate) name: String,
 }
 
 impl Endpoint {
-    fn new() -> Result<Self, BoxError> {
+    pub(crate) fn new() -> Result<Self, BoxError> {
         #[cfg(unix)]
         // macOS's default temporary path can exceed the Unix socket path limit.
         let directory = tempfile::Builder::new()

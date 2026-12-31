@@ -16,6 +16,7 @@ mod duplex;
 mod framing;
 #[path = "../../../conformance/protocol/local_transport.rs"]
 mod local_transport;
+pub(crate) use local_transport::Endpoint;
 #[path = "../../../conformance/support/provider_process.rs"]
 mod provider_process;
 #[path = "../../../conformance/state-transitions/slow_consumer.rs"]

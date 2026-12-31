@@ -192,6 +192,8 @@ struct Shared {
     provider: Arc<ModelProvider>,
     executor: Option<Arc<LocalExecutor>>,
     secrets: SecretStore,
+    #[cfg(test)]
+    discovery: Option<discovery::Host>,
     shutdown: CancellationToken,
 }
 impl Drop for Shared {
@@ -221,6 +223,8 @@ impl Server {
             provider: Arc::new(ModelProvider),
             executor: executor.map(Arc::new),
             secrets: SecretStore::default(),
+            #[cfg(test)]
+            discovery: None,
             shutdown: CancellationToken::new(),
         })))
     }
@@ -230,7 +234,15 @@ impl Server {
     }
     /// Abort live work on explicit Server shutdown, not Client disconnection.
     pub fn shutdown(&self) {
+        #[cfg(test)]
+        if let Some(host) = self.discovery() {
+            host.close();
+        }
         self.0.shutdown.cancel();
+    }
+    #[cfg(test)]
+    pub(crate) fn discovery(&self) -> Option<&discovery::Host> {
+        self.0.discovery.as_ref()
     }
     /// Dispatch an initialized peer's operation. The adapter owns the handshake gate.
     #[tracing::instrument(skip_all, fields(server_id = %self.id(), connection_id = %connection.id()))]
