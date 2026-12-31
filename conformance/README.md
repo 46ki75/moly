@@ -198,8 +198,11 @@ then `cargo test --locked -p moly-server --bin moly-server core::recording::owne
 [Fresh creation tests](session-store/creation.rs) use a [scripted
 Store](session-store/creation.py) to separate receipt, acquisition and
 validated empty read. They cover dropped waits, intervening changes,
-failed joins and handoff loss. The Linux tests also check exclusive
-ownership and an empty tree after release and reopen.
+failed joins and handoff loss. Synthetic Server configurations and workspace
+keys test stale preparation and reconfiguration between admission and
+creation. Linux tests also check exact scoped discovery before and after
+release, exclusive ownership and an empty tree after reopening. These
+tests do not resolve Git worktrees or display a CLI notice.
 The [scripted peer](session-store/owned_peer.py) simulates receipt loss
 and changes across processes; its durability echo is not a persistence
 test. On Linux, [JSONL cases](session-store/owned_linux.rs) use a disposable

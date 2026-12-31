@@ -21,6 +21,8 @@ def main():
     reply(rpc, role="session_store", **params)
     rpc, params = receive("store.configure")
     assert params == dict(namespace="fixture", options={}, credential="synthetic-store")
+    if scenario == "reconfigure":
+        block()  # Admission happened, but store.create cannot be sent yet.
     if scenario == "volatile":
         reply(rpc, namespace="fixture", durability="volatile")
         return
@@ -29,7 +31,7 @@ def main():
     session, operation, header = params["session_id"], params["operation_id"], params["header"]
     assert UUID(operation) != UUID(session)
     assert json.loads(header) == dict(type="session", format_version=2, session_id=session,
-                                     created_at_ms=42, scope="full_tree", workspace=None,
+                                     created_at_ms=42, scope="full_tree", workspace="tree-A",
                                      name=None, forked_from=None)
     marker.write_text(session + " " + operation)
     if scenario in {"gated", "lost"}:

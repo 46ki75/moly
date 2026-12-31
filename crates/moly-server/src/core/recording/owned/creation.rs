@@ -1,13 +1,14 @@
 //! Create an empty conversation, never resume one. No user input, activation
 //! or authority to run a model or tool.
 use super::{Failure, Writer, probe, worker};
+use crate::core::Server;
 use moly_protocol::{
-    SessionId,
+    ServerId, SessionId,
     history::{
         EntryId, ExportScope, SessionHeader,
         v2::{FORMAT_VERSION, HistoryRecord},
     },
-    store::{Command, OperationId, Revision},
+    store::{Command, OperationId, Revision, discovery::MAX_WORKSPACE_BYTES},
 };
 use moly_store_client::{Config, Error, StoreClient};
 use std::{sync::Arc, task::Waker};
@@ -34,6 +35,64 @@ enum Phase {
     Settled,
 }
 
+/// One Server configuration observed before saving. The host supplies a
+/// trusted, lossless workspace lookup, never a Client filter or stored hint.
+pub(in crate::core) struct Association {
+    server: ServerId,
+    revision: u64,
+    execution: String,
+    workspace: String,
+}
+
+impl Association {
+    pub(in crate::core) fn prepare(
+        server: &Server,
+        resolve: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<Self, Failure> {
+        let (revision, execution) = {
+            let current = server.0.config.lock().map_err(|_| Failure::Workspace)?;
+            let config = current.config.as_ref().ok_or(Failure::Workspace)?;
+            (current.revision, config.workspace.clone())
+        };
+        // A failed lookup must not create an unassociated or unfilterable session.
+        let workspace = resolve(&execution)
+            .filter(|key| (1..=MAX_WORKSPACE_BYTES).contains(&key.len()))
+            .ok_or(Failure::Workspace)?;
+        Ok(Self {
+            server: server.id(),
+            revision,
+            execution,
+            workspace,
+        })
+    }
+
+    /// Exact configured directory for the pre-save notice, not the grouping key.
+    pub(in crate::core) fn execution(&self) -> &str {
+        &self.execution
+    }
+
+    fn admit(self, server: &Server) -> Result<String, Failure> {
+        let current = server
+            .0
+            .config
+            .lock()
+            .map_err(|_| Failure::StaleWorkspace)?;
+        // Admission fixes the association. A later apply, even before the
+        // durable receipt, cannot redirect this creation or authorize a run.
+        if server.id() != self.server
+            || current.revision != self.revision
+            || current
+                .config
+                .as_ref()
+                .is_none_or(|c| c.workspace != self.execution())
+            || server.0.shutdown.is_cancelled()
+        {
+            return Err(Failure::StaleWorkspace);
+        }
+        Ok(self.workspace)
+    }
+}
+
 /// The host retains this outside Client tasks, including through shutdown
 /// and uncertainty. Keep the exact intent, not the Store credential. Even
 /// an exact creation retry could publish a new session; never retry here.
@@ -47,17 +106,20 @@ pub(in crate::core) struct Creation {
 
 impl Creation {
     pub(in crate::core) fn begin(
+        server: &Server,
+        association: Association,
         binding: Config,
         credential: Option<String>,
         created_at_ms: u64,
     ) -> Result<Self, Failure> {
+        let workspace = association.admit(server)?;
         let session_id = SessionId::new();
         let header = HistoryRecord::Session(SessionHeader {
             session_id,
             format_version: FORMAT_VERSION,
             scope: ExportScope::FullTree,
             created_at_ms,
-            workspace: None,
+            workspace: Some(workspace),
             name: None,
             forked_from: None,
         });

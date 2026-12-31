@@ -40,6 +40,10 @@ pub(in crate::core) enum Failure {
     InvalidRecovery,
     #[error("inconsistent saved session")]
     Inconsistent,
+    #[error("saved workspace association unavailable")]
+    Workspace,
+    #[error("saved workspace preparation no longer applies")]
+    StaleWorkspace,
     #[error("saved session changed after creation")]
     Advanced,
     #[error("saved session ownership unavailable")]
