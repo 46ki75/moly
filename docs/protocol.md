@@ -496,8 +496,9 @@ new codes and must not parse human-readable messages.
 
 The [handshake](../conformance/schemas/saved-handshake-v1.json),
 [catalog](#saved-catalog-transfer-v1) and [inspection](#saved-inspection-transfer-v1)
-are payload contracts, **not yet callable** through the Agent Server or
-SDK. They do not change ordinary v3 initialization or require a Provider.
+are supported by the [native Client SDK](../crates/moly-client/README.md#read-only-saved-discovery).
+The bundled Agent Server still returns `unknown_method`. These methods
+do not change ordinary v3 initialization or require a Provider.
 Only trusted local Clients may select trusted, credential-free local Stores.
 The Agent Server must authorize each request. Neither a workspace filter
 nor a negotiation or transfer ID grants access.

@@ -21,7 +21,8 @@ mod transport;
 
 #[cfg(not(target_family = "wasm"))]
 pub use client::{
-    Client, Error, Events, GuardedTool, Interaction, Preparation, Tool, ToolApproval, Update,
+    Client, Error, Events, GuardedTool, Interaction, Preparation, SavedContinuation, SavedPage,
+    Tool, ToolApproval, Update,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use file::{FileWorkspace, FileWorkspaceError};

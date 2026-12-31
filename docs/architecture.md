@@ -62,8 +62,29 @@ The [catalog codec](protocol.md#saved-catalog-transfer-v1) retains the
 actual Store cursor on the Agent Server side. Clients see a listing ID and
 page number, not omitted session IDs. The [Agent handshake codec](protocol.md#saved-discovery-negotiation-v1)
 checks a one-use agreement before a trusted Client supplies the resolved
-Store binding and initial query. Runtime integration still needs host
-authorization, negotiation state, bounded resource ownership and SDK access.
+Store binding and initial query. The [native SDK](../crates/moly-client/README.md#read-only-saved-discovery)
+implements the Client side. The bundled Agent Server still needs
+authorization, negotiation state and bounded ownership of Store resources.
+
+Each SDK connection remembers up to 4,096 accepted discovery agreements
+and at most one initial transfer ID per agreement, without eviction.
+For discovery, the reader rejects a reply if the local byte stream has
+not yet accepted the complete request frame at correlation. This is not
+proof of receipt by a trusted Server. The reader records IDs before waking
+a waiter that may never resume. As for other RPCs, it ignores late replies
+after cancellation removes a pending request.
+
+Reused agreements invalidate a still-waiting query. A repeated listing
+ID also invalidates the earlier continuation and any outstanding fetch:
+the next request would otherwise be ambiguous. Before each first-byte
+attempt, the writer checks for invalidation and dropped discovery waits.
+A write already in progress can race cancellation. After any progress
+the writer must finish the frame or close the connection.
+Continuation handles do not keep a Client alive. The SDK admits one
+inspection per connection and moves assembly and tree validation onto
+Tokio blocking workers. Dropping the wait does not free a worker's slot
+early. This bounds concurrent assembly, not process memory, connections
+or results retained by the application.
 
 The snapshot codec bounds records to 1 MiB, snapshots to 64 MiB, entries to 100,000,
 and JSON-valued payloads to 64 nested edges. Unknown semantic records, malformed
@@ -295,6 +316,7 @@ crates/
 ├── moly-client/src/
 │   ├── lib.rs         public Agent Client SDK and protocol facade
 │   ├── client.rs      semantic Client and callback dispatcher
+│   ├── client/discovery.rs read-only discovery through an Agent Server
 │   ├── memory.rs      optional Client Executor over one in-memory document
 │   └── transport/     private client-side IPC, JSONL, duplex RPC
 ├── moly-provider-client/src/  public MPP operations; private framing/supervision

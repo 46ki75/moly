@@ -137,6 +137,59 @@ async fn public_client_config_tools_replay_and_clone_lifetime() -> Result<(), Te
 }
 
 #[tokio::test]
+async fn default_server_refuses_saved_discovery_without_configuring_a_provider()
+-> Result<(), TestError> {
+    use moly_client::protocol::{
+        SessionId,
+        model::ComponentCommand,
+        saved::handshake::Binding,
+        store::{HistoryVersion, discovery::Scope},
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let directory = tempfile::tempdir()?;
+        #[cfg(unix)]
+        let endpoint = directory
+            .path()
+            .join("s")
+            .to_str()
+            .ok_or("invalid test endpoint")?
+            .to_owned();
+        #[cfg(windows)]
+        let endpoint = format!("moly-sdk-{}", moly_client::protocol::ConnectionId::new());
+        let mut server = ServerProcess::spawn(&endpoint).await?;
+        let (client, _events) = Client::connect(&endpoint).await?;
+        let executable = directory
+            .path()
+            .join("no-store.exe")
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "invalid test directory")?;
+        let binding = || Binding {
+            command: ComponentCommand {
+                executable: executable.clone(),
+                args: Vec::new(),
+                env: Default::default(),
+            },
+            namespace: "synthetic".into(),
+            options: json!({}),
+        };
+        assert!(
+            matches!(client.list_saved(HistoryVersion::V1, binding(), Scope::All, 1).await,
+            Err(Error::Remote(error)) if error.code == "unknown_method")
+        );
+        assert!(
+            matches!(client.inspect_saved(HistoryVersion::V2, binding(), SessionId::new()).await,
+            Err(Error::Remote(error)) if error.code == "unknown_method")
+        );
+        let snapshot = client.config().await?;
+        assert!(snapshot.config.is_none() && snapshot.revision == 0);
+        server.stop().await?;
+        Ok::<_, TestError>(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn invalid_endpoint_has_a_public_io_error() -> Result<(), TestError> {
     tokio::time::timeout(Duration::from_secs(5), async {
         for endpoint in ["", "invalid\0endpoint"] {
