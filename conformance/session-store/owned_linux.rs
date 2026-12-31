@@ -25,6 +25,8 @@ use serde_json::json;
 use std::{env, fs::Permissions, os::unix::fs::PermissionsExt};
 use tempfile::TempDir;
 
+#[path = "fork_linux.rs"]
+mod fork;
 #[path = "mailbox_linux.rs"]
 mod mailbox;
 
@@ -194,7 +196,15 @@ impl Fixture {
 
     async fn seed_at(entries: &[String], head: Option<EntryId>) -> Result<Self, Error> {
         let empty = grant(0, 0);
-        let session_id = empty.summary.session_id;
+        Self::seed_tree(empty.summary.session_id, empty.header, entries, head).await
+    }
+
+    async fn seed_tree(
+        session_id: SessionId,
+        header: String,
+        entries: &[String],
+        head: Option<EntryId>,
+    ) -> Result<Self, Error> {
         let fixture = Self {
             root: Self::root(),
             session_id,
@@ -213,14 +223,19 @@ impl Fixture {
             .request(Command::Create {
                 session_id,
                 operation_id: OperationId(SessionId::new().0),
-                header: empty.header,
+                header,
             })
             .await?;
         if !entries.is_empty() {
             let claim = client.acquire_with_capacity(session_id).await?.claim;
             let mut base = 0;
             for batch in entries.chunks(MAX_ITEMS) {
-                let revision = base + batch.len() as u64;
+                // A branch copy can have gaps in its original sequence numbers.
+                let last = batch.last().expect("nonempty chunk");
+                let revision = serde_json::from_str::<serde_json::Value>(last)
+                    .expect("fixture record")["sequence"]
+                    .as_u64()
+                    .expect("fixture sequence");
                 client
                     .request(Command::Commit {
                         session_id,
@@ -748,6 +763,10 @@ async fn second_page_hidden_dispatch_requires_acknowledgment_then_interrupted_cl
     assert_eq!(fresh.view.grant.summary.revision.0, 68);
     let view = evidence(&fresh);
     assert!(view.selected.is_empty() && view.open_run.is_none() && view.unacknowledged.is_none());
+    assert!(fresh.fork_evidence()?.entries.is_empty());
+    let end = fresh.view.recording.history.entries[67].id;
+    fresh.commit(Some(end), vec![]).await?;
+    assert!(fresh.fork_evidence()?.entries == entries);
     fresh.release().await?;
     Ok(())
 }
