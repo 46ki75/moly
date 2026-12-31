@@ -1,7 +1,8 @@
-//! Fresh-conversation storage policy for conformance only. No Store access.
+//! CLI session storage policy for conformance only. No Store access.
 use crate::Mode;
 use std::{ffi::OsString, path::PathBuf};
 
+mod latest;
 mod notice;
 
 #[path = "../../../conformance/session-store/cli_saving.rs"]

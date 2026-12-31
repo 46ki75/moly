@@ -912,6 +912,32 @@ or output failure block the simulated step. Flush proves neither receipt
 nor consent. There is no profile resolution, negotiation, terminal or REPL
 integration for saving. Neither automatic saving nor `--no-session` is enabled.
 
+### Latest session policy (conformance only)
+
+The [CLI decision](../crates/moly/src/saving/latest.rs) models
+[which session is latest](session-store.md#which-session-is-latest).
+It needs a complete, consistent observation in one authorized binding
+and the exact current workspace. Ordinary discovery pages supply neither
+a consistent cross-page view nor acceptance order. Never use listing order,
+history entries, timestamps or revisions as substitutes.
+
+The fixture gives each session one of three facts about accepted user
+input: none, possible up to an upper bound, or definite with an inclusive
+range for the most recent acceptance. Bounds are synthetic relative ranks,
+not a proposed protocol. The evidence must count delivered steering and
+accepted queued messages but not pending input or later assistant activity.
+If a session already has accepted input, uncertainty about a later
+acceptance can widen its range but cannot make it empty.
+
+Select a definite candidate only when its lower bound exceeds every
+other nonempty or possibly nonempty session's upper bound. Check blockers
+after ranking. A known blocked winner stays identified, with its reason
+and whether inspection can be offered. Otherwise, if no winner is proven,
+explain why and offer the workspace picker interactively or return an
+error. Direct mode, opt-out and unresolved workspace fail before discovery.
+The selector uses linear space to check distinct IDs. It neither obtains
+evidence nor implements a flag, picker, inspection or activation.
+
 ## Deliberate limits and pressure points
 
 - No Daemon yet: no Agent Server adoption, Daemon supervision/restart, or scheduler.
