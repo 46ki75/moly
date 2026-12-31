@@ -65,12 +65,27 @@ apply to future saving, not to the standalone discovery binding.
   empty. [XDG base directories](https://specifications.freedesktop.org/basedir/latest/#basics)
   must be absolute. Never resolve a relative value against the workspace.
   Do not assume backups.
-- **Association.** Use the Agent Server's configured execution workspace at
-  creation. If the CLI starts in worktree B and the Server operates in a
-  different worktree A, show the mismatch before saving. The session belongs
-  to A. The default listing from B still filters for B; use A or explicitly
-  list all accessible sessions to find it. Later attachments neither change
-  the association nor expand tool access.
+- **Association.** At creation, retain [both the workspace group and the
+  exact execution directory](https://github.com/46ki75/moly/issues/68#issuecomment-8257291887)
+  from the Agent Server's configuration. Use the group for discovery and
+  the directory for continuation checks. Keep both out of logs and model
+  input. Later attachments neither change the association nor expand tool
+  access.
+
+Before the first save of each CLI invocation, show a
+[compact notice](https://github.com/46ki75/moly/issues/68#issuecomment-8256822212)
+with the effective destination, retention until explicit deletion and
+`--no-session` opt-out. Explain that both location identifiers are retained
+as sensitive metadata. For local JSONL, warn that prompts, source code,
+tool data and opaque replay metadata are stored in plaintext and may
+contain secrets. This is not a confirmation prompt. There is no need
+to repeat it for every `/new`.
+
+Still show any mismatch between the CLI launch workspace and the Agent
+Server execution workspace before saving. For example, if the CLI starts
+in worktree B and the Server operates in A, associate the session with A.
+Default discovery from B still filters for B; use A or explicitly list
+all accessible sessions to find it.
 
 ## Choosing a saved session
 
@@ -82,12 +97,10 @@ starts fresh.
 |---|---|
 | `moly --resume` | Open an interactive picker. |
 | `moly --resume <id>` | Select that session in the configured Store and namespace. |
-| `moly --continue` | Select the most recently active session in the current workspace. |
+| `moly --continue` | Select the session with the latest accepted user message in the current workspace. |
 
 Selection does not start inference, execute tools or restart interrupted
-work. A session's revision orders changes **within that session**, not
-activity across sessions. Neither the last ID on a listing page nor the
-largest revision identifies the most recently active session.
+work.
 
 [Default discovery](https://github.com/46ki75/moly/issues/68#issuecomment-8240775414)
 groups subdirectories by Git worktree root, not by the repository shared
@@ -95,13 +108,44 @@ between worktrees. Outside a worktree, use the current directory. Never
 broaden a failed filter. Offer an explicit all-accessible view within the
 configured Store and namespace, including unassociated sessions.
 
+### Which session is latest?
+
+[Count user input on acceptance](https://github.com/46ki75/moly/issues/68#issuecomment-8256821405),
+including delivered steering and accepted follow-ups, not merely queued
+text. If B accepts a message while A is running, a later reply, tool
+result or completion in A does not put A ahead of B. Browsing, renaming
+and selecting a branch do not count either.
+
+- Show [empty sessions](https://github.com/46ki75/moly/issues/68#issuecomment-8257239609)
+  separately in the picker and exclude them from `--continue`. Empty means
+  no accepted user message. An ambiguous write proves neither acceptance
+  nor absence.
+- If a tie, missing ordering information or incomplete discovery prevents
+  a unique choice, explain why. Offer the workspace picker interactively;
+  return an explicit error noninteractively. Never guess or widen the scope.
+- If the latest session is known but blocked, identify it and explain why
+  (for example, another Server owns it or its journal is damaged). Offer
+  authorized inspection where possible or let the user explicitly choose
+  another session. Never silently open an older one.
+
+This requires reliable ordering across sessions. Revisions order changes
+only within a session. The [current discovery pages](session-store-protocol.md#read-only-discovery-v1)
+provide neither that order nor a snapshot across pages. Listing order and
+the mere presence of input in history cannot establish the latest acceptance.
+
+### Where would it run?
+
 Grouping changes neither the configured execution workspace nor the files
-tools may access. For example, starting in `repo/src` can show sessions
-from `repo/tests` in the same worktree without granting access to that
-directory. Allow authorized inspection without a workspace-switch prompt.
-When the execution workspace differs from the saved association, show the
-mismatch and require explicit confirmation before continuing there. This
-does not restore permissions or waive [recovery checks](#where-saving-changes-the-agent-loop).
+tools may access. Authorized inspection needs no workspace-switch prompt.
+For [continuation](https://github.com/46ki75/moly/issues/68#issuecomment-8257239047),
+compare the proposed **Agent Server execution directory** with the original.
+The CLI launch directory alone cannot establish a match. Show any workspace
+or directory change and require explicit confirmation, even from `repo/src`
+to `repo/tests` in the same worktree. If the original directory is unknown,
+say so, show the proposed directory and require confirmation. Do not guess
+or permanently limit the session to inspection for that reason alone.
+Confirmation does not change the saved association, grant tool access or waive
+[recovery checks](#where-saving-changes-the-agent-loop).
 
 ## Titles and retention
 
@@ -109,13 +153,23 @@ Derive a short [default title](https://github.com/46ki75/moly/issues/68#issuecom
 locally from the first **accepted** user message, without a model call.
 Do not use pending input or infer acceptance from an unconfirmed write.
 Allow manual renaming. Treat titles as sensitive display text. Never log
-them or add them to model context.
+them or add them to model context. Show current-workspace titles. Mask
+[titles from other workspaces](https://github.com/46ki75/moly/issues/68#issuecomment-8256822212)
+and those without a verified workspace association until the user
+explicitly reveals them. Listing all accessible sessions is not a reveal
+request. Masking is a display rule, not an access control.
 
-Retain saved sessions until the user explicitly confirms deletion.
-Do not expire sessions or evict older ones to free space. Neither changing
-the title nor compacting model context deletes the transcript. The current
-MSSP versions have no rename or delete operation. A session header is part
-of the original creation operation, not a mutable title slot.
+Retain saved sessions, including empty ones, until the user explicitly
+confirms deletion. Do not expire sessions or evict older ones to free
+space. Neither renaming nor compacting model context deletes history.
+The confirmation must identify the target and explain that shared history
+may remain in [independent forks](https://github.com/46ki75/moly/issues/68#issuecomment-8257239609).
+Delete only the confirmed session. Deleting A must leave a fork B usable
+with the history it needs and its record of the source session and branch
+point.
+
+The current MSSP versions have no rename or delete operation. A session
+header is part of the original creation operation, not a mutable title slot.
 
 ## What survives
 
@@ -249,10 +303,7 @@ directory replacement and external deletion are outside this failure model.
 
 Use private, owner-only directories and files outside tool-accessible
 workspaces. Never change permissions on existing files or directories
-to make a destination usable. Before saving, show the plaintext
-destination, retention policy and opt-out.
-Warn that local JSONL retains plaintext prompts, source code, tool data and
-opaque replay metadata, potentially including secrets embedded in content.
+to make a destination usable.
 Keep authentication material, leases and launch configuration out of the
 history schema and exports. Do not log payloads. Treat saved data as
 untrusted: validate the entire loaded revision before activation and never
