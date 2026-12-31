@@ -160,6 +160,17 @@ listing. A verified prefix is evidence, not a complete history or a new
 durability acknowledgment. Even if the last line appears parseable, without
 its LF the entire change is outside the verified boundary.
 
+[Default discovery](https://github.com/46ki75/moly/issues/68#issuecomment-8240775414)
+is scoped to the current workspace. Offer an explicit all-accessible view
+within the selected Store and namespace, including unassociated sessions.
+Never broaden a failed filter. Association does not authorize file access.
+The [private Linux catalog](../crates/moly-store/src/files/catalog.rs)
+tests exact matching of supplied hints, not how a host identifies a
+workspace or chooses an association at creation. If damage prevents
+verification, signal the gap without including unmatched IDs in scoped
+results. Keep backend scan positions private; even an empty page can have
+a continuation.
+
 Start with cooperating writers on a trusted, stable local Linux filesystem.
 Target process-crash recovery; a process kill does **not** simulate power
 loss. Sync each commit before acknowledgment. Network filesystems, hostile

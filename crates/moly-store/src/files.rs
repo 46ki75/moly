@@ -27,6 +27,8 @@ use std::{
 use uuid::Uuid;
 
 #[cfg(test)]
+mod catalog;
+#[cfg(test)]
 mod tests;
 
 const CHILD: ResolveFlags = ResolveFlags::BENEATH
@@ -36,6 +38,7 @@ const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::CLOEXEC);
 const PRIVATE: Mode = Mode::RUSR.union(Mode::WUSR);
+const DIRECTORY_LIMIT: usize = 100_000;
 const PAGE_BYTES: usize = 32 * 1024 * 1024;
 
 fn errno(error: Errno) -> Code {
@@ -169,20 +172,49 @@ fn transaction(dir: &File) -> Result<File, Code> {
     Ok(gate)
 }
 
-// No MSSP route yet: opening for inspection must not create a missing
-// namespace, synchronize a recovered journal or acquire a lifetime claim.
-#[cfg(test)]
-fn inspect_existing(
-    root: &Path,
-    namespace: &str,
-    id: SessionId,
-    history: HistoryVersion,
-) -> Result<journal::Inspection, Code> {
-    let dir = open_namespace(&open_root(root)?, namespace)?.ok_or(Code::NotFound)?;
-    let _gate = transaction(&dir)?;
-    let file = open(&dir, &format!("{id}.jsonl"), false)?.ok_or(Code::NotFound)?;
-    open(&dir, &format!("{id}.lock"), false)?.ok_or(Code::Unavailable)?;
-    journal::inspect(BufReader::new(file), namespace, id, history)
+fn directory(
+    dir: &File,
+    max: usize,
+) -> Result<impl Iterator<Item = Result<fs::DirEntry, Code>>, Code> {
+    Ok(fs::Dir::read_from(dir)
+        .map_err(errno)?
+        .enumerate()
+        .map(move |(i, item)| {
+            if i >= max {
+                return Err(Code::LimitExceeded);
+            }
+            item.map_err(errno)
+        }))
+}
+
+// Finish validating the entire namespace before inspecting any candidate.
+// An invalid journal name has no session ID at which to report a failure.
+fn candidates(
+    dir: &File,
+    directory_limit: usize,
+    after: Option<SessionId>,
+    limit: u32,
+) -> Result<BTreeSet<Uuid>, Code> {
+    // Bound both inspection and retained names, regardless of directory order.
+    let mut ids = BTreeSet::new();
+    for item in directory(dir, directory_limit)? {
+        let item = item?;
+        let Some(bytes) = item.file_name().to_bytes().strip_suffix(b".jsonl") else {
+            continue;
+        };
+        let name = std::str::from_utf8(bytes).map_err(|_| Code::Corrupt)?;
+        let id = Uuid::parse_str(name).map_err(|_| Code::Corrupt)?;
+        if id.is_nil() || id.to_string() != name {
+            return Err(Code::Corrupt);
+        }
+        if after.is_none_or(|s| s.0 < id) {
+            ids.insert(id);
+            if ids.len() > limit as usize + 1 {
+                ids.pop_last();
+            }
+        }
+    }
+    Ok(ids)
 }
 
 struct Owner {
@@ -214,27 +246,8 @@ impl Files {
             namespace: namespace.into(),
             owners: HashMap::new(),
             sync: File::sync_all,
-            directory_limit: 100_000,
+            directory_limit: DIRECTORY_LIMIT,
         })
-    }
-
-    fn directory(
-        &self,
-        reserve: usize,
-    ) -> Result<impl Iterator<Item = Result<fs::DirEntry, Code>>, Code> {
-        let max = self
-            .directory_limit
-            .checked_sub(reserve)
-            .ok_or(Code::LimitExceeded)?;
-        Ok(fs::Dir::read_from(&self.dir)
-            .map_err(errno)?
-            .enumerate()
-            .map(move |(i, item)| {
-                if i >= max {
-                    return Err(Code::LimitExceeded);
-                }
-                item.map_err(errno)
-            }))
     }
 
     fn lock(&self, id: SessionId) -> Result<File, Code> {
@@ -273,8 +286,11 @@ impl Files {
             let existing = open(&self.dir, &lock, true)?;
             // Reserve space for both names before creating either. The
             // staging name becomes the journal, even at the capacity limit.
-            self.directory(1 + usize::from(existing.is_none()))?
-                .try_for_each(|item| item.map(drop))?;
+            let room = self
+                .directory_limit
+                .checked_sub(1 + usize::from(existing.is_none()))
+                .ok_or(Code::LimitExceeded)?;
+            directory(&self.dir, room)?.try_for_each(|item| item.map(drop))?;
             let create = |sidecar: &mut File| {
                 sidecar.try_lock().map_err(|_| Code::Unavailable)?;
                 (self.sync)(sidecar).map_err(|_| Code::Unavailable)?;
@@ -353,25 +369,7 @@ impl Files {
     }
 
     fn list(&self, after: Option<SessionId>, limit: u32, mut budget: usize) -> Result<Reply, Code> {
-        // Bound both inspection and retained names, regardless of directory order.
-        let mut ids = BTreeSet::new();
-        for item in self.directory(0)? {
-            let item = item?;
-            let Some(bytes) = item.file_name().to_bytes().strip_suffix(b".jsonl") else {
-                continue;
-            };
-            let name = std::str::from_utf8(bytes).map_err(|_| Code::Corrupt)?;
-            let id = Uuid::parse_str(name).map_err(|_| Code::Corrupt)?;
-            if id.is_nil() || id.to_string() != name {
-                return Err(Code::Corrupt);
-            }
-            if after.is_none_or(|s| s.0 < id) {
-                ids.insert(id);
-                if ids.len() > limit as usize + 1 {
-                    ids.pop_last();
-                }
-            }
-        }
+        let ids = candidates(&self.dir, self.directory_limit, after, limit)?;
         let mut sessions = vec![];
         let found = ids.len();
         for id in ids.into_iter().take(limit as usize).map(SessionId) {

@@ -6,6 +6,7 @@ use std::{
 };
 use tempfile::TempDir;
 
+mod discovery;
 mod inspection;
 
 fn root() -> TempDir {
