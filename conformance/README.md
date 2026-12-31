@@ -86,6 +86,13 @@ cross-commit evidence, per-call capacity, acknowledgment, interrupted closure,
 selection and exact paged reads. The Python peer does not test concurrent
 processes, persistent storage, live activation or a remote service.
 
+The separate [read-only discovery cases](session-store/discovery.rs)
+exercise the [discovery v1 codec](../docs/session-store-protocol.md#read-only-discovery-v1)
+only: affirmative negotiation, writer rejection, scoped scan progress,
+item problems, warned inspection boundaries, maximum records and exact
+read pins. The [schema](schemas/session-store-discovery-v1.json) describes
+individual frames, not channel state. No discovery peer is wired up yet.
+
 Run `cargo test --locked -p moly-store` to exercise the same
 [process suite](session-store/interop.rs) against the bundled Rust
 [volatile reference](../docs/session-store-protocol.md#volatile-reference-implementation).
@@ -111,7 +118,7 @@ and invalid histories with correct checksums. Private
 check read-only access to a verified prefix with a loss warning, including
 a torn tool result. [Catalog cases](../crates/moly-store/src/files/tests/discovery.rs)
 exercise mixed healthy and damaged pages, scoped gaps, work limits and
-namespace failures. Neither MSSP version exposes these paths. These are not
+namespace failures. Neither MSSP v1 nor v2 exposes these paths. These are not
 tests of power loss, hostile replacement, storage hardware or live Agent
 Server saving.
 

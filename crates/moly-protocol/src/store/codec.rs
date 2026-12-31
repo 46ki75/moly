@@ -29,7 +29,7 @@ fn encode(value: &Value) -> Result<Vec<u8>, Error> {
 // Serde can supply missing nullable fields, normalize UUID spellings and
 // deserialize a struct from a positional array. None is allowed on this wire.
 // Compare JSON values, never encodings; history records stay exact strings.
-fn strict<T: Serialize + DeserializeOwned>(value: Value) -> Option<T> {
+pub(super) fn strict<T: Serialize + DeserializeOwned>(value: Value) -> Option<T> {
     let typed: T = serde_json::from_value(value.clone()).ok()?;
     (serde_json::to_value(&typed).ok()? == value).then_some(typed)
 }
@@ -96,6 +96,65 @@ impl Code {
             | Self::Unsupported => true,
         }
     }
+}
+
+// Validate the common envelope before applying a channel-specific method set.
+pub(super) fn request_parts(bytes: &[u8], previous_id: u32) -> Result<(u32, Value), Error> {
+    let Value::Object(mut object) = frame(bytes)? else {
+        return Err(Error::InvalidFrame);
+    };
+    let id = object
+        .remove("id")
+        .and_then(|n| u32::try_from(n.as_u64()?).ok())
+        .filter(|id| *id > previous_id)
+        .ok_or(Error::InvalidFrame)?;
+    if object.remove("type") != Some(json!("request"))
+        || object.remove("version") != Some(json!(VERSION))
+        || object.len() != 2
+        || !object.get("method").is_some_and(Value::is_string)
+        || !object.get("params").is_some_and(Value::is_object)
+    {
+        return Err(Error::InvalidFrame);
+    }
+    Ok((id, Value::Object(object)))
+}
+
+pub(super) fn encode_request(id: u32, command: &impl Serialize) -> Result<Vec<u8>, Error> {
+    let mut value = serde_json::to_value(command).map_err(|_| Error::InvalidFrame)?;
+    value["version"] = json!(VERSION);
+    value["type"] = json!("request");
+    value["id"] = json!(id);
+    encode(&value)
+}
+
+pub(super) fn result(
+    id: u32,
+    bytes: &[u8],
+    applies: impl FnOnce(Code) -> bool,
+) -> Result<Value, Error> {
+    let mut object = frame(bytes)?;
+    if object["id"] != id
+        || object["version"] != VERSION
+        || object.as_object().is_none_or(|fields| fields.len() != 4)
+    {
+        return Err(Error::InvalidFrame);
+    }
+    if object["type"] == "error" {
+        let code = error_code(id, &object)?;
+        if !applies(code) {
+            return Err(Error::InvalidFrame);
+        }
+        return Err(Error::Rejected { id, code });
+    }
+    if object["type"] != "response" || !object["result"].is_object() {
+        return Err(Error::InvalidFrame);
+    }
+    Ok(object["result"].take())
+}
+
+pub(super) fn encode_response(id: u32, reply: &impl Serialize) -> Result<Vec<u8>, Error> {
+    let result = serde_json::to_value(reply).map_err(|_| Error::InvalidFrame)?;
+    encode(&envelope(id, "response", result))
 }
 
 impl Protocol {
@@ -204,25 +263,8 @@ impl Request {
         previous_id: u32,
         protocol: Option<Protocol>,
     ) -> Result<Self, Error> {
-        let Value::Object(mut object) = frame(bytes)? else {
-            return Err(Error::InvalidFrame);
-        };
-        let id = object
-            .remove("id")
-            .and_then(|n| u32::try_from(n.as_u64()?).ok())
-            .filter(|id| *id > previous_id)
-            .ok_or(Error::InvalidFrame)?;
-        if object.remove("type") != Some(json!("request"))
-            || object.remove("version") != Some(json!(VERSION))
-            || object.len() != 2
-            || !object.get("params").is_some_and(Value::is_object)
-        {
-            return Err(Error::InvalidFrame);
-        }
-        let method = object
-            .get("method")
-            .and_then(Value::as_str)
-            .ok_or(Error::InvalidFrame)?;
+        let (id, object) = request_parts(bytes, previous_id)?;
+        let method = object["method"].as_str().ok_or(Error::InvalidFrame)?;
         let rejection = match method {
             "initialize" => match phase {
                 Some(Phase::Initialized | Phase::Configured) => Some(Code::AlreadyInitialized),
@@ -244,7 +286,7 @@ impl Request {
         if let Some(code) = rejection {
             return Err(Error::Rejected { id, code });
         }
-        let command = strict(Value::Object(object)).ok_or(Error::Rejected {
+        let command = strict(object).ok_or(Error::Rejected {
             id,
             code: Code::InvalidParams,
         })?;
@@ -279,11 +321,7 @@ impl Request {
 
     /// Encode exactly one request payload, excluding LF.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        let mut value = serde_json::to_value(&self.command).map_err(|_| Error::InvalidFrame)?;
-        value["version"] = json!(VERSION);
-        value["type"] = json!("request");
-        value["id"] = json!(self.id);
-        encode(&value)
+        encode_request(self.id, &self.command)
     }
 
     /// Verify a standard reply. Use [`Self::decode_response`] for MSSP v2
@@ -306,24 +344,7 @@ impl Request {
         bytes: &[u8],
         durability: Option<Durability>,
     ) -> Result<Response, Error> {
-        let mut object = frame(bytes)?;
-        if object["id"] != self.id
-            || object["version"] != VERSION
-            || object.as_object().is_none_or(|fields| fields.len() != 4)
-        {
-            return Err(Error::InvalidFrame);
-        }
-        if object["type"] == "error" {
-            let code = error_code(self.id, &object)?;
-            if !code.applies(&self.command) {
-                return Err(Error::InvalidFrame);
-            }
-            return Err(Error::Rejected { id: self.id, code });
-        }
-        if object["type"] != "response" || !object["result"].is_object() {
-            return Err(Error::InvalidFrame);
-        }
-        let result = object["result"].take();
+        let result = result(self.id, bytes, |code| code.applies(&self.command))?;
         if matches!(self.protocol, Protocol::V2(_))
             && matches!(self.command, Command::Acquire { .. })
         {
@@ -347,8 +368,7 @@ impl Request {
             Response::Standard(reply) => self.encode_reply(reply, durability),
             Response::Granted(grant) => {
                 self.check_grant(grant)?;
-                let result = serde_json::to_value(grant).map_err(|_| Error::InvalidFrame)?;
-                encode(&envelope(self.id, "response", result))
+                encode_response(self.id, grant)
             }
         }
     }
@@ -360,7 +380,6 @@ impl Request {
         durability: Option<Durability>,
     ) -> Result<Vec<u8>, Error> {
         self.check(reply, durability)?;
-        let result = serde_json::to_value(reply).map_err(|_| Error::InvalidFrame)?;
-        encode(&envelope(self.id, "response", result))
+        encode_response(self.id, reply)
     }
 }

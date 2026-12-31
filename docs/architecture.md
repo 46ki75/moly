@@ -50,6 +50,13 @@ Commits and pages carry at most 64 entry strings totaling at most 1 MiB decoded.
 the session header, all pages and selection. Frame limits bound encoded bytes,
 not intermediate JSON allocations.
 
+The separate [read-only discovery v1 codec](session-store-protocol.md#read-only-discovery-v1)
+uses the same frame and record limits. A page examines at most 64 candidates,
+not just matches. Explicit workspace filters are 1–16,384 UTF-8 bytes.
+Inspection pins one immutable view per channel, including any loss warning.
+No bundled process or SDK implements this channel yet. The Agent Server's
+smaller frame limit requires separate Client-facing pagination.
+
 The snapshot codec bounds records to 1 MiB, snapshots to 64 MiB, entries to 100,000,
 and JSON-valued payloads to 64 nested edges. Unknown semantic records, malformed
 references, duplicate JSON keys, and lossy integer conversions fail explicitly.
@@ -244,7 +251,7 @@ lose in-memory evidence; it is not proof of nonpublication.
 
 | Crate | Responsibility | Surface / stability | Allowed project dependencies |
 | --- | --- | --- | --- |
-| `moly-protocol` | IDs, Component payloads, history DTOs and pure validation | Envelope v1, Agent Server v3, MPP v2, MSSP v1/v2, history v1/v2 (independent) | None |
+| `moly-protocol` | IDs, Component payloads, history DTOs and pure validation | Envelope v1, Agent Server v3, MPP v2, MSSP v1/v2, Store discovery v1, history v1/v2 (independent) | None |
 | `moly` | CLI executable; lazy backend selection, config resolution, UI, local direct context | Product / experimental, unpublished | `moly-client`, `moly-provider-client` |
 | `moly-client` | Agent Client SDK; public headless Agent Server API, private transport and callback dispatcher | SDK / experimental, unpublished | `moly-protocol` only |
 | `moly-provider-client` | Common MPP host SDK; explicit Provider child supervision and private STDIO transport | SDK / experimental, unpublished | `moly-protocol` only |

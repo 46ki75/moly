@@ -19,6 +19,7 @@ The separate Rust executable implements the modes below. Both bundled modes
 and the Python peer support either MSSP version with either history v1 or
 [history v2](conversation-history-v2.md), one negotiated pair per channel.
 There is no Agent Server integration or CLI save/resume yet.
+For the separate codec-only profile see [read-only discovery v1](#read-only-discovery-v1).
 See the [Session Store proposal](session-store.md) for future product behavior.
 
 ## Volatile reference implementation
@@ -414,3 +415,150 @@ On lost or uncertain ownership or writes, stop new mutations and execution,
 fence late replies and reconcile under confirmed ownership, reacquiring as
 needed. Retrying storage never retries or undoes external effects. History v1
 alone cannot establish safe run boundaries or resolve unknown tool outcomes.
+
+## Read-only discovery v1
+
+This separate [wire profile](../conformance/schemas/session-store-discovery-v1.json)
+has a Rust codec (`moly_protocol::store::discovery`), not yet a Store
+implementation or Agent Server API. It does **not** extend a writer channel.
+MSSP v1/v2 methods, replies and failure behavior above are unchanged.
+
+Use the same [framing and correlation](#version-and-channel), [values and
+limits](#values-and-limits) and fixed error message. Only the five methods
+below exist on this channel. Check the method before phase, then parameters.
+A failed step does not advance the phase; even a rejected request consumes
+its ID. Never switch profiles or downgrade.
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| `store.discovery.negotiate` | `Negotiate` | `Negotiated` |
+| `store.discovery.bind` | `Bind` | `Bound` |
+| `store.discovery.list` | `List` | `Listed` |
+| `store.discovery.inspect` | `Session` | `Inspected` |
+| `store.discovery.read` | `Read` | `Page` |
+
+### Establishing a discovery channel
+
+Only launch a trusted local Store on an explicit discovery or inspection
+request. Use a dedicated channel. Send no configuration until the Store
+affirms the exact role, discovery and history versions and `read_only: true`:
+
+```json
+{"version":1,"type":"request","id":1,"method":"store.discovery.negotiate","params":{"discovery_version":1,"history_version":2}}
+{"version":1,"type":"response","id":1,"result":{"role":"session_store","discovery_version":1,"history_version":2,"read_only":true}}
+```
+
+Offer discovery `1` and history `1` or `2` as unsigned 16-bit integers. Pin
+both for the channel. A legacy `initialize` response is not an acknowledgment.
+Next, bind once with `{namespace, options}` under the same namespace and
+options rules as `store.configure`. Use only explicitly resolved, nonsecret
+options. There is no credential field; no credentials in options, arguments
+or environment either. A generic JSON codec cannot enforce this host policy.
+
+Open **only an existing namespace**. Return `{namespace, read_only: true}`
+with the exact requested name. Missing is `not_found`, not a successful empty
+list. Never create, repair, sync recovered data, take a claim, change the
+selected head or execute anything. A backend can take a short transaction
+lock for a consistent observation; filesystem reads may update access times.
+
+In Rust, use `discovery::Request::decode_offer` until successful negotiation,
+then `decode_for` with the pinned history version. Advance `Phase` from `New`
+to `Initialized` on negotiation and to `Configured` on binding. Use `new_for`
+and `encode` to send calls, `encode_reply` and `decode_reply` on the outstanding
+request for results. The peers track phase, IDs, scope, authorization, limits
+across calls and inspection lifetime, not the per-frame codec.
+
+### Scanning a catalog
+
+List with `{scope, after, limit}`. Use `{"kind":"workspace","workspace":"A"}`
+to match a **verified** header's workspace hint exactly (filter: 1–16,384 UTF-8
+bytes; no trimming, normalization or path resolution). A verified missing
+hint is a nonmatch. Never widen a failed filter. Explicit `{"kind":"all"}`
+includes unassociated sessions in this binding. Scope is not permission.
+
+Start with `after: null`. Examine at most `limit` candidates in ascending UUID
+order strictly after that position, counting nonmatches and problems too.
+Return `{items, unverified_scope, next_after}` in that order of IDs. When
+more remain, return the **last examined** ID in `next_after`; otherwise null.
+An empty filtered page can be nonfinal. Keep the same binding and scope
+throughout. This is a consistent page, not a snapshot across pages.
+
+- Each verified match yields `{kind: "verified", view, availability}`. A
+  `view` is `{session_id, revision, head, count, integrity}` at observation.
+  Count includes siblings, cannot exceed revision, and must be positive for
+  a non-null head. Availability is advisory (`available`, `in_use` or
+  `unknown`), not evidence of durability or permission to write.
+- If the candidate alone cannot be verified, return
+  `{kind: "problem", session_id, code}` **only** for all-accessible scans.
+  Use `corrupt`, `unsupported` (including a different stored format),
+  `limit_exceeded`, `denied` or `unavailable`. Return one item per examined
+  candidate in this scope and set `unverified_scope: false`.
+- In a filtered scan omit those candidates and set `unverified_scope` true
+  iff at least one such gap occurred on the page. This does not assert a
+  match. The backend position itself may identify a nonmatch. Never reveal
+  it to Clients; use a bounded opaque continuation scoped to the authorized
+  connection, binding and filter.
+- Namespace, enumeration, resource or unclassified I/O failures invalidate
+  the **whole page**. Classify at the source: e.g. a known missing sidecar
+  can be item-local `unavailable`, while an unexpected read failure cannot.
+  Never infer a skippable problem from a failed RPC.
+
+### Inspecting one history
+
+Inspect an authorized `{session_id}` independently of any list or filter.
+Validate the full tree and selection under the negotiated history rules.
+Return `{view, availability, header}` with the exact original header. The
+inspection may differ from earlier listings. In all views use exactly one
+of these integrity states:
+
+- `{"kind":"intact"}` for a complete verified history.
+- `{"kind":"later_writes_may_be_lost","verified_bytes":"1234"}` **only** for
+  an incomplete final write after a verified creation and valid prefix. The
+  offset is a positive canonical decimal u64 string immediately after the
+  last verified journal LF, not a logical history size or a read cursor.
+  Exclude the entire incomplete write. Return only the verified prefix,
+  with its own revision, head and count. Warn of possible loss even if the
+  unterminated bytes look parseable. Never resume from the prefix.
+
+A partial creation, malformed complete record, invalid graph, broken chain
+or read failure is **not** a warned success. Other storage layouts need not
+use journals or return partial histories. Neither state confirms a write.
+
+Keep at most one immutable inspection per channel, without holding a
+transaction lock between requests. A new inspect attempt invalidates the
+previous inspection even on failure. End it on channel loss. Later writes
+do not change an installed view. Read with `{view, offset, limit}` on that
+channel only. Require the exact installed view, not just a revision or a
+prior listing. If missing, expired or mismatched, return `revision_conflict`;
+never silently reopen, combine observations or drop a warning.
+
+Return `{view, offset, entries, next_offset}` echoing the full view and
+offset, **including the warning on every page**. Use zero-based entry
+indices through `count`, not byte offsets or sequences. Return up to `limit`
+original entries in increasing sequence, leaving room for every remaining
+sequence through the pinned revision. Return at least one unless at end.
+The next offset is the first unread index or null when complete. Assemble
+contiguously from zero, checking every echo, aggregate bounds, ordering,
+selection and the whole tree before presenting a validated inspection.
+
+These 4 MiB Store frames must **not** be forwarded as Agent Server frames.
+Even the header alone can exceed that 1 MiB envelope after quoting. Any
+Client-facing inspection needs separate bounded framing that preserves
+the original data and explicit integrity status. No discovery result grants
+activation, restoration, tool authority or approval.
+
+### Discovery failures
+
+Use the same general errors as MSSP v1/v2. For this profile only:
+
+| Codes | Applicable discovery methods |
+| --- | --- |
+| `already_initialized`, `incompatible_version` | negotiate |
+| `not_initialized` | all except negotiate |
+| `already_configured` | bind |
+| `not_configured` | list, inspect, read |
+| `not_found` | bind, inspect, read |
+| `revision_conflict` | read |
+
+Reject writer-specific errors, including `uncertain`. Do not log filters,
+configuration, identifiers from private cursors or history.

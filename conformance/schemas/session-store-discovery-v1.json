@@ -1,0 +1,220 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:moly:session-store:discovery:1",
+  "title": "Moly Session Store read-only discovery v1",
+  "description": "One frame. Also enforce MSSP framing, exact integer tokens, duplicate rejection, UTF-8 byte limits, negotiated history, channel phase, request correlation, page semantics and inspection pins.",
+  "$ref": "#/$defs/Envelope",
+  "$defs": {
+    "Envelope": {
+      "type": "object",
+      "unevaluatedProperties": false,
+      "required": ["version", "type", "id"],
+      "properties": {
+        "version": {"const": 1},
+        "id": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+      },
+      "oneOf": [
+        {
+          "required": ["method", "params"],
+          "properties": {"type": {"const": "request"}},
+          "oneOf": [
+            {"properties": {"method": {"const": "store.discovery.negotiate"}, "params": {"$ref": "#/$defs/Negotiate"}}},
+            {"properties": {"method": {"const": "store.discovery.bind"}, "params": {"$ref": "#/$defs/Bind"}}},
+            {"properties": {"method": {"const": "store.discovery.list"}, "params": {"$ref": "#/$defs/List"}}},
+            {"properties": {"method": {"const": "store.discovery.inspect"}, "params": {"$ref": "#/$defs/Session"}}},
+            {"properties": {"method": {"const": "store.discovery.read"}, "params": {"$ref": "#/$defs/Read"}}}
+          ]
+        },
+        {
+          "required": ["result"],
+          "properties": {
+            "type": {"const": "response"},
+            "result": {
+              "oneOf": [
+                {"$ref": "#/$defs/Negotiated"}, {"$ref": "#/$defs/Bound"},
+                {"$ref": "#/$defs/Listed"}, {"$ref": "#/$defs/Inspected"},
+                {"$ref": "#/$defs/Page"}
+              ]
+            }
+          }
+        },
+        {
+          "required": ["error"],
+          "properties": {"type": {"const": "error"}, "error": {"$ref": "#/$defs/Error"}}
+        }
+      ]
+    },
+    "Identity": {
+      "type": "string", "format": "uuid", "maxLength": 36,
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "not": {"const": "00000000-0000-0000-0000-000000000000"}
+    },
+    "NullableIdentity": {"oneOf": [{"$ref": "#/$defs/Identity"}, {"type": "null"}]},
+    "Revision": {
+      "type": "string", "minLength": 1, "maxLength": 20,
+      "not": {"pattern": "[^0-9]|^0[0-9]"},
+      "description": "Canonical decimal u64. Check the inclusive upper bound 18446744073709551615 without rounding."
+    },
+    "Count": {"type": "integer", "minimum": 0, "maximum": 100000},
+    "Limit": {"type": "integer", "minimum": 1, "maximum": 64},
+    "Namespace": {"type": "string", "minLength": 1, "maxLength": 64, "not": {"pattern": "[^a-zA-Z0-9_-]"}},
+    "Record": {
+      "type": "string", "minLength": 1, "maxLength": 1048576, "not": {"pattern": "[\r\n]"},
+      "description": "Preserve the exact decoded string. Validate one typed JSON record of the negotiated history version (1 or 2) of at most 1048576 UTF-8 bytes, including strict duplicate-key, exact u64, opaque data and nesting rules."
+    },
+    "Header": {
+      "$ref": "#/$defs/Record",
+      "description": "A full_tree session record matching the session ID."
+    },
+    "Entries": {
+      "type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/Record"},
+      "description": "History entry records in increasing sequence order, totaling at most 1048576 decoded UTF-8 bytes."
+    },
+    "Session": {
+      "type": "object", "additionalProperties": false,
+      "required": ["session_id"],
+      "properties": {"session_id": {"$ref": "#/$defs/Identity"}}
+    },
+    "Negotiate": {
+      "type": "object", "additionalProperties": false,
+      "required": ["discovery_version", "history_version"],
+      "properties": {"discovery_version": {"const": 1}, "history_version": {"enum": [1, 2]}}
+    },
+    "Negotiated": {
+      "type": "object", "additionalProperties": false,
+      "required": ["role", "discovery_version", "history_version", "read_only"],
+      "properties": {
+        "role": {"const": "session_store"}, "discovery_version": {"const": 1},
+        "history_version": {"enum": [1, 2]}, "read_only": {"const": true}
+      }
+    },
+    "Bind": {
+      "type": "object", "additionalProperties": false,
+      "required": ["namespace", "options"],
+      "properties": {"namespace": {"$ref": "#/$defs/Namespace"}, "options": {"type": "object"}}
+    },
+    "Bound": {
+      "type": "object", "additionalProperties": false,
+      "required": ["namespace", "read_only"],
+      "properties": {"namespace": {"$ref": "#/$defs/Namespace"}, "read_only": {"const": true}}
+    },
+    "List": {
+      "type": "object", "additionalProperties": false,
+      "required": ["scope", "after", "limit"],
+      "properties": {
+        "scope": {
+          "oneOf": [
+            {"const": {"kind": "all"}},
+            {
+              "type": "object", "additionalProperties": false,
+              "required": ["kind", "workspace"],
+              "properties": {
+                "kind": {"const": "workspace"},
+                "workspace": {"type": "string", "minLength": 1, "maxLength": 16384, "description": "1–16384 UTF-8 bytes."}
+              }
+            }
+          ]
+        },
+        "after": {"$ref": "#/$defs/NullableIdentity"},
+        "limit": {"$ref": "#/$defs/Limit"}
+      }
+    },
+    "View": {
+      "type": "object", "additionalProperties": false,
+      "required": ["session_id", "revision", "head", "count", "integrity"],
+      "properties": {
+        "session_id": {"$ref": "#/$defs/Identity"},
+        "revision": {"$ref": "#/$defs/Revision"},
+        "head": {"$ref": "#/$defs/NullableIdentity"},
+        "count": {"$ref": "#/$defs/Count"},
+        "integrity": {
+          "oneOf": [
+            {"const": {"kind": "intact"}},
+            {
+              "type": "object", "additionalProperties": false,
+              "required": ["kind", "verified_bytes"],
+              "properties": {
+                "kind": {"const": "later_writes_may_be_lost"},
+                "verified_bytes": {"$ref": "#/$defs/Revision", "not": {"const": "0"}, "description": "Positive u64 byte offset, not a revision."}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "Availability": {"enum": ["available", "in_use", "unknown"]},
+    "Item": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "view", "availability"],
+          "properties": {
+            "kind": {"const": "verified"},
+            "view": {"$ref": "#/$defs/View"},
+            "availability": {"$ref": "#/$defs/Availability"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "session_id", "code"],
+          "properties": {
+            "kind": {"const": "problem"},
+            "session_id": {"$ref": "#/$defs/Identity"},
+            "code": {"enum": ["corrupt", "denied", "limit_exceeded", "unavailable", "unsupported"]}
+          }
+        }
+      ]
+    },
+    "Listed": {
+      "type": "object", "additionalProperties": false,
+      "required": ["items", "unverified_scope", "next_after"],
+      "properties": {
+        "items": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/Item"}},
+        "unverified_scope": {"type": "boolean"},
+        "next_after": {"$ref": "#/$defs/NullableIdentity"}
+      }
+    },
+    "Inspected": {
+      "type": "object", "additionalProperties": false,
+      "required": ["view", "availability", "header"],
+      "properties": {
+        "view": {"$ref": "#/$defs/View"},
+        "availability": {"$ref": "#/$defs/Availability"},
+        "header": {"$ref": "#/$defs/Header"}
+      }
+    },
+    "Read": {
+      "type": "object", "additionalProperties": false,
+      "required": ["view", "offset", "limit"],
+      "properties": {
+        "view": {"$ref": "#/$defs/View"},
+        "offset": {"$ref": "#/$defs/Count"},
+        "limit": {"$ref": "#/$defs/Limit"}
+      }
+    },
+    "Page": {
+      "type": "object", "additionalProperties": false,
+      "required": ["view", "offset", "entries", "next_offset"],
+      "properties": {
+        "view": {"$ref": "#/$defs/View"},
+        "offset": {"$ref": "#/$defs/Count"},
+        "entries": {"$ref": "#/$defs/Entries"},
+        "next_offset": {"oneOf": [{"$ref": "#/$defs/Count"}, {"type": "null"}]}
+      }
+    },
+    "Error": {
+      "type": "object", "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": {
+          "enum": [
+            "unknown_method", "not_initialized", "already_initialized", "incompatible_version",
+            "not_configured", "already_configured", "invalid_params", "limit_exceeded",
+            "unavailable", "denied", "corrupt", "unsupported", "not_found", "revision_conflict"
+          ]
+        },
+        "message": {"const": "Session Store request failed"}
+      }
+    }
+  }
+}

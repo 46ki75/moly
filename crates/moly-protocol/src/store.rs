@@ -12,6 +12,7 @@ use std::fmt;
 use uuid::Uuid;
 
 mod codec;
+pub mod discovery;
 pub use codec::{decode_error, encode_error};
 mod validation;
 
