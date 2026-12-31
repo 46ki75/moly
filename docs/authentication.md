@@ -143,8 +143,8 @@ The Agent Server owns the agentic loop. Direct mode is authentication plus multi
 model-only chat: no agentic loop, advertised tools, tool effects, Agent Server
 sessions/replay, saved-session access, or multi-client authority. The MPP SDK has
 no agentic loop, and the Agent Client SDK never spawns processes. Session Store
-access remains Agent Server-only; its integration and CLI save/resume are not
-implemented. `--direct` is incompatible with `--connect`, and a failed Agent Server
+access remains Agent Server-only; [read-only discovery](protocol.md#saved-discovery-negotiation-v1)
+uses no credentials. CLI save/resume is not implemented. `--direct` is incompatible with `--connect`, and a failed Agent Server
 operation never falls back to direct hosting.
 
 ## OpenAI integration contract

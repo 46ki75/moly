@@ -1,6 +1,6 @@
 //! Server-side protocol adapter; only Core commands/effects cross this module.
 use super::{Incoming, Peer, local};
-use crate::core::{Connection, Output, Server};
+use crate::core::{Connection, Dispatch, Output, Server};
 use moly_protocol::{Initialized, ProtocolError, SERVER_VERSION};
 use serde_json::Value;
 use tokio::{
@@ -15,7 +15,7 @@ where
 {
     let (peer, mut inbox) = Peer::spawn(stream);
     // Dropping the inbox also closes Core authority, even if this task is aborted.
-    let (connection, mut output) = Connection::with_close(peer.0.closed.clone());
+    let (connection, mut output) = Connection::with_close(peer.close_token());
     tracing::debug!(server_id = %server.id(), connection_id = %connection.id(), "connection attached");
     let mut initialized = false;
     let mut tasks = JoinSet::new();
@@ -96,8 +96,11 @@ where
                         let connection = connection.clone();
                         let peer = peer.clone();
                         tasks.spawn(async move {
-                            let result = server.request(&connection, &method, params).await;
-                            if peer.respond(id, result).await.is_err() { peer.close(); }
+                            let sent = match server.dispatch(&connection, &method, params).await {
+                                Dispatch::Ordinary(result) => peer.respond(id, result).await,
+                                Dispatch::Discovery(result) => peer.answer_discovery(id, result).await,
+                            };
+                            if sent.is_err() { peer.close(); }
                         });
                     }
                 }
@@ -115,15 +118,9 @@ pub fn serve(
     listener: local::Listener,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> impl Future<Output = std::io::Result<()>> {
-    #[cfg(test)]
-    let owner = server.clone();
-    let service = listen(server, listener, shutdown);
-    #[cfg(test)]
-    let service = supervise(owner, service);
-    service
+    supervise(server.clone(), listen(server, listener, shutdown))
 }
 
-#[cfg(test)]
 pub(crate) fn supervise(
     server: Server,
     service: impl Future<Output = std::io::Result<()>>,
@@ -139,8 +136,7 @@ pub(crate) fn supervise(
         }
     }
 
-    // Arm before the first poll. Only the private composition owns
-    // discovery; disabled Servers keep the ordinary listener path.
+    // Arm before the first poll. Disabled Servers keep the ordinary listener path.
     let guard = server.discovery().is_some().then(|| Guard(server));
     async move {
         let Some(guard) = guard else {

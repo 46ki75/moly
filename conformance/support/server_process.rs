@@ -10,7 +10,7 @@ use tokio::{
 
 type TestError = Box<dyn Error + Send + Sync>;
 
-fn binary() -> io::Result<PathBuf> {
+pub(crate) fn binary() -> io::Result<PathBuf> {
     let path = match env::var_os("MOLY_TEST_SERVER_BIN") {
         Some(path) => PathBuf::from(path),
         None => env::current_exe()?
@@ -32,6 +32,7 @@ fn binary() -> io::Result<PathBuf> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Readiness {
     ready: bool,
     endpoint: String,
@@ -52,6 +53,14 @@ impl ServerProcess {
     }
 
     pub(crate) async fn spawn_with_args(endpoint: &str, args: &[&str]) -> Result<Self, TestError> {
+        Self::spawn_with_input(endpoint, args, None).await
+    }
+
+    pub(crate) async fn spawn_with_input(
+        endpoint: &str,
+        args: &[&str],
+        input: Option<&[u8]>,
+    ) -> Result<Self, TestError> {
         let path = binary()?;
         let mut command = Command::new(&path);
         command
@@ -62,7 +71,11 @@ impl ServerProcess {
             .env("MOLY_MODEL_ENDPOINT", "invalid-and-must-not-be-read")
             .env("MOLY_MODEL", "")
             .env("RUST_LOG", "off")
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             // Preserve startup diagnostics without an unread pipe that could fill.
             .stderr(Stdio::inherit())
@@ -77,6 +90,11 @@ impl ServerProcess {
                 format!("failed to start moly-server at {}: {error}", path.display()),
             )
         })?;
+        if let Some(input) = input {
+            use tokio::io::AsyncWriteExt;
+            let mut stdin = child.stdin.take().ok_or("missing startup pipe")?;
+            tokio::time::timeout(Duration::from_secs(5), stdin.write_all(input)).await??;
+        }
         let stdout = child.stdout.take().ok_or("missing Server readiness pipe")?;
         let mut lines = BufReader::new(stdout).lines();
         let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())

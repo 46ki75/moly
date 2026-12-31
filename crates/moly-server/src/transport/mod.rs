@@ -1,6 +1,5 @@
 //! Server-owned byte transport, bounded JSONL, and full-duplex RPC.
 //! This implementation is private; protocol conformance tests also exercise the CLI peer.
-#[cfg(test)]
 mod delivery;
 pub(crate) mod local;
 mod server;
@@ -35,6 +34,9 @@ pub enum Error {
     /// Peer closed or its bounded queues were exhausted.
     #[error("connection closed")]
     Closed,
+    /// Discovery handoff failed before any response bytes were accepted.
+    #[error("discovery reply not sent")]
+    Unsent,
     /// Too many concurrent outstanding requests.
     #[error("outstanding request limit reached")]
     Busy,
@@ -91,7 +93,6 @@ const QUEUE: usize = 128;
 type Pending = HashMap<u64, oneshot::Sender<Result<Value, Error>>>;
 enum Write {
     Frame(Frame),
-    #[cfg(test)]
     Discovery(delivery::Turn),
 }
 struct Frame {
@@ -186,9 +187,6 @@ impl Peer {
                     _ = writer_peer.closed() => break,
                     value = rx.recv() => match value { Some(value) => value, None => break },
                 };
-                #[cfg(not(test))]
-                let Write::Frame(write) = write;
-                #[cfg(test)]
                 let write = match write {
                     Write::Frame(frame) => frame,
                     Write::Discovery(turn) => {
@@ -315,26 +313,30 @@ impl Peer {
         }
     }
     async fn fatal(&self, code: &str, description: &str) {
+        let _ = self
+            .send_error(None, ProtocolError::new(code, description))
+            .await;
+    }
+
+    // Include both admission and local flush in the same bounded wait.
+    async fn send_error(&self, id: Option<u64>, error: ProtocolError) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
-        if let Ok(bytes) = encode_frame(&Message::new(Body::Error {
-            id: None,
-            error: ProtocolError::new(code, description),
-        })) {
-            // A malicious peer must not keep a decoder alive by refusing to read.
-            let send = async {
-                self.0
-                    .writer
-                    .send(Write::Frame(Frame {
-                        bytes,
-                        unsent: None,
-                        flushed: Some(tx),
-                    }))
-                    .await
-                    .map_err(|_| Error::Closed)?;
-                rx.await.map_err(|_| Error::Closed)
-            };
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), send).await;
-        }
+        let bytes = encode_frame(&Message::new(Body::Error { id, error }))?;
+        let send = async {
+            self.0
+                .writer
+                .send(Write::Frame(Frame {
+                    bytes,
+                    unsent: None,
+                    flushed: Some(tx),
+                }))
+                .await
+                .map_err(|_| Error::Closed)?;
+            rx.await.map_err(|_| Error::Closed)
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(1), send)
+            .await
+            .map_err(|_| Error::Closed)?
     }
     /// Send without waiting for any other request to complete.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, Error> {

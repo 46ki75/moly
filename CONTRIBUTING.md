@@ -21,11 +21,11 @@ Humans and agents must read this guide before changing code.
   processes. Neither SDK discovers configuration, owns UI/credential persistence,
   or runs an agentic loop. Direct CLI mode remains model-only chat/authentication,
   without an agentic loop. The internal `moly-store-client` owns private MSSP
-  transport and direct child supervision. Only Agent Server conformance
-  links it today, as a dev-dependency.
+  transport and direct child supervision. Only the Agent Server links it,
+  for opt-in read-only discovery at runtime and writer conformance in tests.
   It depends only on `moly-protocol` among project crates. Do not link it from
   the CLI or either SDK. The bundled `moly-store` executable depends only on
-  protocol among project crates. Runtime Store integration is not implemented yet.
+  protocol among project crates. Do not log Store bindings, cursors or history.
 - Verify failures before fixing them; add deterministic, hermetic regression tests.
   No credentials or live providers in the ordinary test suite. OAuth fixtures must
   use local authorization/token/JWKS services; passing them is not live-service validation.

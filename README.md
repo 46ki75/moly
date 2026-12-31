@@ -40,8 +40,9 @@ terminology aliases Agent Server.
   unfinished runs and unacknowledged tool attempts.
 - Experimental [Session Store protocol v1/v2](docs/session-store-protocol.md)
   with an internal process client, a volatile reference, a Linux JSONL Store
-  and a test-only Python peer. No runtime save/resume, Daemon, scheduler,
-  or remote gateway yet.
+  and a test-only Python peer. A standalone Agent Server can opt in to
+  [read-only saved discovery](#standalone-saved-discovery) for trusted SDK
+  Clients. No runtime save/resume, Daemon, scheduler or remote gateway yet.
 
 ## Workspace
 
@@ -53,7 +54,7 @@ terminology aliases Agent Server.
   MPP host SDK; explicit resolved Provider commands, child supervision,
   authentication/step operations, and private STDIO transport.
 - `moly-store-client`: internal MSSP and read-only discovery process host,
-  used by Agent Server conformance only.
+  used only by the Agent Server (writer paths in conformance only).
   Not a user-facing SDK or a Store implementation.
 - `moly-store`: binary-only [volatile](docs/session-store-protocol.md#volatile-reference-implementation)
   and [Linux JSONL](docs/session-store-protocol.md#linux-jsonl-implementation)
@@ -305,6 +306,40 @@ Choose one option. Enabled local tool names are reserved. Profiles do **not**
 limit what Client-hosted tools can do: `read-only` is not a sandbox, and
 `none` does not disable the agentic loop. Use trusted Clients. Attach with
 `moly --connect <endpoint>`; the CLI does not change the running Server's profile.
+
+### Standalone saved discovery
+
+By default, the Agent Server refuses saved discovery. To allow trusted
+local Clients to **list and inspect** one existing Store namespace, pass
+`--saved-discovery-stdin` last. For example, on Linux, with an existing
+[private JSONL Store](docs/session-store-protocol.md#linux-jsonl-implementation)
+outside tool-accessible workspaces:
+
+```sh
+runtime_dir=$(mktemp -d)
+./target/debug/moly-server --endpoint "$runtime_dir/server.sock" \
+  --tools none --saved-discovery-stdin <<'EOF'
+{"command":{"executable":"/absolute/path/to/moly-store","args":["--jsonl-discovery"],"env":{}},"namespace":"example","options":{"root":"/absolute/private/root"}}
+EOF
+```
+
+Replace the example paths and namespace. Supply one UTF-8 JSON
+[binding](docs/protocol.md#saved-discovery-negotiation-v1) through EOF,
+at most 1 MiB including whitespace. Invalid input fails before readiness.
+Startup checks syntax, not executable availability or stored data. No
+Store starts until an explicit authorized query. Other compatible local
+Stores use the same mechanism.
+
+Use a private endpoint. Trust **every** connected Client with all data
+in that namespace, including unfiltered listings and history. Independently
+configure the [native SDK host](crates/moly-client/README.md#read-only-saved-discovery)
+with the same complete binding. Never include credentials. Pinning does
+not verify executable contents, authenticate Clients or sandbox the Store.
+Use a separate Server for a different binding.
+
+This does not enable saving, restoration, tools or model calls from
+history. The CLI does not request saved discovery. `--discover` still
+selects workspace tools only.
 
 ### Bounded workspace discovery
 

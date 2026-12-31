@@ -40,6 +40,30 @@ pub struct Binding {
     pub options: Value,
 }
 
+impl Binding {
+    /// Decode one standalone UTF-8 binding (at most [crate::MAX_FRAME_BYTES]
+    /// including whitespace) with the same checks as a negotiated query.
+    /// Does not authorize launch, check platform-specific restrictions or
+    /// establish that opaque data is free of credentials.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Invalid> {
+        if bytes.len() > crate::MAX_FRAME_BYTES {
+            return Err(Invalid);
+        }
+        let text = std::str::from_utf8(bytes).map_err(|_| Invalid)?;
+        crate::history::check_integer_tokens(text).map_err(|_| Invalid)?;
+        let value = crate::json::decode_unique_json(text).map_err(|_| Invalid)?;
+        let binding: Self = strict(value).ok_or(Invalid)?;
+        binding.validate()?;
+        Ok(binding)
+    }
+
+    fn validate(&self) -> Result<(), Invalid> {
+        (self.command.is_valid() && store::binding(&self.namespace, &self.options))
+            .then_some(())
+            .ok_or(Invalid)
+    }
+}
+
 /// First page or inspection. A listing is never required for inspection.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -68,12 +92,11 @@ struct Initial {
 
 impl Initial {
     fn validate(&self) -> Result<(), Invalid> {
-        let valid = self.binding.command.is_valid()
-            && store::binding(&self.binding.namespace, &self.binding.options)
-            && match &self.query {
-                Query::List { scope, limit } => scope.valid(*limit),
-                Query::Inspect { session_id } => !session_id.0.is_nil(),
-            };
+        self.binding.validate()?;
+        let valid = match &self.query {
+            Query::List { scope, limit } => scope.valid(*limit),
+            Query::Inspect { session_id } => !session_id.0.is_nil(),
+        };
         valid.then_some(()).ok_or(Invalid)
     }
 }

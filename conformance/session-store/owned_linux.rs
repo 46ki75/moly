@@ -255,6 +255,94 @@ async fn isolated_discovery_checks_multiple_pages_without_replacing_the_writer()
     Ok(())
 }
 
+#[tokio::test]
+async fn opted_in_server_discovers_a_warned_journal_without_creating_or_repairing()
+-> crate::tests::Test {
+    use crate::{
+        core::Server,
+        transport::{Peer, serve_connection},
+    };
+    use moly_protocol::{
+        saved::{
+            Assembly, Progress,
+            catalog::Pages,
+            handshake::{Binding, Negotiation, Query, offer},
+        },
+        store::{
+            HistoryVersion::V2,
+            discovery::{Integrity, Item, Scope},
+        },
+    };
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let fixture = Fixture::seed(&[]).await?;
+        let session_id = fixture.session_id;
+        let namespace = fixture.root.path().join("owned_fixture");
+        let journal = namespace.join(format!("{session_id}.jsonl"));
+        let mut raw = std::fs::read(&journal)?;
+        let verified_bytes = raw.len() as u64;
+        raw.extend_from_slice(b"{");
+        std::fs::write(&journal, &raw)?;
+        for missing in [true, false] {
+            let Config {
+                mut command,
+                mut namespace,
+                options,
+                ..
+            } = fixture.config();
+            command.args = vec!["--jsonl-discovery".into()];
+            if missing {
+                namespace = "absent".into();
+            }
+            let selected = json!({"command":command,"namespace":namespace,"options":options});
+            let server = Server::with_components(None, Some(&serde_json::to_vec(&selected)?))?;
+            let (remote, local) = tokio::io::duplex(4096);
+            let service = tokio::spawn(serve_connection(server.clone(), local));
+            let (wire, inbox) = Peer::spawn(remote);
+            wire.request("initialize", json!({"protocol_version":3}))
+                .await?;
+            let observe = async |query| -> crate::tests::Test<serde_json::Value> {
+                let ack = wire.request("saved.discovery.negotiate", offer(V2)).await?;
+                let binding: Binding = serde_json::from_value(selected.clone())?;
+                let params = Negotiation::confirm(V2, ack)?.encode(binding, query)?;
+                Ok(wire.request("saved.discovery.query", params).await?)
+            };
+            let result = observe(Query::List {
+                scope: Scope::All,
+                limit: 1,
+            })
+            .await;
+            if missing {
+                let error = result.expect_err("absent namespace listed");
+                assert!(matches!(error.downcast_ref::<crate::transport::Error>(),
+                    Some(crate::transport::Error::Remote(e)) if e.code == "discovery_not_found"));
+                assert!(!fixture.root.path().join("absent").try_exists()?);
+            } else {
+                let page = Pages::start(Scope::All, 1, result?)?;
+                assert!(page.next.is_none());
+                let [Item::Verified { view, .. }] = page.items.as_slice() else {
+                    return Err("missing verified item".into());
+                };
+                assert!(view.integrity == Integrity::LaterWritesMayBeLost { verified_bytes });
+                let chunk = observe(Query::Inspect { session_id }).await?;
+                let Progress::Complete(data) = Assembly::start(V2, session_id, chunk)? else {
+                    return Err("unexpected continuation".into());
+                };
+                assert!(data.view == *view);
+                assert_eq!(data.view.session_id, session_id);
+            }
+            drop(inbox);
+            service.await?;
+            server.shutdown();
+            assert!(server.discovery().ok_or("disabled")?.settled().await);
+            assert!(std::fs::read(&journal)? == raw);
+        }
+        crate::tests::Test::Ok(())
+    })
+    .await?
+}
+
 fn evidence(writer: &Writer) -> Inspection<'_> {
     writer.view.recording.history.inspect().expect("valid tree")
 }

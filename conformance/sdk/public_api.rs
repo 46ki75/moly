@@ -1,5 +1,7 @@
 //! Exercise the public SDK without access to its Client or transport internals.
 use crate::server_process::ServerProcess;
+#[path = "discovery.rs"]
+mod discovery;
 #[path = "../support/provider_process.rs"]
 mod provider_process;
 use moly_client::{

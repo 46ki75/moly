@@ -17,8 +17,8 @@ error redaction, and child cleanup. The only shared project dependency is
 Hosts own configuration discovery, conversation history, logical IDs, credential
 storage/serialization, UI, and tool permissions/execution. Providers own OAuth and
 upstream HTTP. Only the Agent Server owns the agentic loop; direct CLI hosting is
-model-only chat/authentication and cannot access a Session Store. Session Store
-integration is not implemented. This SDK has no agentic loop, browser launcher, automatic retry,
+model-only chat/authentication and cannot access a Session Store.
+This SDK has no agentic loop, browser launcher, automatic retry,
 service discovery, process pool, implicit environment inheritance, or durable state.
 
 The wire contract remains envelope v1 / MPP v2 with role `model_provider`;

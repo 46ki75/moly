@@ -31,6 +31,12 @@ use tokio::{
 // Do not multiply the per-exchange deadline by up to 100,000 one-entry pages.
 const READ_BUDGET: Duration = Duration::from_secs(120);
 
+/// Check native command syntax and environment key uniqueness without
+/// launching a Store. This checks neither availability nor authorization.
+pub fn check_command(command: &ComponentCommand) -> Result<(), Error> {
+    Process::prepare(command).map(drop)
+}
+
 /// An explicitly resolved, trusted local binding. Construction does no I/O.
 /// No secrets in options, arguments or environment. Never accept launch
 /// authority from stored data.

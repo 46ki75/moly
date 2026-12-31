@@ -68,6 +68,77 @@ fn binding() -> Binding {
     }
 }
 
+#[test]
+fn standalone_binding_has_the_same_closed_shape_and_limits_as_a_query() -> Test {
+    use moly_protocol::MAX_FRAME_BYTES;
+    let mut valid = serde_json::to_vec_pretty(&binding())?;
+    valid.resize(MAX_FRAME_BYTES, b' ');
+    let decoded = Binding::decode(&valid)?;
+    assert_eq!(decoded.command, binding().command);
+    assert_eq!(decoded.namespace, binding().namespace);
+    assert_eq!(decoded.options, binding().options);
+    valid.push(b' ');
+    assert!(Binding::decode(&valid).is_err());
+
+    let value = serde_json::to_value(binding())?;
+    for path in ["", "/command"] {
+        for key in value
+            .pointer(path)
+            .and_then(Value::as_object)
+            .ok_or("object")?
+            .keys()
+        {
+            let mut bad = value.clone();
+            bad.pointer_mut(path)
+                .and_then(Value::as_object_mut)
+                .ok_or("object")?
+                .remove(key);
+            assert!(Binding::decode(&serde_json::to_vec(&bad)?).is_err());
+        }
+        let mut bad = value.clone();
+        bad.pointer_mut(path).ok_or("object")?["credential"] = Value::Null;
+        assert!(Binding::decode(&serde_json::to_vec(&bad)?).is_err());
+    }
+    for (path, replacement) in [
+        ("/namespace", json!("bad name")),
+        ("/options", nested(65)),
+        ("/options", json!(null)),
+        ("/command/executable", json!("relative")),
+        ("/command/args", json!(["\0"])),
+        ("/command/env", json!({"=":"x"})),
+    ] {
+        let mut bad = value.clone();
+        *bad.pointer_mut(path).ok_or("field")? = replacement;
+        assert!(Binding::decode(&serde_json::to_vec(&bad)?).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn standalone_binding_checks_original_bytes_before_normalization() -> Test {
+    let valid = serde_json::to_string(&binding())?;
+    for (before, after) in [
+        (
+            r#""namespace":"#,
+            r#""\u006eamespace":"other","namespace":"#,
+        ),
+        (r#""env":"#, r#""env":{},"env":"#),
+        (r#""SYNTHETIC":"#, r#""SYNTHETI\u0043":"x","SYNTHETIC":"#),
+        (r#""key":"#, r#""key":1,"k\u0065y":"#),
+        ("18446744073709551615", "18446744073709551616"),
+        ("-9223372036854775808", "-9223372036854775809"),
+        ("0.125", "1e9999"),
+    ] {
+        let changed = valid.replace(before, after);
+        assert_ne!(changed, valid);
+        assert!(Binding::decode(changed.as_bytes()).is_err(), "{before}");
+    }
+    for suffix in [b"{}".as_slice(), b"\xff", b"\0"] {
+        assert!(Binding::decode(&[valid.as_bytes(), suffix].concat()).is_err());
+    }
+    Ok(())
+}
+
 fn list() -> Query {
     Query::List {
         scope: Scope::Workspace {

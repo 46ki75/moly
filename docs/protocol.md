@@ -18,8 +18,8 @@ This document governs the normal Agent Server path. Opt-in
 not an agentic loop, and does not implement this protocol or gain Agent Server
 sessions, replay, tool execution, or multi-client authority. It is incompatible with
 `--connect`, with no automatic fallback. Session Store access and agentic-loop
-ownership remain exclusively with the Agent Server. Session Store integration,
-conversation persistence, and CLI save/resume are not implemented.
+ownership remain exclusively with the Agent Server. Only read-only Store
+discovery is available, not conversation persistence or CLI save/resume.
 
 Canonical Rust schemas: `crates/moly-protocol/src/lib.rs`, `messages.rs`, `model.rs`, `auth.rs`, and `saved.rs`. Rust source compatibility,
 wire compatibility, and future checkpoint compatibility are separate promises.
@@ -74,6 +74,10 @@ have equivalent authority. There is no daemon-specific code path.
 | `provider.auth` | `attempt_id`, `operation`, `config_revision` | nonsecret `AuthStatus` |
 | `auth.cancel` | `attempt_id` | null; initiating connection only |
 | `interaction.request` (reverse) | `attempt_id`, HTTPS `url` | matching `attempt_id`, presentation `outcome` |
+| [`saved.discovery.negotiate`](#saved-discovery-negotiation-v1) (opt-in) | discovery and history versions | single-use agreement |
+| `saved.discovery.query` (opt-in) | agreement ID, history version, binding, query | first catalog page or inspection chunk |
+| [`saved.discovery.next`](#saved-catalog-transfer-v1) (opt-in) | listing position | next catalog page |
+| [`saved.discovery.read`](#saved-inspection-transfer-v1) (opt-in) | inspection position | next inspection chunk |
 | `session.create` | null | `session_id` |
 | `subscribe` | `session_id`, `after_seq` | `live_head` at attachment |
 | `unsubscribe` | `session_id` | null |
@@ -497,8 +501,10 @@ new codes and must not parse human-readable messages.
 The [handshake](../conformance/schemas/saved-handshake-v1.json),
 [catalog](#saved-catalog-transfer-v1) and [inspection](#saved-inspection-transfer-v1)
 are supported by the [native Client SDK](../crates/moly-client/README.md#read-only-saved-discovery).
-The bundled Agent Server still returns `unknown_method`. These methods
-do not change ordinary v3 initialization or require a Provider.
+The bundled Agent Server returns `unknown_method` for all four unless the
+operator [enabled discovery at startup](../README.md#standalone-saved-discovery).
+These methods do not change ordinary v3 initialization, read or change
+Provider configuration, create live sessions or enable saving.
 Only trusted local Clients may select trusted, credential-free local Stores.
 The Agent Server must authorize each request. Neither a workspace filter
 nor a negotiation or transfer ID grants access.
@@ -543,6 +549,21 @@ number and lifetime of pending negotiations; drop them on disconnect.
   creation, claim or activation. Pin the binding and history format for
   the observation. Do not send configuration again on continuations.
 
+The standalone Server requires one operator-approved binding for its
+lifetime. Its startup document is the `Binding` definition in the handshake
+schema, **not** a query or an envelope. Apply the same duplicate-key,
+numeric token and command rules as for a query. Both the input including
+whitespace and its compact representation must fit 1 MiB. The Server
+checks every field against this pin before launch and publication. Compare decoded
+strings exactly (including paths and environment keys), arrays in order,
+and objects by key and value regardless of member order. No case folding
+or path resolution. Compare integers exactly; fractions and exponents
+use finite binary64, distinct from integers. Distinguish signed floating
+zero; the bundled decoder treats `-0` as negative floating zero.
+Whitespace and equivalent string escapes do not affect the match.
+The pin is not returned to Clients. All trusted local Clients with a
+match may inspect the whole namespace.
+
 Negotiation must never launch a Store. Only an explicit authorized query
 or catalog continuation can do so. The Agent Server independently
 [negotiates with each Store](session-store-protocol.md#establishing-a-discovery-channel)
@@ -558,6 +579,32 @@ keys anywhere in such frames, including escaped spellings. For query
 requests also enforce the [Store numeric token rules](session-store-protocol.md#version-and-channel)
 before forwarding opaque options. Nested opaque markers alone do not
 select these framing rules.
+
+### Discovery refusals
+
+Use ordinary correlated v3 errors. Do not expose configuration, private
+positions, child output or stored content. The bundled Server uses:
+
+| Code | Meaning |
+| --- | --- |
+| `invalid_params` | Invalid payload or unknown, expired, consumed or wrong-connection position or agreement |
+| `incompatible_version` | Unsupported discovery or history offer |
+| `discovery_denied` | Binding mismatch or Store denial |
+| `discovery_busy` | Server capacity or retained-state limit |
+| `discovery_not_found` | Store reported `not_found` (e.g. missing namespace or session) |
+| `discovery_view_lost` | Store rejected a missing, expired or mismatched inspection view (`revision_conflict`); the session may still exist |
+| `discovery_corrupt`, `discovery_limit` | Store reported corruption or exceeded a limit |
+| `discovery_incompatible` | Incompatible Store handshake or unsupported data |
+| `discovery_protocol` | Invalid Store response or snapshot after negotiation |
+| `discovery_timeout` | Observation or Store exchange timed out |
+| `discovery_unconfirmed` | Could not confirm child launch or cleanup status, or lost worker |
+| `discovery_unavailable` | Other Store or service failure, including a success that could not be sent |
+
+A refusal is not an empty result. Discard incomplete transfers; do not
+retry a position. A connection can close without a usable reply, including
+after partial delivery. The bundled Server allows 30 s for pending
+agreements and five minutes from the first result for a transfer, not per
+page. See [Server limits](architecture.md#discovery-supervision).
 
 ## Saved catalog transfer v1
 

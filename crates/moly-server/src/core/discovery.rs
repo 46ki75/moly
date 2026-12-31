@@ -32,7 +32,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 mod tests;
 
 mod state;
-pub(crate) use state::{Host, Reply};
+pub(crate) use state::{Dispatch, Host, Reply};
 
 const CHANNELS: usize = 2;
 const BUDGET: Duration = Duration::from_secs(150);

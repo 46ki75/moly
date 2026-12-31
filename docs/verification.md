@@ -391,7 +391,8 @@ limited direct CLI mode, and the separate history data contract, **not all of
 and internal process client have since been added. The separate
 [Store tests](../conformance/README.md#session-store-protocol) cover
 volatile and Linux filesystem storage, including cross-process claims.
-Runtime integration, restoration and Daemon behavior remain unimplemented.
+The standalone Agent Server now supports opt-in [read-only discovery](protocol.md#saved-discovery-negotiation-v1).
+Runtime saving, restoration and Daemon behavior remain unimplemented.
 Client-visible streaming, usage accounting, durable credentials, remote OAuth
 callback routing, device-code login, and persistent Provider workers remain outside
 this slice. Upstream Responses SSE is consumed internally by the new Provider.
