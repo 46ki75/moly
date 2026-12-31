@@ -2,13 +2,15 @@
 use super::super::super::live::{entry, id};
 use super::super::{
     Failure, Refusal,
-    peer::{child, handoff},
+    peer::{EXECUTION, child, configure, handoff},
 };
 use super::{
+    Association,
     CreateError::{Created, NotSent, Settled, Unconfirmed},
     Creation, Phase,
 };
-use moly_protocol::store::{Code, Command, Durability};
+use crate::core::Server;
+use moly_protocol::store::{Code, Command, Durability, discovery::MAX_WORKSPACE_BYTES};
 use moly_store_client::{Config, Error};
 use serde_json::json;
 use std::{path::Path, task::Waker, time::Duration};
@@ -17,14 +19,14 @@ use tokio::{net::TcpListener, time::timeout};
 type Test<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const LIMIT: Duration = Duration::from_secs(15);
 
-async fn begin(scenario: &str, marker: &Path, port: u16) -> Test<Creation> {
+async fn binding(scenario: &str, marker: &Path, port: u16) -> Test<Config> {
     let mut command = child::fixture("creation.py").await?;
     command.args.extend([
         scenario.into(),
         marker.to_str().ok_or("marker")?.into(),
         port.to_string(),
     ]);
-    let binding = Config {
+    Ok(Config {
         command,
         namespace: "fixture".into(),
         options: json!({}),
@@ -33,12 +35,128 @@ async fn begin(scenario: &str, marker: &Path, port: u16) -> Test<Creation> {
         } else {
             Durability::ProcessCrash
         },
-    };
+    })
+}
+
+fn prepare(server: &Server) -> Test<Association> {
+    let pin = Association::prepare(server, |path| (path == EXECUTION).then(|| "tree-A".into()))?;
+    assert!(pin.execution() == EXECUTION);
+    Ok(pin)
+}
+
+async fn begin(scenario: &str, marker: &Path, port: u16) -> Test<Creation> {
+    let server = Server::with_local_executor(None)?;
+    configure(&server, EXECUTION)?;
     Ok(Creation::begin(
-        binding,
+        &server,
+        prepare(&server)?,
+        binding(scenario, marker, port).await?,
         Some("synthetic-store".into()),
         42,
     )?)
+}
+
+#[test]
+fn creation_requires_a_resolved_discoverable_workspace() -> Test {
+    let server = Server::with_local_executor(None)?;
+    assert!(matches!(
+        Association::prepare(&server, |_| panic!("resolved an unset workspace")),
+        Err(Failure::Workspace)
+    ));
+    configure(&server, EXECUTION)?;
+    let full = "λ".repeat(MAX_WORKSPACE_BYTES / 2);
+    for key in [None, Some(String::new()), Some(format!("{full}a"))] {
+        assert!(matches!(
+            Association::prepare(&server, |_| key),
+            Err(Failure::Workspace)
+        ));
+    }
+    let pin = Association::prepare(&server, |_| Some(full.clone()))?;
+    assert!(pin.execution() == EXECUTION && pin.workspace == full);
+    Ok(())
+}
+
+#[test]
+fn creation_rechecks_the_exact_server_and_revision_before_launch() -> Test {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let dir = tempfile::tempdir()?;
+    let marker = dir.path().join("marker");
+    let server = Server::with_local_executor(None)?;
+    let other = Server::with_local_executor(None)?;
+    configure(&server, EXECUTION)?;
+    configure(&other, EXECUTION)?;
+    let foreign = prepare(&server)?;
+    let original = prepare(&server)?;
+    let during = Association::prepare(&server, |path| {
+        // Resolution must not run under the configuration lock.
+        assert!(server.0.config.try_lock().is_ok());
+        configure(&server, &format!("{path}-changed")).expect("synthetic configuration");
+        configure(&server, path).expect("same path again, different revision");
+        Some("tree-A".into())
+    })?;
+    // Independently exercise the exact directory check by injecting drift
+    // without an ordinary apply (which would also change the revision).
+    let drift = Server::with_local_executor(None)?;
+    configure(&drift, EXECUTION)?;
+    let before_drift = prepare(&drift)?;
+    drift
+        .0
+        .config
+        .lock()
+        .map_err(|_| "config lock")?
+        .config
+        .as_mut()
+        .ok_or("config")?
+        .workspace
+        .push_str("-changed");
+    let stopped = Server::with_local_executor(None)?;
+    configure(&stopped, EXECUTION)?;
+    let before_stop = prepare(&stopped)?;
+    stopped.shutdown();
+    for (target, pin) in [
+        (&other, foreign),
+        (&server, original),
+        (&server, during),
+        (&drift, before_drift),
+        (&stopped, before_stop),
+    ] {
+        let config = runtime.block_on(binding("idle", &marker, 0))?;
+        // No ambient runtime here: even scheduling the worker would fail.
+        assert!(matches!(
+            Creation::begin(target, pin, config, None, 0),
+            Err(Failure::StaleWorkspace)
+        ));
+    }
+    assert!(!marker.try_exists()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_configuration_cannot_retarget_admitted_creation() -> Test {
+    let dir = tempfile::tempdir()?;
+    let marker = dir.path().join("marker");
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let config = binding("reconfigure", &marker, listener.local_addr()?.port()).await?;
+    let server = Server::with_local_executor(None)?;
+    configure(&server, EXECUTION)?;
+    let mut creation = Creation::begin(
+        &server,
+        prepare(&server)?,
+        config,
+        Some("synthetic-store".into()),
+        42,
+    )?;
+    let gate = timeout(LIMIT, child::ready(&listener)).await??;
+    assert!(std::fs::read(&marker)?.is_empty());
+    configure(&server, &format!("{EXECUTION}-changed"))?;
+    drop(gate);
+    let mut writer = timeout(LIMIT, creation.finish()).await??;
+    matches_request(&creation, &marker)?;
+    assert!(writer.view.recording.history.header.workspace.as_deref() == Some("tree-A"));
+    writer.release().await?;
+    Ok(())
 }
 
 fn matches_request(creation: &Creation, marker: &Path) -> Test {

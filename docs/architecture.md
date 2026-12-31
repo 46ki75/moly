@@ -126,10 +126,21 @@ It retains the original records for exact prefix comparison. Full reloads
 and validation here are reference checks, not a paging optimization.
 
 Opening existing history and [creating a fresh session](../crates/moly-server/src/core/recording/owned/creation.rs)
-have different requirements. For creation, the Agent Server generates the
-session ID, operation ID and exact full-tree header without a user message,
-title, workspace or fork. Retain the binding and creation command outside
-the worker. Only a matching durable creation receipt permits acquisition
+have different requirements. For creation, take the configured execution
+directory from the Agent Server, not a Client's listing filter. Keep it
+available for the pre-save notice. Resolve the discovery key outside the
+configuration lock. Missing configuration, failed resolution or a key
+outside the discovery byte limits prevents creation. The tests supply
+synthetic keys, not a Git or filesystem resolver.
+
+Admission checks the same Server, revision and execution directory before
+launch. Even changing away and back invalidates a preparation. After
+admission, reconfiguration cannot retarget the write. The Agent Server
+generates the session ID, operation ID and exact full-tree header with
+that key as the workspace hint, without a user message, title or fork.
+A group key alone cannot recover the exact execution directory.
+Retain the binding and creation command outside the worker.
+Only a matching durable creation receipt permits acquisition
 on that channel. It proves neither ownership nor that the tree is still
 empty. Check the exact header bytes, revision zero, null head and zero
 count before reading even the empty page. A later commit selecting the

@@ -3,9 +3,11 @@ use super::super::{
     Refusal,
     live::{entry, grant, id, run},
 };
-use super::creation::Creation;
+use super::creation::{Association, Creation};
+use super::peer::{EXECUTION, configure};
 use super::recovery::{Decision, Selection};
 use super::{Failure, Writer};
+use crate::core::Server;
 use crate::core::reconstruction::{Blocked, project};
 use moly_protocol::{
     SessionId,
@@ -33,13 +35,19 @@ async fn fresh_creation_returns_only_the_exclusive_empty_writer()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut root = Fixture::root();
     let mut previous = None;
+    let server = Server::with_local_executor(None)?;
+    configure(&server, EXECUTION)?;
     for time in [0, u64::MAX] {
-        let mut creation = Creation::begin(Fixture::binding(&root), None, time)?;
+        let pin =
+            Association::prepare(&server, |path| (path == EXECUTION).then(|| "tree-A".into()))?;
+        let mut creation = Creation::begin(&server, pin, Fixture::binding(&root), None, time)?;
         let mut writer = creation.finish().await?;
         let header = &writer.view.recording.history.header;
         assert_eq!(header.created_at_ms, time);
+        assert!(header.name.is_none() && header.forked_from.is_none());
         assert!(
-            header.name.is_none() && header.workspace.is_none() && header.forked_from.is_none()
+            header.workspace.as_deref() == Some("tree-A"),
+            "missing Server association"
         );
         let fixture = Fixture {
             root,
@@ -63,6 +71,56 @@ async fn fresh_creation_returns_only_the_exclusive_empty_writer()
         assert!(project(&reopened.view.recording.history).is_ok());
         reopened.release().await?;
         root = fixture.root;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fresh_creation_is_discoverable_only_under_its_original_exact_key_or_all()
+-> crate::tests::Test {
+    use moly_protocol::store::{
+        Availability,
+        discovery::{Item, MAX_WORKSPACE_BYTES, Scope},
+    };
+    let server = Server::with_local_executor(None)?;
+    configure(&server, EXECUTION)?;
+    let root = Fixture::root();
+    let key = format!("{} \tλ\n", "a".repeat(MAX_WORKSPACE_BYTES - 5));
+    assert_eq!(key.len(), MAX_WORKSPACE_BYTES);
+    let pin = Association::prepare(&server, |path| (path == EXECUTION).then(|| key.clone()))?;
+    let mut creation = Creation::begin(&server, pin, Fixture::binding(&root), None, 0)?;
+    let mut writer = creation.finish().await?;
+    let fixture = Fixture {
+        root,
+        session_id: writer.view.grant.summary.session_id,
+    };
+    configure(&server, &format!("{EXECUTION}-changed"))?;
+    let scoped = |workspace: &str| Scope::Workspace {
+        workspace: workspace.into(),
+    };
+    for status in [Availability::InUse, Availability::Available] {
+        if status == Availability::Available {
+            writer.release().await?;
+        }
+        for (scope, expected) in [
+            (scoped("tree-B"), false),
+            (scoped(key.trim_end()), false),
+            (scoped(&key), true),
+            (Scope::All, true),
+        ] {
+            let page = fixture.reader().list(scope, None, 1).await?;
+            assert!(!page.unverified_scope && page.next_after.is_none());
+            if expected {
+                assert!(matches!(
+                    page.items.as_slice(),
+                    [Item::Verified {view, availability}]
+                        if view.session_id == fixture.session_id
+                            && *availability == status
+                ));
+            } else {
+                assert!(page.items.is_empty());
+            }
+        }
     }
     Ok(())
 }
@@ -100,6 +158,22 @@ impl Fixture {
             namespace: "owned_fixture".into(),
             options: json!({"root":root.path().canonicalize().expect("absolute root")}),
             durability: Durability::ProcessCrash,
+        }
+    }
+
+    fn reader(&self) -> moly_store_client::discovery::Config {
+        let Config {
+            mut command,
+            namespace,
+            options,
+            ..
+        } = self.config();
+        command.args = vec!["--jsonl-discovery".into()];
+        moly_store_client::discovery::Config {
+            command,
+            namespace,
+            options,
+            history: HistoryVersion::V2,
         }
     }
 
@@ -185,8 +259,6 @@ async fn isolated_discovery_checks_multiple_pages_without_replacing_the_writer()
         Availability,
         discovery::{Integrity, Item, Scope},
     };
-    use moly_store_client::discovery;
-
     let entries: Vec<_> = run(32)
         .iter()
         .enumerate()
@@ -195,23 +267,8 @@ async fn isolated_discovery_checks_multiple_pages_without_replacing_the_writer()
     assert!(entries.len() > MAX_ITEMS);
     let fixture = Fixture::seed(&entries).await?;
     let id = fixture.session_id;
-    let reader = || {
-        let Config {
-            mut command,
-            namespace,
-            options,
-            ..
-        } = fixture.config();
-        command.args = vec!["--jsonl-discovery".into()];
-        discovery::Config {
-            command,
-            namespace,
-            options,
-            history: HistoryVersion::V2,
-        }
-    };
     let mut owner = fixture.open().await?;
-    let intact = reader().inspect(id).await?;
+    let intact = fixture.reader().inspect(id).await?;
     assert!(
         intact.view.integrity == Integrity::Intact && intact.availability == Availability::InUse
     );
@@ -241,7 +298,7 @@ async fn isolated_discovery_checks_multiple_pages_without_replacing_the_writer()
     std::fs::write(&journal, &raw)?;
     let mut view = intact.view;
     view.integrity = Integrity::LaterWritesMayBeLost { verified_bytes };
-    let page = reader().list(Scope::All, None, 1).await?;
+    let page = fixture.reader().list(Scope::All, None, 1).await?;
     assert!(
         page.items
             == [Item::Verified {
@@ -249,7 +306,7 @@ async fn isolated_discovery_checks_multiple_pages_without_replacing_the_writer()
                 availability: Availability::Available
             }]
     );
-    let warned = reader().inspect(id).await?;
+    let warned = fixture.reader().inspect(id).await?;
     assert!(warned.view == view && warned.snapshot == intact.snapshot);
     assert!(std::fs::read(&journal)? == raw);
     Ok(())
@@ -258,10 +315,7 @@ async fn isolated_discovery_checks_multiple_pages_without_replacing_the_writer()
 #[tokio::test]
 async fn opted_in_server_discovers_a_warned_journal_without_creating_or_repairing()
 -> crate::tests::Test {
-    use crate::{
-        core::Server,
-        transport::{Peer, serve_connection},
-    };
+    use crate::transport::{Peer, serve_connection};
     use moly_protocol::{
         saved::{
             Assembly, Progress,

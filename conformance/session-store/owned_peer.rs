@@ -15,10 +15,29 @@ use serde_json::json;
 use std::{path::Path, time::Duration};
 use tokio::{net::TcpListener, time::timeout};
 
+use crate::core::Server;
 pub(super) use crate::tests::child;
 use crate::tests::{Test, gate};
 #[path = "handoff.rs"]
 pub(super) mod handoff;
+
+pub(super) const EXECUTION: &str = if cfg!(windows) {
+    r"C:\fixture\A\src"
+} else {
+    "/fixture/A/src"
+};
+
+// Install synthetic execution configuration without validating or launching a Provider.
+pub(super) fn configure(server: &Server, workspace: &str) -> Test {
+    let mut config = crate::core::queued_tools::config()?
+        .config
+        .ok_or("config")?;
+    config.workspace = workspace.into();
+    let mut current = server.0.config.lock().map_err(|_| "config lock")?;
+    current.revision += 1;
+    current.config = Some(config);
+    Ok(())
+}
 
 async fn config(scenario: &str, marker: &Path) -> Test<Config> {
     let mut command = child::fixture("owned_peer.py").await?;
