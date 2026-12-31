@@ -11,7 +11,7 @@ peer = runpy.run_path(str(Path(__file__).with_name("owned_peer.py")))
 receive, reply = peer["receive"], peer["reply"]
 
 
-def records(ids, cancelled):
+def records(ids, early_end):
     # Reconstruct exact fixture bytes from IDs alone, including after restart.
     entries = []
     for i, identity in enumerate(ids):
@@ -24,39 +24,49 @@ def records(ids, cancelled):
         elif i == 0:
             timestamp = 10
             data = dict(kind="start", text="fixture")
-        elif i == 1 and not cancelled:
+        elif i == 1 and not early_end:
             timestamp = 30
             data = dict(kind="assistant", text="result", tool_calls=[], metadata=None,
                         attribution=dict(provider="mock", binding="fixture", model="synthetic"))
         else:
-            timestamp = 20 if cancelled else 30
-            data = dict(kind="end", run_id=ids[0],
-                        disposition="cancelled" if cancelled else "completed")
+            timestamp = 20 if early_end else 30
+            data = dict(kind="end", run_id=ids[0], disposition=early_end or "completed")
         entry = dict(type="entry", id=identity, parent_id=ids[i - 1] if i else None,
                      sequence=i + 1, timestamp_ms=timestamp, data=data)
         entries.append(json.dumps(entry, separators=(",", ":")))
     return entries
 
 
+def close_output():
+    peer["block"]()
+    os.close(1)
+    peer["block"]()  # Keep the child alive until retirement.
+
+
 def main():
-    session, scenario, argument = sys.argv[1:]
-    cancelled = scenario in {"cancel", "lose_cancel", "refuse_start"}
+    session, scenario, argument, *extra = sys.argv[1:]
+    early_end = "failed" if scenario == "failed_eof" else None
+    if scenario in {"cancel", "cancel_eof", "lose_cancel", "refuse_start"}:
+        early_end = "cancelled"
     loss = {"lose_start": 1, "lose_answer": 2, "lose_end": 3, "lose_cancel": 2,
             "refuse_start": 1, "miss_end": 3, "lose_queued": 4,
-            "miss_queued": 4, "miss_queued_page": 4}.get(scenario)
-    close_at = {"stdout_loss": 1, "queue_end_eof": 3, "queue_start_eof": 4}.get(scenario)
+            "miss_queued": 4, "miss_queued_page": 4,
+            "base_queued_eof": 4, "retry_queued_eof": 4}.get(scenario)
+    close_at = {"stdout_loss": 1, "cancel_eof": 2, "failed_eof": 2, "queue_end_eof": 3,
+                "queue_start_eof": 4, "retry_queued_eof": 4}.get(scenario)
     capacity = 6 if "queue" in scenario else 3
     if scenario.startswith("release_"):
         capacity = 0
     if scenario == "queue_full":
         capacity = 5
-    marker = Path(argument) if loss else None
+    marker = Path(extra[0] if extra else argument) if loss else None
     retry = marker is not None and marker.exists()
     ids = []
     if retry:
         operation, *ids = marker.read_text().split()
         assert len(ids) == loss
-        if scenario in {"refuse_start", "miss_end", "miss_queued", "miss_queued_page"}:
+        if scenario in {"refuse_start", "miss_end", "miss_queued", "miss_queued_page",
+                        "base_queued_eof"}:
             ids.pop()  # Reacquisition at the old base proves nonpublication.
     lost_retry = retry and marker.with_suffix(".retry").exists()
     claim = peer["uid"](101 + int(retry) + int(lost_retry))
@@ -78,8 +88,13 @@ def main():
     if retry and scenario == "miss_queued_page" and not lost_retry:
         marker.with_suffix(".retry").touch()
         return
-    reply(read, offset=0, entries=records(ids, cancelled),
+    close_after_read = retry and scenario == "base_queued_eof"
+    if close_after_read:
+        peer["block"]()
+    reply(read, offset=0, entries=records(ids, early_end),
           next_offset=None, **view)
+    if close_after_read:
+        return close_output()
 
     if scenario.startswith("release_"):
         rpc, params = receive("store.release")
@@ -113,7 +128,7 @@ def main():
         n = len(ids)
         assert params == dict(session_id=session, claim=claim, operation_id=operation,
                               base_revision=str(n - 1), revision=str(n), head=ids[-1],
-                              entries=records(ids, cancelled)[-1:])
+                              entries=records(ids, early_end)[-1:])
         if not retry and n == loss:
             marker.write_text(" ".join([operation, *ids]))
             if scenario == "refuse_start":
@@ -129,15 +144,11 @@ def main():
         reply(rpc, session_id=session, operation_id=operation,
               revision=str(n), durable_through=str(n))
         if n == close_at:
-            peer["block"]()
-            os.close(1)
-            peer["block"]()  # Keep the child alive until retirement.
-            return
+            return close_output()
         if scenario == "idle_loss":
             peer["block"]()
             return
-        last = {"queue": 5, "queue_start_eof": 4, "lose_queued": 4,
-                "miss_queued": 4, "miss_queued_page": 4}.get(scenario, 2 if cancelled else 3)
+        last = {"queue": 5, "queue_start_eof": 4}.get(scenario, loss or (2 if early_end else 3))
         if retry or n == last:
             return peer["release"](session, claim)
 

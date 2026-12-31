@@ -241,11 +241,16 @@ authentication, authorization to submit input or a public attach method.
 The mailbox owns one writer, either idle or in one worker. The join handle
 ties a completion to the pending step; no second turn can replace it.
 Poll the completion or idle loss alongside requests. Dropping the wait
-does not drop the exchange. Arm idle monitoring before handing the input
-receipt back to the mailbox and check again before signaling work. This
-can detect **observed** loss, not prove that a pipe or remote lease is
-still live. A checked final proposal belongs to the exact
-installed view. If cancellation wins before the mailbox accepts it, discard
+does not drop the exchange. Before returning work or an idle writer, arm
+loss monitoring in the worker and check again when the mailbox consumes
+the completion. This includes every terminal disposition, even if the
+last queued input is discarded while the receipt waits. Check again at
+writer extraction: a claim can be lost while input is held. Observed
+loss fences the writer without erasing a confirmed end or reconciliation
+outcome. A pending check does not prove the pipe or lease is live.
+
+A checked final proposal belongs to the exact installed view.
+If cancellation wins before the mailbox accepts it, discard
 the proposal. Otherwise record it and then the completed end. A rejected
 candidate instead leads to a failed end. An uncertain write stops the
 mailbox; reconcile explicitly, never resume the old run automatically.
