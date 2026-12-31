@@ -1,12 +1,18 @@
 //! CLI session storage policy for conformance only. No Store access.
 use crate::Mode;
+use moly_client::protocol::store::discovery::MAX_WORKSPACE_BYTES;
 use std::{ffi::OsString, path::PathBuf};
 
 mod latest;
 mod notice;
+mod picker;
 
 #[path = "../../../conformance/session-store/cli_saving.rs"]
 mod tests;
+
+fn workspace_key(value: Option<&str>) -> Option<&str> {
+    value.filter(|s| (1..=MAX_WORKSPACE_BYTES).contains(&s.len()))
+}
 
 /// The opt-out belongs to the invocation, not to one conversation.
 enum Invocation {

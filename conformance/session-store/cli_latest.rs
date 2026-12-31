@@ -4,21 +4,10 @@ use super::{
     Recency::{self, Accepted, Empty, Possible},
     Session,
 };
-use crate::saving::tests::invocation;
-use moly_client::protocol::{
-    SessionId,
-    store::discovery::{MAX_WORKSPACE_BYTES, Scope},
-};
+use crate::saving::tests::{invocation, row};
+use moly_client::protocol::store::discovery::{MAX_WORKSPACE_BYTES, Scope};
 
 const HERE: &str = "worktree";
-
-fn row(id: u128, input: Recency) -> Session {
-    Session {
-        id: SessionId(format!("{id:032x}").parse().expect("fixture UUID")),
-        input,
-        blocked: None,
-    }
-}
 
 fn snapshot<'a>(workspace: &str, sessions: &'a [Session]) -> Observation<'a> {
     Observation::Complete {
