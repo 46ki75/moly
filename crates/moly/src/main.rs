@@ -3,6 +3,8 @@ mod auth_state;
 mod backend;
 mod direct;
 mod repl;
+#[cfg(test)]
+mod saving;
 
 use std::process::ExitCode;
 

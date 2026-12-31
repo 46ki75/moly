@@ -66,6 +66,15 @@ Only test harnesses read these overrides. Python 3 is required for cross-languag
 Provider tests (`python3` on Unix, `python` on Windows). Missing executables or
 interpreters are failures, not skips; no external Python packages are required.
 
+## Fresh CLI storage policy
+
+Run `cargo test --locked -p moly --bin moly saving::`. The
+[policy tests](session-store/cli_saving.rs) use parsed CLI modes with
+a synthetic opt-out and injected host settings. They check repeated
+fresh decisions, direct-mode isolation, required saving, explicit
+selection and the Linux default path. No opt-out flag, environment lookup,
+filesystem check, Store launch or saving is involved.
+
 ## Session Store protocol
 
 Run `cargo test --locked -p moly-protocol --test store` with Python 3.9+
