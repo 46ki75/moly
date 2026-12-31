@@ -91,7 +91,7 @@ exercise the [discovery v1 codec](../docs/session-store-protocol.md#read-only-di
 only: affirmative negotiation, writer rejection, scoped scan progress,
 item problems, warned inspection boundaries, maximum records and exact
 read pins. The [schema](schemas/session-store-discovery-v1.json) describes
-individual frames, not channel state. No discovery peer is wired up yet.
+individual frames, not channel state.
 
 Run `cargo test --locked -p moly-store` to exercise the same
 [process suite](session-store/interop.rs) against the bundled Rust
@@ -118,9 +118,15 @@ and invalid histories with correct checksums. Private
 check read-only access to a verified prefix with a loss warning, including
 a torn tool result. [Catalog cases](../crates/moly-store/src/files/tests/discovery.rs)
 exercise mixed healthy and damaged pages, scoped gaps, work limits and
-namespace failures. Neither MSSP v1 nor v2 exposes these paths. These are not
-tests of power loss, hostile replacement, storage hardware or live Agent
-Server saving.
+namespace failures. Neither MSSP v1 nor v2 exposes these paths.
+
+An [independent Python host](session-store/discovery.py) drives the separate
+[Linux discovery channel](../docs/session-store-protocol.md#linux-discovery-channel)
+against synthetic journals. It checks no-create binding, method isolation,
+scope gaps, damage, warning pins, availability, maximum-sized records and
+snapshot reads across concurrent commits and failed inspections. These are
+not tests of power loss, hostile replacement, storage hardware or live
+Agent Server saving.
 
 Run `cargo test --locked -p moly-store-client` for the internal process host.
 These tests use the same volatile peer and an independent [fault script](session-store/fault.py).

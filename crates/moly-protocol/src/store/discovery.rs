@@ -71,7 +71,7 @@ pub struct View {
 }
 
 /// A single catalog observation, not a claim, acceptance receipt or activation.
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Item {
     /// Verified history or a distinctly warned prefix.

@@ -54,8 +54,9 @@ The separate [read-only discovery v1 codec](session-store-protocol.md#read-only-
 uses the same frame and record limits. A page examines at most 64 candidates,
 not just matches. Explicit workspace filters are 1–16,384 UTF-8 bytes.
 Inspection pins one immutable view per channel, including any loss warning.
-No bundled process or SDK implements this channel yet. The Agent Server's
-smaller frame limit requires separate Client-facing pagination.
+The standalone Linux Store implements this channel. Host and SDK integration
+still require bounded supervision and separate Client-facing pagination for
+the smaller Agent Server frame limit.
 
 The snapshot codec bounds records to 1 MiB, snapshots to 64 MiB, entries to 100,000,
 and JSON-valued payloads to 64 nested edges. Unknown semantic records, malformed
@@ -384,13 +385,15 @@ backends validate the full proposed snapshot in the negotiated format
 before publication, including v2 run order on unselected branches.
 
 The Linux scanner constructs an appendable journal only after a complete
-scan. A conformance-only catalog opens an existing namespace without
-creating it. It holds the ordinary transaction lock per page or inspection
-and reads private journals with valid sidecars. A bounded unterminated last
+scan. The separate [`--jsonl-discovery` mode](session-store-protocol.md#linux-discovery-channel)
+opens an existing namespace without creating it. It holds the ordinary
+transaction lock per catalog page or inspection, reads private journals and
+briefly probes valid sidecars for advisory availability. A bounded unterminated last
 line after a verified creation yields a distinct possible-loss warning with
 the last verified byte offset, revision and head. Known-ID inspection also
 returns the original verified records. Neither path acquires a claim or
-returns append state.
+returns append state. The reader retains the verified entries of one
+inspection for subsequent reads, not a live file or lock.
 
 The catalog shares the ordinary lexical scan (100,000 directory entries,
 one page plus one lookahead ID). It examines up to 64 candidates, stopping
@@ -401,7 +404,7 @@ sidecars by ID. Invalid journal names, directory failures and unclassified
 I/O errors fail the page. There is no snapshot across pages. A
 [workspace filter](session-store.md#first-filesystem-candidate) can produce
 empty nonfinal pages. Ordinary MSSP operations still reject torn journals.
-Neither the CLI nor the running Agent Server starts either mode yet.
+Neither the CLI nor the running Agent Server starts a Store yet.
 
 The internal `moly-store-client` is reserved for the Agent Server. The
 Agent Server links it only for conformance; no product binary uses it.

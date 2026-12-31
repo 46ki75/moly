@@ -76,6 +76,31 @@ pub(super) fn selection(head: Option<EntryId>, revision: Revision) -> Result<Str
     .map_err(|_| Code::InvalidParams)
 }
 
+// Both revision-pinned reads and frozen discovery views return original records.
+pub(super) fn entry_page(
+    records: &[String],
+    offset: u32,
+    limit: u32,
+) -> Result<(Vec<String>, Option<u32>), Code> {
+    let mut entries = vec![];
+    let mut room = MAX_RECORD_BYTES;
+    for text in records
+        .get(offset as usize..)
+        .ok_or(Code::InvalidParams)?
+        .iter()
+        .take(limit as usize)
+    {
+        if text.len() > room {
+            break;
+        }
+        room -= text.len();
+        entries.push(text.clone());
+    }
+    let count = records.len() as u32;
+    let end = offset + entries.len() as u32;
+    Ok((entries, (end < count).then_some(end)))
+}
+
 impl Tree {
     pub fn new(
         history: HistoryVersion,
@@ -123,23 +148,8 @@ impl Tree {
         if revision != self.revision {
             return Err(Code::RevisionConflict);
         }
-        let mut entries = vec![];
-        let mut room = MAX_RECORD_BYTES;
-        for text in self
-            .entries
-            .get(offset as usize..)
-            .ok_or(Code::InvalidParams)?
-            .iter()
-            .take(limit as usize)
-        {
-            if text.len() > room {
-                break;
-            }
-            room -= text.len();
-            entries.push(text.clone());
-        }
+        let (entries, next_offset) = entry_page(&self.entries, offset, limit)?;
         let count = self.entries.len() as u32;
-        let end = offset + entries.len() as u32;
         Ok(Reply::Page {
             session_id: self.id,
             revision,
@@ -147,7 +157,7 @@ impl Tree {
             count,
             offset,
             entries,
-            next_offset: (end < count).then_some(end),
+            next_offset,
         })
     }
 

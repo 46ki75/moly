@@ -1,15 +1,37 @@
 use super::*;
-use catalog::{
-    Catalog,
-    Scope::{All, Workspace},
-    Status::{Intact, LaterWritesMayBeLost, Problem},
-};
+use catalog::Catalog;
+use moly_protocol::store::discovery::{Integrity, Item, Scope, View};
 use serde_json::json;
 
-const EMPTY: catalog::Status = Intact {
-    revision: Revision(0),
-    head: None,
-};
+fn empty(n: u128, revision: u64, availability: Availability, integrity: Integrity) -> Item {
+    Item::Verified {
+        view: View {
+            session_id: id(n),
+            revision: Revision(revision),
+            head: None,
+            count: 0,
+            integrity,
+        },
+        availability,
+    }
+}
+
+fn workspace(hint: &str) -> Scope {
+    Scope::Workspace {
+        workspace: hint.into(),
+    }
+}
+
+fn available(n: u128) -> Item {
+    empty(n, 0, Availability::Available, Integrity::Intact)
+}
+
+fn problem(n: u128, code: Code) -> Item {
+    Item::Problem {
+        session_id: id(n),
+        code,
+    }
+}
 
 fn id(n: u128) -> SessionId {
     SessionId(Uuid::from_u128(n))
@@ -62,35 +84,35 @@ fn damage_is_local_to_a_canonical_id_and_does_not_release_ownership() -> Result<
 
     let reader = Catalog::open(path, "a", HistoryVersion::V1)?;
     let expected = [
-        (id(1), EMPTY),
-        (
-            id(2),
-            LaterWritesMayBeLost {
-                verified_bytes: boundary,
-                revision: Revision(0),
-                head: None,
+        available(1),
+        empty(
+            2,
+            0,
+            Availability::Available,
+            Integrity::LaterWritesMayBeLost {
+                verified_bytes: boundary as u64,
             },
         ),
-        (id(3), Problem(Code::Corrupt)),
-        (id(4), Problem(Code::Unsupported)),
-        (id(5), Problem(Code::Unavailable)),
-        (id(6), Problem(Code::Denied)),
-        (id(7), Problem(Code::Denied)),
-        (id(8), EMPTY),
+        problem(3, Code::Corrupt),
+        problem(4, Code::Unsupported),
+        problem(5, Code::Unavailable),
+        problem(6, Code::Denied),
+        problem(7, Code::Denied),
+        empty(8, 0, Availability::InUse, Integrity::Intact),
     ];
     for limit in [1, 2, 3, 7, 8, 64] {
         let mut after = None;
         for (i, chunk) in expected.chunks(limit).enumerate() {
-            let page = reader.page(All, after, limit as u32)?;
+            let page = reader.page(&Scope::All, after, limit as u32)?;
             assert!(page.rows == chunk && !page.unverified_scope);
             after = page.next_after;
             assert!(
-                after == ((i + 1) * limit < expected.len()).then(|| chunk.last().expect("row").0)
+                after == ((i + 1) * limit < expected.len()).then(|| id(((i + 1) * limit) as u128))
             );
         }
     }
     for n in 1..=8 {
-        let scoped = reader.page(Workspace("x"), (n > 1).then(|| id(n - 1)), 1)?;
+        let scoped = reader.page(&workspace("x"), (n > 1).then(|| id(n - 1)), 1)?;
         assert!(scoped.rows.is_empty() && scoped.unverified_scope == (3..=7).contains(&n));
     }
     assert!(!missing.exists());
@@ -108,12 +130,9 @@ fn damage_is_local_to_a_canonical_id_and_does_not_release_ownership() -> Result<
     let mut rival = Files::bind(path, "a", HistoryVersion::V1)?;
     assert!(matches!(acquire(&mut rival, id(8)), Err(Code::InUse)));
     writer.execute(&update(id(8), claim))?;
-    let page = reader.page(All, Some(id(7)), 1)?;
-    let changed = Intact {
-        revision: Revision(1),
-        head: None,
-    };
-    assert!(page.rows == [(id(8), changed)] && page.next_after.is_none());
+    let page = reader.page(&Scope::All, Some(id(7)), 1)?;
+    let changed = empty(8, 1, Availability::InUse, Integrity::Intact);
+    assert!(page.rows == [changed] && page.next_after.is_none());
     Ok(())
 }
 
@@ -140,22 +159,25 @@ fn scope_matches_only_verified_hints_and_progress_is_not_a_result_id() -> Result
     suffix(&dir, 2, b"{}\n");
     let boundary = suffix(&dir, 5, b"{");
     let reader = Catalog::open(root.path(), "a", HistoryVersion::V2)?;
-    let first = reader.page(Workspace("A"), None, 2)?;
+    let first = reader.page(&workspace("A"), None, 2)?;
     assert!(first.rows.is_empty() && first.unverified_scope && first.next_after == Some(id(2)));
-    let second = reader.page(Workspace("A"), first.next_after, 2)?;
+    let second = reader.page(&workspace("A"), first.next_after, 2)?;
     assert!(second.rows.is_empty() && !second.unverified_scope && second.next_after == Some(id(4)));
-    let last = reader.page(Workspace("A"), second.next_after, 3)?;
+    let last = reader.page(&workspace("A"), second.next_after, 3)?;
     assert!(last.next_after.is_none() && !last.unverified_scope);
-    let warned = LaterWritesMayBeLost {
-        verified_bytes: boundary,
-        revision: Revision(0),
-        head: None,
-    };
-    assert!(last.rows == [(id(5), warned), (id(6), EMPTY)]);
-    let other = reader.page(Workspace("B"), None, 64)?;
-    assert!(other.unverified_scope && other.next_after.is_none() && other.rows == [(id(7), EMPTY)]);
+    let warned = empty(
+        5,
+        0,
+        Availability::Available,
+        Integrity::LaterWritesMayBeLost {
+            verified_bytes: boundary as u64,
+        },
+    );
+    assert!(last.rows == [warned, available(6)]);
+    let other = reader.page(&workspace("B"), None, 64)?;
+    assert!(other.unverified_scope && other.next_after.is_none() && other.rows == [available(7)]);
     assert!(matches!(
-        reader.page(Workspace(""), None, 64),
+        reader.page(&workspace(""), None, 64),
         Err(Code::InvalidParams)
     ));
     Ok(())
@@ -182,23 +204,32 @@ fn rejected_torn_and_filtered_journals_consume_page_work() -> Result<(), Code> {
     suffix(&dir, 4, b"\n");
 
     // Stop exactly at the cumulative threshold, even without matches.
-    let empty = reader.page(Workspace("y"), None, 64)?;
+    let empty = reader.page(&workspace("y"), None, 64)?;
     assert!(empty.rows.is_empty() && !empty.unverified_scope && empty.next_after == Some(id(2)));
     reader.page_bytes += 1;
-    let third = reader.page(All, None, 64)?;
+    let third = reader.page(&Scope::All, None, 64)?;
     assert!(third.rows.len() == 3 && third.next_after == Some(id(3)));
     for n in [3, 4] {
-        let page = reader.page(All, Some(id(n - 1)), 64)?;
+        let page = reader.page(&Scope::All, Some(id(n - 1)), 64)?;
         assert!(page.rows.len() == 1 && page.next_after == Some(id(n)));
         if n == 3 {
-            assert!(matches!(page.rows[0].1, LaterWritesMayBeLost { .. }));
+            assert!(matches!(
+                page.rows[0],
+                Item::Verified {
+                    view: View {
+                        integrity: Integrity::LaterWritesMayBeLost { .. },
+                        ..
+                    },
+                    ..
+                }
+            ));
         } else {
-            assert!(page.rows[0].1 == Problem(Code::Corrupt));
+            assert!(page.rows[0] == problem(n, Code::Corrupt));
         }
     }
     reader.page_bytes = 1;
-    let last = reader.page(All, Some(id(4)), 64)?;
-    assert!(last.rows == [(id(5), EMPTY)] && last.next_after.is_none());
+    let last = reader.page(&Scope::All, Some(id(4)), 64)?;
+    assert!(last.rows == [available(5)] && last.next_after.is_none());
     Ok(())
 }
 
@@ -217,7 +248,7 @@ fn an_unexpected_read_failure_invalidates_even_a_partially_built_page() -> Resul
         assert!(session == id(1), "continued past a read failure");
         journal::inspect(file, namespace, session, history)
     };
-    for scope in [All, Workspace("A"), Workspace("B")] {
+    for scope in [&Scope::All, &workspace("A"), &workspace("B")] {
         let first = reader.page(scope, None, 1)?;
         assert!(first.next_after == Some(id(1)));
         assert!(matches!(
@@ -240,7 +271,7 @@ fn namespace_failures_never_return_partial_or_empty_pages() -> Result<(), Code> 
     assert!(!dir.exists());
     let mut writer = Files::bind(path, "a", HistoryVersion::V1)?;
     let mut reader = open()?;
-    let empty = reader.page(All, None, 64)?;
+    let empty = reader.page(&Scope::All, None, 64)?;
     assert!(empty.rows.is_empty() && empty.next_after.is_none() && !empty.unverified_scope);
     assert_eq!(dir.read_dir().expect("namespace").count(), 0);
     for n in 1..=3 {
@@ -248,22 +279,25 @@ fn namespace_failures_never_return_partial_or_empty_pages() -> Result<(), Code> 
     }
     for (after, limit) in [(None, 0), (None, 65), (Some(id(0)), 1)] {
         assert!(matches!(
-            reader.page(All, after, limit),
+            reader.page(&Scope::All, after, limit),
             Err(Code::InvalidParams)
         ));
     }
     let gate = transaction(&writer.dir)?;
     let retained = candidates(&writer.dir, DIRECTORY_LIMIT, None, 1)?;
     assert!(retained.into_iter().eq([id(1).0, id(2).0]));
-    assert!(matches!(reader.page(All, None, 1), Err(Code::Unavailable)));
+    assert!(matches!(
+        reader.page(&Scope::All, None, 1),
+        Err(Code::Unavailable)
+    ));
     drop(gate);
     reader.directory_limit = 7; // Three pairs plus dot entries need eight.
     assert!(matches!(
-        reader.page(All, None, 1),
+        reader.page(&Scope::All, None, 1),
         Err(Code::LimitExceeded)
     ));
     reader.directory_limit = 8;
-    assert!(reader.page(All, None, 1)?.next_after == Some(id(1)));
+    assert!(reader.page(&Scope::All, None, 1)?.next_after == Some(id(1)));
     reader.directory_limit = DIRECTORY_LIMIT;
     for name in [
         b"\xff.jsonl".as_slice(),
@@ -275,7 +309,7 @@ fn namespace_failures_never_return_partial_or_empty_pages() -> Result<(), Code> 
         disk::write(&bad, []).expect("bad name");
         for after in [None, Some(id(3))] {
             assert!(matches!(
-                reader.page(Workspace("x"), after, 1),
+                reader.page(&workspace("x"), after, 1),
                 Err(Code::Corrupt)
             ));
             let list = Command::List { after, limit: 1 };
