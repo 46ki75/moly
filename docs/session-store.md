@@ -37,9 +37,10 @@ turn an existing saved session into a volatile one. Reject incompatible
 requests before submitting content. For example, reject `--no-session`
 with `--resume`, `--continue` or a host policy that forbids opting out.
 If a required Store is unavailable, unsupported or rejected by the Server,
-report it. Where the default Store is unsupported, require a compatible
-configured Store or an explicit opt-out. Never silently switch backends,
-start unsaved or persist against the user's choice.
+report it. If the default Store is unsupported or safe storage cannot be
+established, require a compatible configured Store or an explicit opt-out.
+Never silently switch backends, start unsaved or persist against the user's
+choice.
 
 Ship automatic saving and `--no-session` together.
 [Develop the filesystem Store on Linux first](https://github.com/46ki75/moly/issues/68#issuecomment-8240702323),
@@ -52,6 +53,24 @@ in the same transaction. DynamoDB or a custom service could use conditional
 writes. Each must provide the same logical guarantees, including consistent
 reads and exclusive ownership. These are possible implementations, not
 bundled database adapters. Selecting a backend does not migrate data.
+
+### Linux destination and workspace at creation
+
+The [approved defaults](https://github.com/46ki75/moly/issues/68#issuecomment-8254079397)
+apply to future saving, not to the standalone discovery binding.
+
+- **Destination.** Treat retained conversations as user data, not cache.
+  For the bundled Linux Store the CLI resolves `$XDG_DATA_HOME/moly/sessions`,
+  using `$HOME/.local/share/moly/sessions` when `XDG_DATA_HOME` is unset or
+  empty. [XDG base directories](https://specifications.freedesktop.org/basedir/latest/#basics)
+  must be absolute. Never resolve a relative value against the workspace.
+  Do not assume backups.
+- **Association.** Use the Agent Server's configured execution workspace at
+  creation. If the CLI starts in worktree B and the Server operates in a
+  different worktree A, show the mismatch before saving. The session belongs
+  to A. The default listing from B still filters for B; use A or explicitly
+  list all accessible sessions to find it. Later attachments neither change
+  the association nor expand tool access.
 
 ## Choosing a saved session
 
@@ -228,8 +247,10 @@ Target process-crash recovery; a process kill does **not** simulate power
 loss. Sync each commit before acknowledgment. Network filesystems, hostile
 directory replacement and external deletion are outside this failure model.
 
-Use owner-only directories and files outside tool-accessible workspaces.
-Before saving, make the destination, retention policy and opt-out visible.
+Use private, owner-only directories and files outside tool-accessible
+workspaces. Never change permissions on existing files or directories
+to make a destination usable. Before saving, show the plaintext
+destination, retention policy and opt-out.
 Warn that local JSONL retains plaintext prompts, source code, tool data and
 opaque replay metadata, potentially including secrets embedded in content.
 Keep authentication material, leases and launch configuration out of the
@@ -455,11 +476,11 @@ trees. A checkpoint is separate again.
 
 The [wire conformance tests](../conformance/README.md#session-store-protocol)
 cover both history versions with a non-Rust peer and both bundled backends.
-Extend the [approved read-only path](https://github.com/46ki75/moly/issues/68#issuecomment-8244574338)
-through the Agent Server and Rust Client SDK before separately
-enabling persistence. Only an explicit request may launch a trusted local
-Store. Negotiate before disclosing configuration, use no credentials and
-never create a namespace on discovery.
+The [approved read-only path](https://github.com/46ki75/moly/issues/68#issuecomment-8244574338)
+through the Agent Server and Rust Client SDK does not authorize saving.
+Only launch a trusted local reader on an explicit request. Negotiate before
+sharing configuration, use no credentials and never create a namespace
+during discovery.
 Verify the CLI default and opt-out together,
 including unsupported peers, unavailable bindings and no Store access
 for `--no-session`. The [current probes](../conformance/README.md#session-store-experiment)
