@@ -139,6 +139,12 @@ nonfinal results, hidden cursor progress, scope gaps and replay rejection.
 [Handshake cases](protocol/handshake.rs) check the [discovery offer,
 acknowledgment and initial query](schemas/saved-handshake-v1.json) without
 opening a connection, launching a Store or granting execution authority.
+[Native SDK cases](protocol/saved_client.rs) exercise negotiations, page
+and chunk validation, cancellation, identity reuse and connection lifetime
+against a scripted duplex peer. [Writer gates](protocol/saved_writes.rs)
+cover premature replies and cancellation before and after the first byte. The [public API suite](sdk/public_api.rs)
+checks refusal by the actual default Agent Server, not a working Store
+connection.
 
 Run `cargo test --locked -p moly-store-client` for the internal process host.
 These tests use the same volatile peer and an independent [fault script](session-store/fault.py).

@@ -18,6 +18,8 @@ mod file;
 mod memory;
 #[path = "prepared.rs"]
 mod prepared;
+#[path = "saved_client.rs"]
+mod saved_client;
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -30,6 +32,13 @@ async fn request_id(inbox: &mut Inbox) -> Result<u64, TestError> {
 
 async fn connected() -> Result<(Client, crate::Events, Peer, Inbox), TestError> {
     let (client_stream, server_stream) = tokio::io::duplex(8192);
+    connected_over(client_stream, server_stream).await
+}
+
+async fn connected_over(
+    client_stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    server_stream: tokio::io::DuplexStream,
+) -> Result<(Client, crate::Events, Peer, Inbox), TestError> {
     let (peer, mut inbox) = Peer::spawn(server_stream);
     let connecting = tokio::spawn(Client::from_stream(client_stream));
     peer.respond(

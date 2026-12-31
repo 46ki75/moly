@@ -15,13 +15,15 @@ The native surface includes the portable [profile catalog](#profile-catalog),
 `MemoryWorkspace`, `MemorySnapshot` and `WorkspaceError` for optional
 [in-memory editing](#in-memory-editing), plus `FileWorkspace` and
 `FileWorkspaceError` for [selected-file editing](#selected-file-editing).
+[Read-only discovery](#read-only-saved-discovery) adds `SavedPage` and
+`SavedContinuation` for compatible Agent Servers.
 JSONL framing, correlation, IPC
 types and dispatch tasks stay private.
 
 The SDK never imports Agent Server code, launches processes, discovers configuration,
 connects directly to Providers, installs tracing subscribers, or owns the agentic
 loop or authoritative agent state. Session Store access remains Agent Server-only;
-storage integration and CLI save/resume are not implemented.
+the bundled Agent Server does not yet implement Store access or save/resume.
 
 ## Profile catalog
 
@@ -217,6 +219,50 @@ match client.apply_config(snapshot.revision, config).await {
 # Ok(())
 # }
 ```
+
+## Read-only saved discovery
+
+Use `Client::list_saved` and `Client::inspect_saved` only with a trusted
+local Agent Server. The bundled Server currently returns `unknown_method`.
+The SDK requires a fresh [read-only agreement](../../docs/protocol.md#saved-discovery-negotiation-v1)
+for each operation before sending a binding, workspace or session ID.
+The four discovery v1 methods cannot be sent via `request`.
+There is no fallback, automatic retry or direct Store connection.
+
+Resolve the binding in the host application. Choose a trusted, absolute
+local executable with literal arguments, a complete environment, an
+existing namespace and nonsecret options. Never use credentials or take
+launch settings from history. Syntax checks cannot establish trust.
+
+```no_run
+use moly_client::{Client, Error, SavedPage, protocol::{
+    saved::handshake::Binding,
+    store::{HistoryVersion, discovery::Scope},
+}};
+
+async fn first_page(client: &Client, binding: Binding, workspace: String)
+    -> Result<SavedPage, Error>
+{
+    client.list_saved(HistoryVersion::V2, binding, Scope::Workspace { workspace }, 32).await
+}
+```
+
+- The limit (1–64) counts examined candidates, including nonmatches.
+  Check `unverified_scope` on every page. Only explicit `Scope::All` can
+  return item-local problems. If `page.next` is `Some(next)`, call
+  `next.fetch().await` to continue, even after an empty page. Keep a Client
+  alive: the single-use handle does not keep the connection open. Listings
+  are not snapshots across pages.
+- `inspect_saved(history, binding, session_id)` does not require a listing.
+  It returns a fully checked `protocol::saved::Inspection`. Keep
+  `view.integrity` with the snapshot: `LaterWritesMayBeLost` marks a verified
+  prefix, not an intact history. The snapshot alone loses this warning.
+  Treat results as sensitive, untrusted data. Never execute from history.
+- Clones share a limit of 4,096 accepted agreements per connection
+  (`Error::DiscoveryLimit`), including failed queries, and one inspection
+  at a time (`Error::Busy`). Set caller deadlines. Dropping a future discards
+  incomplete results but cannot retract a sent request. A queued or running
+  validation worker retains the inspection slot until it finishes.
 
 ## Steer or queue a follow-up
 

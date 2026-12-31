@@ -2,6 +2,8 @@
 #[cfg(test)]
 #[path = "../../../conformance/protocol/client_lifetime.rs"]
 mod client_lifetime;
+mod discovery;
+pub use discovery::{SavedContinuation, SavedPage};
 
 use crate::transport::{self, Incoming, Peer};
 use moly_protocol::{auth::*, *};
@@ -36,6 +38,12 @@ pub enum Error {
     /// The bounded number of outstanding requests was exhausted.
     #[error("outstanding request limit reached")]
     Busy,
+    /// This connection has already accepted 4,096 discovery agreements.
+    #[error("saved discovery agreement limit reached")]
+    DiscoveryLimit,
+    /// A background inspection validation task could not finish.
+    #[error("saved inspection worker stopped")]
+    InspectionWorker,
     /// The Server rejected an operation without necessarily closing the connection.
     #[error(transparent)]
     Remote(#[from] ProtocolError),
@@ -168,6 +176,7 @@ struct Inner {
     tools: Tools,
     auth: AuthHandlers,
     initialized: Initialized,
+    discovery: Arc<discovery::Discovery>,
     registration: tokio::sync::Mutex<()>,
 }
 impl Drop for Inner {
@@ -506,6 +515,7 @@ impl Client {
                 tools,
                 auth,
                 initialized,
+                discovery: Arc::default(),
                 registration: tokio::sync::Mutex::new(()),
             })),
             Events(events_rx),
@@ -537,6 +547,9 @@ impl Client {
     /// already-sent command. Apply deadlines at the call site and do not blindly
     /// retry side effects after a lost response.
     ///
+    /// The four saved discovery v1 methods are reserved. Use
+    /// [Client::list_saved] and [Client::inspect_saved] for negotiated access.
+    ///
     /// Raw tool registrations require a session ID and follow the same fencing
     /// and acknowledgment rules as typed registrations. Success retires that
     /// session's callbacks without installing any. Use [`Client::register_tools`]
@@ -546,6 +559,9 @@ impl Client {
         method: &str,
         params: impl Serialize,
     ) -> Result<T, Error> {
+        if discovery::reserved(method) {
+            return Err(Error::Frame("use typed saved discovery"));
+        }
         let params = serde_json::to_value(params)?;
         let result = match method {
             REGISTER | REGISTER_GUARDED => {
