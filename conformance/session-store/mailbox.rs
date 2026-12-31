@@ -181,7 +181,6 @@ async fn idle_store_loss_revokes_work_and_rejects_a_late_completion() -> Test {
 }
 
 // Observe completion without polling the join or advancing the mailbox.
-#[cfg(target_os = "linux")]
 pub(in crate::core::recording::owned) async fn queued(mailbox: &Mailbox) -> Test {
     let Lane::Pending(_, job) = &mailbox.lane else {
         return Err("no pending decision".into());

@@ -74,6 +74,12 @@ enum Change {
     Checked(Attempt, Proposal),
     Result(Attempt),
     Continue(ModelCallId),
+    Preview {
+        message_id: MessageId,
+        call: ModelCallId,
+        checked: Result<Proposal, Defer>,
+    },
+    Steered(ModelCallId),
 }
 
 fn invalid(_: ProtocolError) -> Failure {
@@ -363,6 +369,80 @@ impl Mailbox {
         });
     }
 
+    // The mandatory, unsteered continuation already fits and owns this
+    // model step. A preview consumes only the batch's selection opportunity.
+    fn preview_steer(&mut self, time: u64, run: Box<Run>, call: ModelCallId) -> Progress {
+        let Some(input) = self.queue.steer(run.active.id) else {
+            self.turn.as_mut().expect("active turn").tools = Some(run);
+            return Progress::Continue(call);
+        };
+        let message_id = input.message_id;
+        let text = input.message.clone();
+        self.tool_job(time, run, async move |run, writer| {
+            let mut request = run.active.model_request(run.session);
+            request.context.model_call_id = call;
+            request
+                .messages
+                .push(ModelMessage::User { text: text.clone() });
+            let checked = match run.active.check_continuation(request, &ModelProvider) {
+                Ok(()) => {
+                    let data = EntryData::Steer { text };
+                    match Self::entry(writer, EntryId::new(), data, time) {
+                        Ok(command) => Ok(command),
+                        Err(Failure::Refused(Refusal::Capacity)) => Err(Defer::RecordingCapacity),
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(error) if error.code == "provider_request_too_large" => {
+                    Err(Defer::Continuation)
+                }
+                Err(error) => return Err(invalid(error)),
+            };
+            Ok(Change::Preview {
+                message_id,
+                call,
+                checked,
+            })
+        });
+        Progress::CheckingSteer(message_id)
+    }
+
+    fn finish_preview(
+        &mut self,
+        time: u64,
+        run: Box<Run>,
+        call: ModelCallId,
+        message_id: MessageId,
+        checked: Result<Proposal, Defer>,
+    ) -> Progress {
+        let id = run.active.id;
+        let progress = match checked {
+            Ok(command) if self.queue.reserve_steer(id, message_id) => {
+                self.tool_job(time, run, async move |_, writer| {
+                    writer.publish(command).await?;
+                    Ok(Change::Steered(call))
+                });
+                return Progress::SavingSteer(message_id);
+            }
+            Err(reason)
+                if self
+                    .queue
+                    .steer(id)
+                    .is_some_and(|p| p.message_id == message_id) =>
+            {
+                Progress::Deferred {
+                    message_id,
+                    call,
+                    reason,
+                }
+            }
+            // Discard won during preview. Never substitute the new head.
+            _ => Progress::Continue(call),
+        };
+        self.turn.as_mut().expect("active turn").tools = Some(run);
+        progress
+    }
+
     pub(super) fn advance_tool(
         &mut self,
         time: u64,
@@ -387,10 +467,27 @@ impl Mailbox {
             Err(error) => return Err(self.stop(error)),
             _ => return Err(self.stop(Failure::Inconsistent)),
         };
-        if matches!(&self.lane, Lane::Ready(w) if w.is_fenced()) {
-            return Err(self.stop(Failure::Fenced));
-        }
         match change {
+            Change::Steered(call) => {
+                // Never install the send-time configuration in this run.
+                let (input, _, _) = self.queue.deliver();
+                let id = run.active.id;
+                let call = self.after_input().map(|turn| {
+                    run.active.messages.push(ModelMessage::User {
+                        text: input.message,
+                    });
+                    turn.tools = Some(run);
+                    call
+                });
+                Ok(Progress::Steered {
+                    message_id: input.message_id,
+                    run: id,
+                    call,
+                })
+            }
+            _ if matches!(&self.lane, Lane::Ready(w) if w.is_fenced()) => {
+                Err(self.stop(Failure::Fenced))
+            }
             // A cancellation during validation cannot discard a good reply.
             Change::Checked(attempt, command) => {
                 self.tool_job(time, run, async move |run, writer| {
@@ -435,10 +532,12 @@ impl Mailbox {
                 self.intent(run, previous.assistant, previous.index + 1, time);
                 Ok(Progress::ToolRecorded)
             }
-            Change::Continue(call) => {
-                self.turn.as_mut().expect("active turn").tools = Some(run);
-                Ok(Progress::Continue(call))
-            }
+            Change::Continue(call) => Ok(self.preview_steer(time, run, call)),
+            Change::Preview {
+                message_id,
+                call,
+                checked,
+            } => Ok(self.finish_preview(time, run, call, message_id, checked)),
         }
     }
 }

@@ -1,5 +1,5 @@
 //! Receipt-gated mailbox transitions for synthetic saved turns. No Client
-//! transport, real activation, in-run steering or execution authority.
+//! transport, real activation or execution authority.
 use super::{Failure, Proposal, Reconciled, Refusal, Writer};
 use crate::core::{Connection, messages};
 use moly_protocol::{
@@ -64,6 +64,11 @@ pub(in crate::core) enum Cancellation {
     Stopping,
 }
 
+pub(in crate::core) enum Defer {
+    Continuation,
+    RecordingCapacity,
+}
+
 // Internal observations, not wire events. Only Ended may publish an
 // answer, promote context or allow another turn. Work is revocable.
 pub(in crate::core) enum Progress {
@@ -87,6 +92,18 @@ pub(in crate::core) enum Progress {
     Dispatched(tools::Dispatch),
     SavingResult,
     ToolRecorded,
+    CheckingSteer(MessageId),
+    SavingSteer(MessageId),
+    Deferred {
+        message_id: MessageId,
+        call: ModelCallId,
+        reason: Defer,
+    },
+    Steered {
+        message_id: MessageId,
+        run: RunId,
+        call: Option<ModelCallId>,
+    },
     // Like Closing, but distinguish an exhausted recording budget.
     RecordingLimited(Refusal),
     Continue(ModelCallId),
@@ -494,6 +511,20 @@ impl Mailbox {
         self.advance(step, result)
     }
 
+    // A confirmed start or steer is delivered even if cancellation or
+    // observed Store loss at handoff prevents any subsequent work.
+    fn after_input(&mut self) -> Option<&mut Turn> {
+        if matches!(&self.lane, Lane::Ready(writer) if writer.is_fenced()) {
+            self.stop(Failure::Fenced);
+            None
+        } else if let Some(time) = self.turn.as_ref().expect("active turn").cancelled {
+            self.end(Disposition::Cancelled, time);
+            None
+        } else {
+            self.turn.as_mut()
+        }
+    }
+
     fn advance(
         &mut self,
         step: Step,
@@ -501,6 +532,13 @@ impl Mailbox {
     ) -> Result<Progress, Failure> {
         if matches!(step, Step::Resolve) {
             return self.settle(result);
+        }
+        // StoreClient can rule out dispatch even though the channel is
+        // lost. This settles either kind of reserved input as held.
+        if matches!(&result, Err(Failure::Store(_)))
+            && matches!(&self.lane, Lane::Ready(w) if w.pending.is_none())
+        {
+            self.queue.hold_all();
         }
         if let Step::Tools(time) = step {
             return self.advance_tool(time, result);
@@ -513,26 +551,12 @@ impl Mailbox {
                 self.queue.hold_all();
                 Err(error)
             }
-            (Step::Start, Err(error @ Failure::Store(_))) if matches!(&self.lane, Lane::Ready(w) if w.pending.is_none()) =>
-            {
-                // StoreClient ruled out dispatch, but the channel is lost.
-                self.queue.hold_all();
-                Err(self.stop(error))
-            }
             (Step::Start, Ok(Outcome::Recorded)) => {
                 let delivered = self.reserved().map(|_| self.queue.deliver());
-                let work = if matches!(&self.lane, Lane::Ready(writer) if writer.is_fenced()) {
-                    self.stop(Failure::Fenced);
-                    None
-                } else if let Some(time) = turn.cancelled {
-                    self.end(Disposition::Cancelled, time);
-                    None
-                } else {
-                    Some(turn.work.child_token())
-                };
-                if let Some((message_id, config_revision, config)) = delivered {
+                let work = self.after_input().map(|turn| turn.work.child_token());
+                if let Some((input, config_revision, config)) = delivered {
                     Ok(Progress::Delivered {
-                        message_id,
+                        message_id: input.message_id,
                         run,
                         config_revision,
                         config: Box::new(config),

@@ -285,6 +285,16 @@ attempt are mutually exclusive. Never spend recovery space on steering.
 This is a logical budget, not a guarantee of a valid response or a physical
 write.
 
+After confirming all results in a batch, check at most the waiting
+steering head against both budgets. Use the active run's configuration
+and credential allowance. While checking, the input is still discardable.
+If it no longer fits or was discarded, keep the unsteered continuation;
+do not substitute another message at this boundary. Cancellation before
+reservation prevents delivery. Once reserved, keep the input visible,
+charged and non-discardable until settlement. Confirm delivery before
+using it or reporting a cancelled end. A lost receipt requires
+reconciliation, not an unsteered fallback.
+
 Keep valid existing histories inspectable and exportable even when full.
 For an already interrupted session, reconcile first and check just the
 necessary recovery changes. Report an explicit capacity blocker if they

@@ -195,10 +195,17 @@ after the full batch, the next model step with fresh history and request
 capacity checks. Report a recording capacity refusal separately from
 generic closure; neither is terminal confirmation. An unanswered
 dispatch fences further turns even after a failed or cancelled end.
-This proof rejects steering on tool turns.
+Enable tools before queuing any steering. After the entire batch is
+confirmed, the mailbox checks the [optional steering head](session-store.md#recording-budget)
+against the active configuration and recording budget. Preview does not
+reserve the input. After rechecking cancellation, observed ownership loss
+and the exact waiting head, reserve only a fitting steer. Use the same
+receipt and reconciliation rules as a queued start but keep the original
+run, configuration and model step. On deferral or discard, continue with
+the checked unsteered request unless cancelled or fenced.
 
-This is test-only, not the live v3 session actor. It neither starts
-Providers or Executors nor handles in-run steering or Client notifications.
+This is test-only, not the live v3 session actor. It does not start
+Providers or Executors or send Client notifications.
 The host must retain the mailbox through settlement. Synchronous validation
 and Store I/O use a blocking worker per outstanding step in these tests;
 a runtime host must budget workers **and** pipe capacity, handle shutdown

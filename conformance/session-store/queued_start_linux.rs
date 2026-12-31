@@ -7,7 +7,7 @@ use moly_protocol::{
     MessageSend, SessionId,
 };
 
-fn input(
+pub(super) fn input(
     f: &Fixture,
     mode: MessageMode,
     text: &str,

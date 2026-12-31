@@ -10,6 +10,9 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+#[path = "steering_linux.rs"]
+mod steering;
+
 struct Trial {
     f: Fixture,
     m: Mailbox,
@@ -683,12 +686,7 @@ async fn unresolved_dispatch_holds_a_follow_up_until_discard_not_replay() -> Tes
         message: "next".into(),
         expected_run_id: None,
     };
-    assert_eq!(
-        t.m.enqueue(request.clone(), config()?)
-            .expect_err("not implemented")
-            .code,
-        "unsupported"
-    );
+    let steer = t.m.enqueue(request.clone(), config()?)?;
     request.mode = MessageMode::FollowUp;
     let id = t.m.enqueue(request, config()?)?;
     let _d = t.dispatch(&["echo"]).await?;
@@ -697,5 +695,7 @@ async fn unresolved_dispatch_holds_a_follow_up_until_discard_not_replay() -> Tes
     assert!(t.m.pending().any(|p| p.message_id == id && p.held));
     assert!(matches!(t.m.take_writer(), Err(Reject::Busy)));
     t.m.discard(id)?;
+    assert!(t.m.pending().any(|p| p.message_id == steer && p.held));
+    t.m.discard(steer)?;
     t.blocked().await
 }
