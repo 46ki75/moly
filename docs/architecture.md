@@ -81,12 +81,31 @@ view before checking more work.
 ### Private writer conformance
 
 The [Agent Server writer](../crates/moly-server/src/core/recording/owned.rs)
-uses a dedicated supervised Store process for **one existing session**, not
+uses a dedicated supervised Store process for **one session**, not
 a live activation. It requires MSSP v2, history v2 and `process_crash`. It
 acquires a fresh claim, pins page count and head to that grant, bounds the
 aggregate bytes, and validates the complete tree before accepting the view.
 It retains the original records for exact prefix comparison. Full reloads
 and validation here are reference checks, not a paging optimization.
+
+Opening existing history and [creating a fresh session](../crates/moly-server/src/core/recording/owned/creation.rs)
+have different requirements. For creation, the Agent Server generates the
+session ID, operation ID and exact full-tree header without a user message,
+title, workspace or fork. Retain the binding and creation command outside
+the worker. Only a matching durable creation receipt permits acquisition
+on that channel. It proves neither ownership nor that the tree is still
+empty. Check the exact header bytes, revision zero, null head and zero
+count before reading even the empty page. A later commit selecting the
+empty root still disqualifies the session. The returned idle writer is not
+permission to accept input; the actual recording budget still applies.
+
+Keep the creation owner through settlement. Dropping a wait does not
+abandon either worker. Distinguish nondispatch, unconfirmed creation
+(including a lost first worker), and confirmed creation without a fresh
+writer. A loss observed at handoff prevents returning the writer. These
+failures do not trigger retry, deletion or resumption. Unlike a commit
+at a superseded base, a creation retry could still publish. There is no
+creation reconciliation or live shutdown supervisor here.
 
 The writer previews each new commit and updates its view and remaining
 guarantee only on a matching durable receipt. Losing the channel fences

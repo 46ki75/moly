@@ -3,6 +3,7 @@ use super::super::{
     Refusal,
     live::{entry, grant, id, run},
 };
+use super::creation::Creation;
 use super::recovery::{Decision, Selection};
 use super::{Failure, Writer};
 use crate::core::reconstruction::{Blocked, project};
@@ -27,6 +28,45 @@ mod mailbox;
 
 type Test = Result<(), Failure>;
 
+#[tokio::test]
+async fn fresh_creation_returns_only_the_exclusive_empty_writer()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut root = Fixture::root();
+    let mut previous = None;
+    for time in [0, u64::MAX] {
+        let mut creation = Creation::begin(Fixture::binding(&root), None, time)?;
+        let mut writer = creation.finish().await?;
+        let header = &writer.view.recording.history.header;
+        assert_eq!(header.created_at_ms, time);
+        assert!(
+            header.name.is_none() && header.workspace.is_none() && header.forked_from.is_none()
+        );
+        let fixture = Fixture {
+            root,
+            session_id: header.session_id,
+        };
+        assert_ne!(previous, Some(fixture.session_id));
+        previous = Some(fixture.session_id);
+        let exact = writer.view.grant.header.clone();
+        assert_eq!(writer.view.grant.guaranteed_commits, 100_000);
+        assert!(writer.view.entries.is_empty());
+        assert!(matches!(
+            fixture.open().await,
+            Err(Failure::Store(Error::Rejected(Code::InUse)))
+        ));
+        let mut reopened = fixture.reopen(&mut writer).await?;
+        assert!(reopened.view.grant.header == exact);
+        let pin = &reopened.view.grant.summary;
+        assert_eq!(pin.session_id, fixture.session_id);
+        assert_eq!((pin.revision.0, pin.head, pin.count), (0, None, 0));
+        assert_eq!(reopened.view.grant.guaranteed_commits, 100_000);
+        assert!(project(&reopened.view.recording.history).is_ok());
+        reopened.release().await?;
+        root = fixture.root;
+    }
+    Ok(())
+}
+
 struct Fixture {
     root: TempDir,
     session_id: SessionId,
@@ -34,6 +74,10 @@ struct Fixture {
 
 impl Fixture {
     fn config(&self) -> Config {
+        Self::binding(&self.root)
+    }
+
+    fn binding(root: &TempDir) -> Config {
         let path = match env::var_os("MOLY_TEST_STORE_BIN") {
             Some(path) => std::path::absolute(path).expect("absolute Store executable"),
             None => env::current_exe()
@@ -54,7 +98,7 @@ impl Fixture {
                 env: Default::default(),
             },
             namespace: "owned_fixture".into(),
-            options: json!({"root":self.root.path().canonicalize().expect("absolute root")}),
+            options: json!({"root":root.path().canonicalize().expect("absolute root")}),
             durability: Durability::ProcessCrash,
         }
     }
@@ -67,14 +111,18 @@ impl Fixture {
         Self::seed_at(entries, None).await
     }
 
+    fn root() -> TempDir {
+        tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private Store root")
+    }
+
     async fn seed_at(entries: &[String], head: Option<EntryId>) -> Result<Self, Error> {
         let empty = grant(0, 0);
         let session_id = empty.summary.session_id;
         let fixture = Self {
-            root: tempfile::Builder::new()
-                .permissions(Permissions::from_mode(0o700))
-                .tempdir()
-                .expect("private Store root"),
+            root: Self::root(),
             session_id,
         };
         assert!(matches!(

@@ -19,6 +19,8 @@ use tokio::{net::TcpListener, time::timeout};
 pub(super) mod child;
 #[path = "../support/provider_gate.rs"]
 mod gate;
+#[path = "handoff.rs"]
+pub(super) mod handoff;
 
 #[path = "interpreter.rs"]
 mod interpreter;

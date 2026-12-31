@@ -1,6 +1,6 @@
 //! Receipt-gated mailbox transitions for synthetic saved turns. No Client
 //! transport, real activation or execution authority.
-use super::{Failure, Proposal, Reconciled, Refusal, Writer};
+use super::{Failure, Proposal, Reconciled, Refusal, Writer, probe, worker};
 use crate::core::{Connection, messages};
 use moly_protocol::{
     ConnectionId, MessageId, MessageState, ModelCallId, ResolvedConfig, RunId,
@@ -14,7 +14,7 @@ use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU64,
     sync::Arc,
-    task::{Context, Waker},
+    task::Waker,
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -194,15 +194,6 @@ impl std::fmt::Debug for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Debug::fmt(&self.reason, f)
     }
-}
-
-// Poll exactly once, both to arm the reader and to check for observed
-// loss on receipt consumption. The join can spend the last cooperative
-// tick: even a select! with a ready branch could yield and lose the writer.
-// Pending is not proof of health. Keep monitoring while work is active.
-fn probe(writer: &mut Writer, waker: &Waker) {
-    let loss = std::pin::pin!(tokio::task::unconstrained(writer.wait_for_loss()));
-    let _ = loss.poll(&mut Context::from_waker(waker));
 }
 
 impl Mailbox {
@@ -453,13 +444,7 @@ impl Mailbox {
             Lane::Stopped(Some(writer)) if matches!(step, Step::Resolve) => writer,
             _ => unreachable!("mailbox serializes writes"),
         };
-        // Conformance: one isolated worker, including synchronous tree
-        // validation. A live host must budget workers and pipe capacity.
-        let runtime = tokio::runtime::Handle::current();
-        self.lane = Lane::Pending(
-            step,
-            tokio::task::spawn_blocking(move || runtime.block_on(job(writer))),
-        );
+        self.lane = Lane::Pending(step, worker(move || job(writer)));
     }
 
     fn entry(
