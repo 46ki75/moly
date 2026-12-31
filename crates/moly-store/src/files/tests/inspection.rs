@@ -1,4 +1,5 @@
 use super::*;
+use catalog::Catalog;
 use journal::Inspection::{Intact, LaterWritesMayBeLost};
 use moly_protocol::history::EntryId;
 use serde_json::json;
@@ -22,7 +23,7 @@ fn inspection_requires_an_existing_private_namespace_and_transaction() -> Result
     let path = folder.path();
     let dir = path.join("a");
     let id = SessionId::new();
-    let inspect = || inspect_existing(path, "a", id, HistoryVersion::V1);
+    let inspect = || Catalog::open(path, "a", HistoryVersion::V1)?.inspect(id);
     assert!(matches!(inspect(), Err(Code::NotFound)));
     assert!(!dir.exists());
     let mut writer = Files::bind(path, "a", HistoryVersion::V1)?;
@@ -120,6 +121,17 @@ fn partial_result_leaves_the_exact_dispatch_visible_but_never_writable() -> Resu
             entries: vec![record],
         })?;
     }
+    let intact = catalog::Status::Intact {
+        revision: Revision(5),
+        head,
+    };
+    let catalog = Catalog::open(path, "a", h)?;
+    assert!(
+        catalog
+            .page(catalog::Scope::All, None, 64)?
+            .rows
+            .contains(&(id, intact))
+    );
     drop(writer);
     // Seed the fixture after writer exit. Even a missing final LF invalidates
     // the whole last commit, not just its terminator.
@@ -131,7 +143,21 @@ fn partial_result_leaves_the_exact_dispatch_visible_but_never_writable() -> Resu
     disk::write(&journal, data).expect("cut");
     let before = fingerprint(&journal);
     let lock = fingerprint(&sidecar);
-    let LaterWritesMayBeLost(view) = inspect_existing(path, "a", id, h)? else {
+    let page = catalog.page(catalog::Scope::All, None, 64)?;
+    let warning = catalog::Status::LaterWritesMayBeLost {
+        verified_bytes: end,
+        revision: Revision(4),
+        head: Some(entry(4)),
+    };
+    assert!(page.rows.contains(&(id, warning)));
+    assert!(page.rows.contains(&(
+        healthy,
+        catalog::Status::Intact {
+            revision: Revision(0),
+            head: None
+        }
+    )));
+    let LaterWritesMayBeLost(view) = catalog.inspect(id)? else {
         panic!("missing loss warning");
     };
     assert_eq!(view.verified_bytes, end);
@@ -139,7 +165,7 @@ fn partial_result_leaves_the_exact_dispatch_visible_but_never_writable() -> Resu
     assert!(view.entries == records[..4]);
     assert!(matches!(&original, Command::Create { header, .. } if *header == view.header));
     assert!(matches!(
-        inspect_existing(path, "a", id, HistoryVersion::V1),
+        Catalog::open(path, "a", HistoryVersion::V1)?.inspect(id),
         Err(Code::Unsupported)
     ));
     for request in [

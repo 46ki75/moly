@@ -377,13 +377,24 @@ backends validate the full proposed snapshot in the negotiated format
 before publication, including v2 run order on unselected branches.
 
 The Linux scanner constructs an appendable journal only after a complete
-scan. For a known ID, a conformance-only path opens an existing namespace
-without creating it. It holds the ordinary transaction lock and reads a
-private journal with a valid sidecar. A bounded unterminated last line
-after a verified creation yields a distinct possible-loss warning with the
-last verified byte offset, revision, head and original records. This view
-has no claim or append state. Ordinary MSSP operations still reject torn
-journals. Neither the CLI nor the running Agent Server starts either mode yet.
+scan. A conformance-only catalog opens an existing namespace without
+creating it. It holds the ordinary transaction lock per page or inspection
+and reads private journals with valid sidecars. A bounded unterminated last
+line after a verified creation yields a distinct possible-loss warning with
+the last verified byte offset, revision and head. Known-ID inspection also
+returns the original verified records. Neither path acquires a claim or
+returns append state.
+
+The catalog shares the ordinary lexical scan (100,000 directory entries,
+one page plus one lookahead ID). It examines up to 64 candidates, stopping
+after the journal sizes charged for validation reach 32 MiB, including
+damaged and filtered journals. One journal can exceed the threshold.
+It isolates invalid data, unsupported formats, unsafe files and missing
+sidecars by ID. Invalid journal names, directory failures and unclassified
+I/O errors fail the page. There is no snapshot across pages. A
+[workspace filter](session-store.md#first-filesystem-candidate) can produce
+empty nonfinal pages. Ordinary MSSP operations still reject torn journals.
+Neither the CLI nor the running Agent Server starts either mode yet.
 
 The internal `moly-store-client` is reserved for the Agent Server. The
 Agent Server links it only for conformance; no product binary uses it.
