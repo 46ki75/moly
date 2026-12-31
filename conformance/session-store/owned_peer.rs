@@ -39,7 +39,7 @@ pub(super) fn configure(server: &Server, workspace: &str) -> Test {
     Ok(())
 }
 
-async fn config(scenario: &str, marker: &Path) -> Test<Config> {
+pub(super) async fn config(scenario: &str, marker: &Path) -> Test<Config> {
     let mut command = child::fixture("owned_peer.py").await?;
     command.args.extend([
         scenario.into(),

@@ -79,6 +79,7 @@ pub(in crate::core) enum Defer {
 // Internal observations, not wire events. Only Ended may publish an
 // answer, promote context or allow another turn. Work is revocable.
 pub(in crate::core) enum Progress {
+    Selected,
     Accepted {
         run: RunId,
         work: Option<CancellationToken>,
@@ -146,6 +147,7 @@ impl Drop for Turn {
 }
 
 enum Step {
+    Select,
     Start,
     Tools(u64),
     Check(u64),
@@ -282,6 +284,52 @@ impl Mailbox {
         Ok(ids)
     }
 
+    // The host supplies an authorized, explicit change, not a browsing
+    // position. Check the revision in this activation before handing the
+    // whole-tree validation and commit to the worker.
+    pub(in crate::core) fn select_head(
+        &mut self,
+        activation: &Activation,
+        connection: &Connection,
+        revision: u64,
+        head: Option<EntryId>,
+    ) -> Result<(), Reject> {
+        self.check_live(activation, connection)?;
+        let Lane::Ready(writer) = &self.lane else {
+            return Err(Reject::Busy);
+        };
+        if self.turn.is_some() || self.pending().next().is_some() {
+            return Err(Reject::Busy);
+        }
+        let base = &writer.view.grant.summary;
+        if base.revision.0 != revision {
+            return Err(Reject::Stale);
+        }
+        if base.head == head {
+            return Err(Reject::Invalid);
+        }
+
+        let handoff = self.handoff.clone();
+        self.launch(Step::Select, move |mut writer| async move {
+            let result = async {
+                let entries = &writer.view.recording.history.entries;
+                if let Some(id) = head
+                    && !entries
+                        .iter()
+                        .any(|e| e.id == id && matches!(e.data, EntryData::End { .. }))
+                {
+                    return Err(Failure::Refused(Refusal::Invalid));
+                }
+                writer.commit(head, Vec::new()).await?;
+                probe(&mut writer, &handoff);
+                Ok(Outcome::Recorded)
+            }
+            .await;
+            (writer, result)
+        });
+        Ok(())
+    }
+
     // Success reserves the input, not acceptance. Even a local rejection
     // consumes its identity so a delayed duplicate cannot start later.
     pub(in crate::core) fn start(
@@ -297,7 +345,7 @@ impl Mailbox {
             Some(Used::Submitted) => return Err(Reject::Reused),
             None => ids.insert(target.id, Used::Submitted),
         };
-        if self.turn.is_some() {
+        if self.turn.is_some() || !matches!(self.lane, Lane::Ready(_)) {
             return Err(Reject::Busy);
         }
         messages::validate(&text).map_err(|_| Reject::Invalid)?;
@@ -490,7 +538,7 @@ impl Mailbox {
     }
 
     fn monitor_handoff(&self, step: &Step) -> bool {
-        matches!(step, Step::Start | Step::Tools(_))
+        matches!(step, Step::Start | Step::Tools(_) | Step::Select)
             || matches!(step, Step::End(Disposition::Completed, _))
                 && self.pending().next().is_some()
     }
@@ -531,8 +579,8 @@ impl Mailbox {
         let Ok((mut writer, result)) = result else {
             return Err(self.stop(Failure::WorkerLost));
         };
-        // A confirmed input cannot be erased, but an already-observable
-        // channel loss while its receipt was queued must not start work.
+        // A confirmed change cannot be erased, but observe loss while its
+        // receipt was queued before handing off work or an idle writer.
         if matches!(&self.lane, Lane::Pending(step, _) if self.monitor_handoff(step))
             && result.is_ok()
         {
@@ -565,6 +613,20 @@ impl Mailbox {
     ) -> Result<Progress, Failure> {
         if matches!(step, Step::Resolve) {
             return self.settle(result);
+        }
+        if matches!(step, Step::Select) {
+            // A local refusal leaves the old selection and activation intact.
+            // A confirmed change retires the activation: never redirect a
+            // delayed submission to the new branch, even after an ABA move.
+            return match result {
+                Ok(Outcome::Recorded) => {
+                    self.stop(Failure::Fenced);
+                    Ok(Progress::Selected)
+                }
+                Err(error @ Failure::Refused(_)) => Err(error),
+                Err(error) => Err(self.stop(error)),
+                _ => Err(self.stop(Failure::Inconsistent)),
+            };
         }
         // StoreClient can rule out dispatch even though the channel is
         // lost. This settles either kind of reserved input as held.
