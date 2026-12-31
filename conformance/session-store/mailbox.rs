@@ -23,6 +23,8 @@ const LIMIT: Duration = Duration::from_secs(15);
 
 #[path = "queued_start.rs"]
 mod queued_start;
+#[path = "tool_gates.rs"]
+mod tool_gates;
 
 async fn open(scenario: &str, argument: String) -> Test<Mailbox> {
     let session = SessionId::new();

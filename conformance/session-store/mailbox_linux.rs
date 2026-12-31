@@ -17,8 +17,10 @@ use std::num::NonZeroU64;
 
 #[path = "queued_start_linux.rs"]
 mod queued_start;
+#[path = "tool_replies.rs"]
+mod tool_replies;
 
-type Test = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type Test<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn target<'a>(activation: &'a Activation, connection: &'a Connection, n: usize) -> Submission<'a> {
     Submission {

@@ -1,9 +1,9 @@
-//! Receipt-gated mailbox transitions for a single model step. No Client
+//! Receipt-gated mailbox transitions for synthetic saved turns. No Client
 //! transport, real activation, in-run steering or execution authority.
 use super::{Failure, Proposal, Reconciled, Refusal, Writer};
 use crate::core::{Connection, messages};
 use moly_protocol::{
-    ConnectionId, MessageId, MessageState, ResolvedConfig, RunId,
+    ConnectionId, MessageId, MessageState, ModelCallId, ResolvedConfig, RunId,
     history::{
         Attribution, EntryId, ProviderData,
         v2::{Disposition, EntryData, HistoryEntry, HistoryRecord},
@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 mod delivery;
+pub(in crate::core) mod tools;
 
 #[path = "../../../../../../conformance/session-store/mailbox.rs"]
 pub(super) mod tests;
@@ -81,6 +82,14 @@ pub(in crate::core) enum Progress {
         outcome: Reconciled,
         delivery: Option<(MessageId, MessageState)>,
     },
+    Proposed,
+    Admitted,
+    Dispatched(tools::Dispatch),
+    SavingResult,
+    ToolRecorded,
+    // Like Closing, but distinguish an exhausted recording budget.
+    RecordingLimited(Refusal),
+    Continue(ModelCallId),
     Frozen,
     Closing,
     InvalidAnswer,
@@ -103,6 +112,7 @@ struct Turn {
     start: EntryId,
     work: CancellationToken,
     cancelled: Option<u64>,
+    tools: Option<Box<tools::Run>>,
 }
 
 impl Drop for Turn {
@@ -113,6 +123,7 @@ impl Drop for Turn {
 
 enum Step {
     Start,
+    Tools(u64),
     Check(u64),
     Answer(u64),
     End(Disposition, u64),
@@ -121,6 +132,7 @@ enum Step {
 
 enum Outcome {
     Recorded,
+    Tool(Box<tools::Finished>),
     Checked(Proposal),
     Resolved(Reconciled),
 }
@@ -273,6 +285,7 @@ impl Mailbox {
             start,
             work: CancellationToken::new(),
             cancelled: None,
+            tools: None,
         });
         self.record(Step::Start, start, EntryData::Start { text }, time);
     }
@@ -333,7 +346,11 @@ impl Mailbox {
         if self.fenced() {
             return Err(Reject::Fenced);
         }
-        if !matches!(self.lane, Lane::Ready(_)) || !self.turn.as_ref().is_some_and(|t| t.run == run)
+        if !matches!(self.lane, Lane::Ready(_))
+            || !self
+                .turn
+                .as_ref()
+                .is_some_and(|t| t.run == run && t.tools.is_none())
         {
             return Err(Reject::Stale);
         }
@@ -369,27 +386,36 @@ impl Mailbox {
         );
     }
 
+    fn entry(
+        writer: &mut Writer,
+        id: EntryId,
+        data: EntryData,
+        time: u64,
+    ) -> Result<Proposal, Failure> {
+        let base = &writer.view.grant.summary;
+        let sequence = base
+            .revision
+            .0
+            .checked_add(1)
+            .ok_or(Failure::Refused(Refusal::Capacity))?;
+        let entry = HistoryRecord::Entry(HistoryEntry {
+            id,
+            parent_id: base.head,
+            sequence,
+            timestamp_ms: time,
+            data,
+        });
+        let raw = serde_json::to_string(&entry).map_err(|_| Failure::Inconsistent)?;
+        writer.proposal(Some(id), vec![raw])
+    }
+
     fn record(&mut self, step: Step, id: EntryId, data: EntryData, time: u64) {
         let preview = matches!(step, Step::Check(_));
         let start = matches!(step, Step::Start);
         let handoff = self.monitor_handoff(&step).then(|| self.handoff.clone());
         self.launch(step, move |mut writer| async move {
             let result = async {
-                let base = &writer.view.grant.summary;
-                let sequence = base
-                    .revision
-                    .0
-                    .checked_add(1)
-                    .ok_or(Failure::Refused(Refusal::Capacity))?;
-                let entry = HistoryRecord::Entry(HistoryEntry {
-                    id,
-                    parent_id: base.head,
-                    sequence,
-                    timestamp_ms: time,
-                    data,
-                });
-                let raw = serde_json::to_string(&entry).map_err(|_| Failure::Inconsistent)?;
-                let command = writer.proposal(Some(id), vec![raw])?;
+                let command = Self::entry(&mut writer, id, data, time)?;
                 if preview {
                     return Ok(Outcome::Checked(command));
                 }
@@ -414,7 +440,7 @@ impl Mailbox {
     }
 
     fn monitor_handoff(&self, step: &Step) -> bool {
-        matches!(step, Step::Start)
+        matches!(step, Step::Start | Step::Tools(_))
             || matches!(step, Step::End(Disposition::Completed, _))
                 && self.pending().next().is_some()
     }
@@ -475,6 +501,9 @@ impl Mailbox {
     ) -> Result<Progress, Failure> {
         if matches!(step, Step::Resolve) {
             return self.settle(result);
+        }
+        if let Step::Tools(time) = step {
+            return self.advance_tool(time, result);
         }
         let turn = self.turn.as_ref().expect("pending run");
         let run = turn.run;
@@ -539,12 +568,13 @@ impl Mailbox {
             }
             (Step::End(disposition, time), Ok(Outcome::Recorded)) => {
                 self.turn = None;
+                let Lane::Ready(writer) = &self.lane else {
+                    unreachable!()
+                };
+                let entries = &writer.view.recording.history.entries;
+                let previous = entries.iter().rev().nth(1).map(|entry| &entry.data);
                 let answer = if disposition == Disposition::Completed {
-                    let Lane::Ready(writer) = &self.lane else {
-                        unreachable!()
-                    };
-                    let entries = &writer.view.recording.history.entries;
-                    match entries.iter().rev().nth(1).map(|entry| &entry.data) {
+                    match previous {
                         Some(EntryData::Assistant {
                             text: Some(text), ..
                         }) => Some(text.clone()),
@@ -553,7 +583,10 @@ impl Mailbox {
                 } else {
                     None
                 };
-                if matches!(&self.lane, Lane::Ready(w) if w.is_fenced()) {
+                // An unanswered dispatch can only be followed by the failed
+                // or cancelled end here. Never admit a new turn past it.
+                let unanswered = matches!(previous, Some(EntryData::Dispatch { .. }));
+                if unanswered || writer.is_fenced() {
                     self.stop(Failure::Fenced);
                 } else if disposition != Disposition::Completed {
                     self.queue.hold_all();

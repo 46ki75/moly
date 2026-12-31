@@ -139,7 +139,7 @@ Store honesty, detect silent remote lease loss or validate user consent.
 
 A [private mailbox](../crates/moly-server/src/core/recording/owned/mailbox.rs)
 exercises the [saved cancellation rules](session-store.md#cancellation-races)
-for successive starts with one synthetic final model response per turn.
+for successive starts with synthetic model responses.
 It requires an owned, settled tree at a boundary. Its activation is an
 in-process identity, not a public address. It retains up to 1,024 nonzero
 submission IDs per live connection and activation, including early
@@ -180,8 +180,25 @@ case but keep the writer fenced. Even a recovered delivery cannot signal
 work or revive the mailbox. Pending or held input blocks ordinary
 writer extraction and remains volatile.
 
-This is test-only, not the live v3 session actor. It neither starts work
-nor handles tool steps, in-run steering or Client notifications.
+The [tool-turn proof](../crates/moly-server/src/core/recording/owned/mailbox/tools.rs)
+uses the first confirmed direct input in a fresh conversation. A trusted
+fixture supplies the registry and configuration, not stored history. Each
+model step gets a fresh ID. Confirm the assistant proposal, check the whole
+batch and its recording budget, then confirm admission and each individual
+dispatch intent. Only then expose a one-use synthetic assignment after
+checking the route and observed Store loss. There is no live reassignment.
+
+A route return and mailbox intake are separate from worker validation.
+A cancellation after intake revokes work, not the obligation to validate
+and record a valid reply. A confirmed result gates the next intent or,
+after the full batch, the next model step with fresh history and request
+capacity checks. Report a recording capacity refusal separately from
+generic closure; neither is terminal confirmation. An unanswered
+dispatch fences further turns even after a failed or cancelled end.
+This proof rejects steering on tool turns.
+
+This is test-only, not the live v3 session actor. It neither starts
+Providers or Executors nor handles in-run steering or Client notifications.
 The host must retain the mailbox through settlement. Synchronous validation
 and Store I/O use a blocking worker per outstanding step in these tests;
 a runtime host must budget workers **and** pipe capacity, handle shutdown
