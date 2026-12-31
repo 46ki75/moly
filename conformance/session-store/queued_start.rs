@@ -57,6 +57,8 @@ fn unresolved(m: &mut Mailbox, id: MessageId) {
 }
 
 pub(super) async fn stopped(m: &mut Mailbox) {
+    // Polling a retired writer can itself stop a mistakenly ready mailbox.
+    assert!(matches!(m.lane, Lane::Stopped(_)));
     // A mistakenly revived mailbox could wait for idle loss forever.
     tokio::select! {
         biased;
@@ -67,19 +69,7 @@ pub(super) async fn stopped(m: &mut Mailbox) {
 
 #[tokio::test]
 async fn a_closed_channel_before_dispatch_holds_instead_of_stranding_the_reservation() -> Test {
-    let (mut m, listener) = gated("before_queued").await?;
-    let Lane::Ready(w) = &mut m.lane else {
-        return Err("expected writer".into());
-    };
-    let session_id = w.view.grant.summary.session_id;
-    // Simulate the slot after selection but before dispatch. Retire the
-    // actual StoreClient without consuming the writer's channel option.
-    drop(timeout(LIMIT, child::ready(&listener)).await??);
-    let client = w.client.as_mut().ok_or("no StoreClient")?;
-    assert_eq!(
-        timeout(LIMIT, client.wait_for_loss()).await?,
-        Error::Unavailable
-    );
+    let (mut m, session_id) = closed_channel().await?;
     let previous = RunId::new();
     let request = MessageSend {
         session_id,

@@ -31,6 +31,7 @@ async fn selection_keeps_the_only_writer_until_receipt_even_after_disconnect() -
     m.disconnect(&origin);
     assert_eq!(m.select_head(&a, &other, 2, None), Err(Reject::Busy));
     assert_eq!(m.start(delayed, "x".into(), 0), Err(Reject::Busy));
+    assert_eq!(m.close_idle(&a, &other, 2), Err(Reject::Busy));
     assert_eq!(m.reconcile(None), Err(Reject::Fenced));
     still_waiting(&mut m).await;
     drop(gate);
@@ -39,6 +40,8 @@ async fn selection_keeps_the_only_writer_until_receipt_even_after_disconnect() -
     assert_eq!(m.select_head(&a, &other, 2, None), Err(Reject::Busy));
     assert!(matches!(next(&mut m).await?, Progress::Selected));
     queued_start::stopped(&mut m).await;
+    timeout(LIMIT, a.retired()).await?;
+    assert_eq!(m.close_idle(&a, &other, 3), Err(Reject::Fenced));
     assert_eq!(
         m.select_head(&a, &other, 3, Some(id(2))),
         Err(Reject::Fenced)
@@ -114,6 +117,8 @@ async fn selection_loss_requires_settlement_not_a_guess_from_the_new_head() -> T
             Failure::Store(Error::Uncertain)
         ));
         assert_eq!(m.select_head(&a, &c, 2, None), Err(Reject::Fenced));
+        timeout(LIMIT, a.retired()).await?;
+        assert_eq!(m.close_idle(&a, &c, 2), Err(Reject::Fenced));
         if scenario == "other_owner" {
             // The first reacquisition proves nonpublication but loses its read.
             m.reconcile(None)?;
@@ -124,6 +129,7 @@ async fn selection_loss_requires_settlement_not_a_guess_from_the_new_head() -> T
         }
         m.reconcile(None)?;
         assert!(matches!(m.take_writer(), Err(Reject::Busy)));
+        assert_eq!(m.close_idle(&a, &c, 2), Err(Reject::Fenced));
         assert_eq!(m.select_head(&a, &c, 2, None), Err(Reject::Fenced));
         let Progress::Settled {
             outcome,

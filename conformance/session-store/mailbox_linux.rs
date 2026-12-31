@@ -16,6 +16,8 @@ use moly_protocol::{
 };
 use std::num::NonZeroU64;
 
+#[path = "idle_close_linux.rs"]
+mod idle_close;
 #[path = "queued_start_linux.rs"]
 mod queued_start;
 #[path = "selection_linux.rs"]

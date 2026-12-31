@@ -23,6 +23,8 @@ const LIMIT: Duration = Duration::from_secs(15);
 
 #[path = "accepted.rs"]
 mod accepted;
+#[path = "idle_close.rs"]
+mod idle_close;
 #[path = "queued_start.rs"]
 mod queued_start;
 #[path = "selection.rs"]
@@ -62,12 +64,29 @@ async fn gated(scenario: &str) -> Test<(Mailbox, TcpListener)> {
     Ok((mailbox, listener))
 }
 
+async fn closed_channel() -> Test<(Mailbox, SessionId)> {
+    let (mut m, listener) = gated("before_queued").await?;
+    let Lane::Ready(w) = &mut m.lane else {
+        return Err("expected writer".into());
+    };
+    let session_id = w.view.grant.summary.session_id;
+    // Retire the actual StoreClient before dispatch without consuming
+    // the writer's channel option.
+    drop(timeout(LIMIT, child::ready(&listener)).await??);
+    let client = w.client.as_mut().ok_or("no StoreClient")?;
+    assert_eq!(
+        timeout(LIMIT, client.wait_for_loss()).await?,
+        Error::Unavailable
+    );
+    Ok((m, session_id))
+}
+
 async fn next(mailbox: &mut Mailbox) -> Test<Progress> {
     Ok(timeout(LIMIT, mailbox.next()).await??)
 }
 
 // Poll again after dropping the owner's first wait. No timer races the receipt:
-// the peer has checked the whole commit and cannot reply until we drop the gate.
+// the peer has checked the whole request and cannot reply until we drop the gate.
 async fn still_waiting(mailbox: &mut Mailbox) {
     assert!(matches!(mailbox.take_writer(), Err(Reject::Busy)));
     tokio::select! {

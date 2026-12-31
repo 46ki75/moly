@@ -37,7 +37,7 @@ impl Mailbox {
     // writes must also be reconcilable without discarding held text.
     pub(in crate::core) fn reconcile(&mut self, credential: Option<String>) -> Result<(), Reject> {
         if !matches!(&self.lane, Lane::Stopped(Some(w))
-            if w.is_fenced() && (self.reserved().is_none() || w.pending.is_some()))
+            if !w.retired && w.is_fenced() && (self.reserved().is_none() || w.pending.is_some()))
         {
             return Err(Reject::Fenced);
         }
