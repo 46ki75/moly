@@ -138,7 +138,13 @@ identity exhaustion, activation changes, scheduling and restored context.
 receipts, explicit reconciliation and observed ownership loss. The
 [Linux queue cases](session-store/queued_start_linux.rs) check priority,
 expiry, held limits and projected input order after reopening.
-Model completions and submission IDs are synthetic, not live IPC.
+[Tool receipt gates](session-store/tool_gates.rs) use a [scripted
+Store](session-store/tool_gates.py) for held dispatch, result and end
+receipts, observed channel loss and exact reconciliation. [Linux tool
+cases](session-store/tool_replies.rs) reopen real journals after cancellation,
+Executor disconnect, stale or invalid replies and successive batches.
+Submission IDs, model completions and route returns are synthetic. No
+Provider, Executor or tool callback runs in these mailbox tests.
 
 ## Session Store experiment
 

@@ -50,6 +50,57 @@ async fn complete(m: &mut Mailbox, run: RunId, time: u64) -> Test {
 }
 
 #[tokio::test]
+async fn tool_turn_scope_rejects_pending_steering_queued_delivery_and_later_direct_turns() -> Test {
+    use crate::core::Registry;
+    let f = Fixture::seed(&[]).await?;
+    let mut m = Mailbox::new(f.open().await?)?;
+    let (c, _rx) = Connection::new();
+    let a = m.activation();
+    let first = start(&mut m, target(&a, &c, 1), 1).await?;
+    let mut cfg = config()?.config.ok_or("missing config")?;
+    cfg.provider.command.executable = std::env::current_exe()?
+        .join("missing")
+        .to_str()
+        .ok_or("path")?
+        .into();
+    let id = m.enqueue(input(&f, Steer, "queued", None), config()?)?;
+    assert_eq!(
+        m.enable_tools(first, Registry::default(), cfg.clone()),
+        Err(Reject::Busy)
+    );
+    complete(&mut m, first, 2).await?;
+    let Progress::Delivered {
+        run,
+        message_id,
+        work: Some(work),
+        ..
+    } = m.next().await?
+    else {
+        return Err("delivery".into());
+    };
+    assert_eq!(message_id, id);
+    assert_eq!(
+        m.enable_tools(run, Registry::default(), cfg.clone()),
+        Err(Reject::Stale)
+    );
+    assert!(!work.is_cancelled());
+    complete(&mut m, run, 3).await?;
+    let last = start(&mut m, target(&a, &c, 2), 4).await?;
+    assert_eq!(
+        m.enable_tools(last, Registry::default(), cfg),
+        Err(Reject::Invalid)
+    );
+    complete(&mut m, last, 5).await?;
+    let mut w = m.take_writer()?;
+    let mut fresh = f.reopen(&mut w).await?;
+    let view = project(&fresh.view.recording.history).expect("settled");
+    assert_eq!(view.messages.len(), 6);
+    assert!(matches!(&view.messages[2], ModelMessage::User { text } if text == "queued"));
+    fresh.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn priority_fifo_preserves_send_time_config_and_reopens_in_delivery_order() -> Test {
     let f = Fixture::seed(&[]).await?;
     let mut m = Mailbox::new(f.open().await?)?;

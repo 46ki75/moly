@@ -17,6 +17,12 @@ impl Mailbox {
         if writer.view.grant.summary.session_id != request.session_id {
             return Err(error("unknown_session", "session does not match"));
         }
+        if turn.tools.is_some() && request.mode == moly_protocol::MessageMode::Steer {
+            return Err(error(
+                "unsupported",
+                "saved in-run steering not implemented",
+            ));
+        }
         self.queue.enqueue(turn.run, request, snapshot)
     }
 

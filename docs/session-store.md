@@ -311,6 +311,20 @@ completion, not arrival of the model reply or a Store receipt. Cancellation
 may be too late before the answer is visible. Save the answer then the
 completed end; publish the answer only after confirming the end.
 
+For a tool reply, distinguish two earlier decisions:
+
+1. **Return by the authorized route.** A later Executor disconnect prevents
+   further use of the route but does not erase the returned report, even if
+   the mailbox has not seen it yet. A reply waiting on a transport is not a
+   return. If disconnect wins at the route, there is no report.
+2. **Mailbox intake for the outstanding assignment.** If cancellation wins
+   first, do not wait for or accept a later reply. If intake wins, stop new
+   work on cancellation but finish validation. Check the exact assignment,
+   lease and generation, correlation, compact output bound and history.
+   Confirm a valid result **before** closing as cancelled. Keep it as raw
+   evidence only. A failed check never supplies a result; unanswered intent
+   still blocks continuation after a failed or cancelled end.
+
 Choose exactly one terminal disposition in the mailbox **before** submitting
 the terminal write. If run cancellation wins, stop new dispatch immediately
 and settle earlier writes before recording cancellation. If a terminal
