@@ -3,7 +3,7 @@ use super::{Invocation, Plan, Preference, Refusal};
 use crate::parse_args;
 use std::ffi::OsString;
 
-fn invocation(args: &[&str], opt_out: bool) -> Invocation {
+pub(super) fn invocation(args: &[&str], opt_out: bool) -> Invocation {
     let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
     let mode = parse_args(&args).expect("valid mode").expect("not help");
     Invocation::new(&mode, opt_out)

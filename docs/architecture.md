@@ -895,9 +895,22 @@ locations. Other platforms require a configured Store or explicit opt-out.
 
 The planner uses injected settings. A candidate path establishes neither
 filesystem safety nor Server approval. The CLI does not inspect or provision
-storage. The tests do not implement profile precedence, a pre-save notice,
-negotiation or REPL integration. Neither automatic saving nor
-`--no-session` is enabled.
+storage.
+
+The [notice tests](../conformance/session-store/cli_notice.rs) model
+[pre-save disclosure](session-store.md#linux-destination-and-workspace-at-creation)
+with one notice state per invocation. Direct and volatile plans skip
+display lookups. The fixture assumes exact workspace groups and directories,
+the bundled root as the effective local destination or a trusted host
+description of a configured Store. The description must identify the
+destination without exposing bindings or credentials.
+
+Quote and escape display values, including control characters. Remember the
+last destination and storage format only after local flush. Always report a
+workspace mismatch, even if the main notice need not repeat. Missing facts
+or output failure block the simulated step. Flush proves neither receipt
+nor consent. There is no profile resolution, negotiation, terminal or REPL
+integration for saving. Neither automatic saving nor `--no-session` is enabled.
 
 ## Deliberate limits and pressure points
 
