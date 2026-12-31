@@ -407,12 +407,10 @@ async fn a_pending_next_is_charged_and_interrupted_at_the_original_expiry() -> T
         Err(Refusal::Invalid)
     );
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(71)).await;
-    tokio::select! {
-        biased;
-        result = &mut job => assert_eq!(result, Err(Refusal::Worker(Fault::Timeout))),
-        () = std::future::ready(()) => return Err("extended the original transfer deadline".into()),
-    }
+    let result = tokio::time::timeout(Duration::from_secs(71), &mut job)
+        .await
+        .map_err(|_| "extended the original transfer deadline")?;
+    assert_eq!(result, Err(Refusal::Worker(Fault::Timeout)));
     tokio::time::resume();
     gate::child_stopped(&mut socket).await?;
     assert_eq!(server.listings.available_permits(), 16);
@@ -590,6 +588,9 @@ async fn expiry_and_disconnect_release_idle_positions_without_more_requests() ->
             .await,
         Err(Refusal::Closed)
     );
+    // A real worker may still hold its tracker token just after sending
+    // the result. Do not auto-advance the drain timer past its teardown.
+    tokio::time::resume();
     server.shutdown().await?;
     tokio::time::timeout(Duration::from_secs(1), running).await?;
     Ok(())

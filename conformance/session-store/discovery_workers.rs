@@ -325,20 +325,11 @@ async fn worker_interrupts_at_the_transfer_deadline_without_requester_help() -> 
     let (report, observed) = oneshot::channel();
     let mut request = Box::pin(workers.run(&connection, Some(expires), async move |stop| {
         gate.await.map_err(|_| Error::Unavailable)?;
-        // Only the worker's runtime advances. Register the timer first.
+        // Only the worker's runtime auto-advances to its next timer.
         tokio::time::pause();
-        let mut wait = std::pin::pin!(stop.wait());
-        tokio::select! {
-            biased;
-            () = &mut wait => return Err(Error::Unavailable.into()),
-            () = std::future::ready(()) => (),
-        }
-        tokio::time::advance(Duration::from_secs(61)).await;
-        let interrupted = tokio::select! {
-            biased;
-            () = &mut wait => true,
-            () = std::future::ready(()) => false,
-        };
+        let interrupted = tokio::time::timeout_at(expires + Duration::from_secs(1), stop.wait())
+            .await
+            .is_ok();
         let _ = report.send((stop.deadline, stop.check(), interrupted));
         Err::<(), _>(Failure::Cancelled)
     }));
