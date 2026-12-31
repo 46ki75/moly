@@ -155,9 +155,13 @@ handshakes and pages. It is not a v2 Store implementation.
 The separate [discovery host tests](session-store/discovery_client.rs)
 use a [scripted read-only peer](session-store/discovery_peer.py) to check
 negotiation, scoped results, whole-tree validation, warnings, channel
-isolation and cancellation. In-memory transport tests check disclosure
-ordering and deadlines using a paused clock. Neither an Agent Server nor a
-persistent backend is involved in these process host tests.
+isolation and cancellation. Separate cases drop the operation or signal
+interruption and await settlement at negotiation, binding, listing,
+inspection and pinned reads. Unit tests gate cleanup and inject failures
+to check result precedence; socket closure alone does not prove reaping.
+In-memory transport tests check disclosure ordering and deadlines using
+a paused clock. Neither an Agent Server nor a persistent backend is
+involved in these process host tests.
 
 The Agent Server test binary exercises the internal writer and Linux
 [read-only discovery host](session-store/owned_linux.rs) with real

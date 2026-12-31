@@ -5,7 +5,9 @@
 //! The Agent Server must authorize each operation and bound concurrent work,
 //! including cleanup and [blocking pipe workers](crate). Poll on a dedicated
 //! worker, not a mailbox: encoding, decoding and whole-tree checks are synchronous.
-//! Dropping a pending operation requests termination, not confirmed reaping.
+//! To interrupt, signal [Config::list_until] or [Config::inspect_until] and
+//! keep polling until settlement. Dropping a pending operation instead
+//! requests termination, not confirmed reaping.
 use crate::{
     Error, OPERATION,
     process::{Channel, Process},
@@ -20,7 +22,7 @@ use moly_protocol::{
     },
 };
 use serde_json::Value;
-use std::time::Duration;
+use std::{future::pending, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     time::Instant,
@@ -56,6 +58,44 @@ pub struct Page {
 
 pub use moly_protocol::saved::Inspection;
 
+/// Redacted outcome of an interruptible discovery operation. Do not
+/// recycle child capacity on [Failure::LaunchUnconfirmed], [Failure::Cleanup]
+/// or a lost worker.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Failure {
+    /// Stopped before launch or after reaping the direct child.
+    #[error("Session Store discovery cancelled")]
+    Cancelled,
+    /// Refusal or failure with no outstanding direct child.
+    #[error(transparent)]
+    Operation(#[from] Error),
+    /// The process builder failed. Even a missing executable and a failure
+    /// attaching pipes to an already running child can look the same here.
+    #[error("Session Store discovery launch unconfirmed")]
+    LaunchUnconfirmed,
+    /// Cannot confirm direct-child cleanup, regardless of the RPC outcome.
+    #[error("Session Store discovery cleanup unconfirmed")]
+    Cleanup {
+        /// Original failure if an exchange failed before cleanup.
+        operation: Option<Error>,
+        /// Failure from terminating and waiting for the child.
+        cleanup: Error,
+    },
+}
+
+impl Failure {
+    // Existing non-interruptible callers see the original operation error
+    // first, even if the subsequent cleanup also failed.
+    fn original(self) -> Error {
+        match self {
+            Self::Operation(error) => error,
+            Self::LaunchUnconfirmed => Error::Unavailable,
+            Self::Cleanup { operation, cleanup } => operation.unwrap_or(cleanup),
+            Self::Cancelled => Error::Closed,
+        }
+    }
+}
+
 enum Observation {
     Listed(Page),
     Inspected(Inspection),
@@ -70,15 +110,33 @@ impl Config {
         after: Option<SessionId>,
         limit: u32,
     ) -> Result<Page, Error> {
+        self.list_until(scope, after, limit, pending())
+            .await
+            .map_err(Failure::original)
+    }
+
+    /// Like [Self::list], but stop on a signal and still await direct-child
+    /// cleanup. Retain and poll this operation even if its caller disconnects.
+    /// Interruption is cooperative, not a preemptive limit on spawn or CPU work.
+    pub async fn list_until(
+        self,
+        scope: Scope,
+        after: Option<SessionId>,
+        limit: u32,
+        stop: impl Future<Output = ()>,
+    ) -> Result<Page, Failure> {
         let Observation::Listed(page) = self
-            .run(Command::List {
-                scope,
-                after,
-                limit,
-            })
+            .run(
+                Command::List {
+                    scope,
+                    after,
+                    limit,
+                },
+                stop,
+            )
             .await?
         else {
-            return Err(Error::Protocol);
+            return Err(Error::Protocol.into());
         };
         Ok(page)
     }
@@ -87,16 +145,34 @@ impl Config {
     /// Fetch all pinned pages, including an empty history's final page, and
     /// validate the complete tree before exposing any content.
     pub async fn inspect(self, session_id: SessionId) -> Result<Inspection, Error> {
+        self.inspect_until(session_id, pending())
+            .await
+            .map_err(Failure::original)
+    }
+
+    /// Like [Self::inspect], with the [Self::list_until] settlement rules.
+    /// No partial results. Recheck authorization before publishing a result:
+    /// a stop racing synchronous validation cannot interrupt it.
+    pub async fn inspect_until(
+        self,
+        session_id: SessionId,
+        stop: impl Future<Output = ()>,
+    ) -> Result<Inspection, Failure> {
         let history = self.history;
-        let Observation::Inspected(result) = self.run(Command::Inspect { session_id }).await?
+        let Observation::Inspected(result) =
+            self.run(Command::Inspect { session_id }, stop).await?
         else {
-            return Err(Error::Protocol);
+            return Err(Error::Protocol.into());
         };
         result.validate(history).map_err(|_| Error::Protocol)?;
         Ok(result)
     }
 
-    async fn run(self, operation: Command) -> Result<Observation, Error> {
+    async fn run(
+        self,
+        operation: Command,
+        stop: impl Future<Output = ()>,
+    ) -> Result<Observation, Failure> {
         let history = self.history;
         let offer = Request::new_for(
             history,
@@ -119,8 +195,19 @@ impl Config {
         let setup = bind.encode().map_err(|_| Error::InvalidConfig)?;
         let call = Request::new_for(history, 3, operation).map_err(|_| Error::InvalidRequest)?;
         let bytes = call.encode().map_err(|_| Error::InvalidRequest)?;
-        let mut child = Process::spawn(&self.command)?;
-        let result = async {
+        tokio::pin!(stop);
+        let child = tokio::select! {
+            biased;
+            () = &mut stop => return Err(Failure::Cancelled),
+            // Only explicit command validation is known to precede spawn.
+            // Tokio can fail after OS launch but before installing kill-on-drop.
+            child = async { Process::spawn(&self.command) } => match child {
+                Ok(child) => child,
+                Err(Error::InvalidConfig) => return Err(Error::InvalidConfig.into()),
+                Err(_) => return Err(Failure::LaunchUnconfirmed),
+            },
+        };
+        let exchange = async |child: &mut Process| {
             child.bind_discovery(&offer, &bind, setup).await?;
             let reply = child
                 .query(&call, bytes, Instant::now() + OPERATION)
@@ -140,7 +227,7 @@ impl Config {
                     availability,
                     header,
                 } => {
-                    let snapshot = read(&mut child, history, view, header).await?;
+                    let snapshot = read(child, history, view, header).await?;
                     Ok(Observation::Inspected(Inspection {
                         view,
                         availability,
@@ -149,14 +236,38 @@ impl Config {
                 }
                 _ => Err(Error::Protocol),
             }
-        }
-        .await;
-        // Preserve the original refusal/fault, but never return success if
-        // we could not confirm cleanup of the direct child.
-        let stopped = child.stop().await;
-        let observation = result?;
-        stopped?;
-        Ok(observation)
+        };
+        settle(child, exchange, Process::stop, stop).await
+    }
+}
+
+// Keep exchange selection and settlement together. In particular, an
+// interrupted exchange releases its borrow, not ownership of the child.
+async fn settle<C, T>(
+    mut child: C,
+    exchange: impl AsyncFnOnce(&mut C) -> Result<T, Error>,
+    cleanup: impl AsyncFnOnce(C) -> Result<(), Error>,
+    stop: impl Future<Output = ()>,
+) -> Result<T, Failure> {
+    tokio::pin!(stop);
+    let result = tokio::select! {
+        biased;
+        () = &mut stop => None,
+        result = exchange(&mut child) => Some(result),
+    };
+    // Never race cleanup itself against the original stop signal.
+    if let Err(cleanup) = cleanup(child).await {
+        return Err(Failure::Cleanup {
+            operation: result.and_then(Result::err),
+            cleanup,
+        });
+    }
+    // None means the stop future already completed. Never poll it twice.
+    let observation = result.ok_or(Failure::Cancelled)??;
+    tokio::select! {
+        biased;
+        () = stop => Err(Failure::Cancelled),
+        () = std::future::ready(()) => Ok(observation),
     }
 }
 
@@ -221,6 +332,88 @@ mod tests {
     use moly_protocol::store::{Revision, discovery::Integrity};
     use serde_json::json;
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn failed_cleanup_overrides_every_exchange_outcome() {
+        for (exchange, expected) in [
+            (None, None),
+            (Some(Ok(())), None),
+            (Some(Err(Error::Protocol)), Some(Error::Protocol)),
+        ] {
+            let interrupt = exchange.is_none();
+            let failure = settle(
+                (),
+                async |_| exchange.expect("stop takes precedence"),
+                async |_| Err(Error::Timeout),
+                async {
+                    if !interrupt {
+                        pending::<()>().await;
+                    }
+                },
+            )
+            .await;
+            assert_eq!(
+                failure,
+                Err(Failure::Cleanup {
+                    operation: expected,
+                    cleanup: Error::Timeout
+                })
+            );
+        }
+        for (operation, original) in [
+            (None, Error::Unavailable),
+            (Some(Error::Protocol), Error::Protocol),
+        ] {
+            let failure = Failure::Cleanup {
+                operation,
+                cleanup: Error::Unavailable,
+            };
+            assert_eq!(failure.original(), original);
+        }
+    }
+
+    #[tokio::test]
+    async fn interruption_never_shortcuts_cleanup_or_repolls_a_completed_stop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::sync::oneshot;
+
+        for exchange in [None, Some(Ok(())), Some(Err(Error::Protocol))] {
+            let failed = matches!(exchange, Some(Err(_)));
+            let (interrupt, wait) = oneshot::channel();
+            let (release, gate) = oneshot::channel();
+            let mut work = std::pin::pin!(settle(
+                (),
+                async |_| match exchange {
+                    None => pending().await,
+                    Some(result) => result,
+                },
+                async |_| gate.await.map_err(|_| Error::Unavailable),
+                async {
+                    let _ = wait.await;
+                },
+            ));
+            // Interrupt pending I/O, or signal during cleanup of an already
+            // finished exchange. Neither may bypass the cleanup gate.
+            for signal in [None, Some(interrupt)] {
+                if let Some(signal) = signal {
+                    signal.send(()).map_err(|_| "lost stop receiver")?;
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut work => return Err("returned before reaping".into()),
+                    () = std::future::ready(()) => (),
+                }
+            }
+            release.send(()).map_err(|_| "lost cleanup")?;
+            let expected = if failed {
+                Failure::Operation(Error::Protocol)
+            } else {
+                Failure::Cancelled
+            };
+            assert_eq!(work.await, Err(expected));
+        }
+        Ok(())
+    }
 
     fn entry(sequence: u32) -> String {
         json!({"type":"entry","id":SessionId::new(),"parent_id":null,
