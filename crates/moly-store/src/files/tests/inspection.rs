@@ -52,6 +52,12 @@ fn inspection_requires_an_existing_private_namespace_and_transaction() -> Result
         (&sidecar, 0o640, 0o600),
     ] {
         disk::set_permissions(target, disk::Permissions::from_mode(unsafe_mode)).expect("broaden");
+        if target == path || target == dir {
+            assert!(matches!(
+                Files::bind(path, "a", HistoryVersion::V1),
+                Err(Code::Denied)
+            ));
+        }
         assert!(matches!(inspect(), Err(Code::Denied)));
         disk::set_permissions(target, disk::Permissions::from_mode(private)).expect("restore");
     }
