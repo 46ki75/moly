@@ -2,6 +2,8 @@
 use crate::Mode;
 use std::{ffi::OsString, path::PathBuf};
 
+mod notice;
+
 #[path = "../../../conformance/session-store/cli_saving.rs"]
 mod tests;
 

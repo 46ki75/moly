@@ -72,8 +72,10 @@ Run `cargo test --locked -p moly --bin moly saving::`. The
 [policy tests](session-store/cli_saving.rs) use parsed CLI modes with
 a synthetic opt-out and injected host settings. They check repeated
 fresh decisions, direct-mode isolation, required saving, explicit
-selection and the Linux default path. No opt-out flag, environment lookup,
-filesystem check, Store launch or saving is involved.
+selection and the Linux default path. The [notice tests](session-store/cli_notice.rs)
+exercise destination changes, workspace mismatches and output failures
+using memory buffers. They do not read the environment, check the filesystem,
+launch a Store or exercise an opt-out flag, real terminal or save.
 
 ## Session Store protocol
 
