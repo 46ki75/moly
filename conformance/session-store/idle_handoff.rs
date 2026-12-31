@@ -85,7 +85,7 @@ async fn unsuccessful_end_holds_input_and_fences_a_lost_writer() -> Test {
         else {
             return Err("missing start".into());
         };
-        let id = add(&mut m, "queued")?;
+        let id = add(&mut m, &c, "queued")?;
         let loss = observe(&mut m);
         if expected == Disposition::Cancelled {
             assert_eq!(m.cancel_run(run, 20)?, Cancellation::Stopping);

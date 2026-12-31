@@ -257,9 +257,14 @@ mailbox; reconcile explicitly, never resume the old run automatically.
 
 The [queued-start proof](../crates/moly-server/src/core/messages/saved.rs)
 reuses v3 input validation, send-time configuration and the bounded priority
-list. It accepts test sends only during a confirmed running turn, not while
-idle or during a pending write. At a confirmed completed end, expire all
-targeted input and reserve the eligible head in the same mailbox transition.
+list. For a host-authorized send, check the original activation and sender
+connection at mailbox admission. A matching session or run ID cannot
+substitute for the activation. Reject a sender already known to be closed;
+a later disconnect does not retract queued input. Only a confirmed running
+turn accepts test sends, not an idle mailbox or one with a pending write.
+
+At a confirmed completed end, expire all targeted input and reserve the
+eligible head in the same mailbox transition.
 Recheck for observed ownership loss before doing so. A failure or cancellation
 holds pending input instead. The reserved item stays inspectable and charged
 against both limits but cannot be discarded. It has no Client submission ID.

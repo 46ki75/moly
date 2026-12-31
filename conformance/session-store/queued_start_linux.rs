@@ -50,6 +50,71 @@ pub(super) async fn complete(m: &mut Mailbox, run: RunId, time: u64) -> Test {
 }
 
 #[tokio::test]
+async fn queue_admission_never_redirects_delayed_input_after_a_head_change_or_return() -> Test {
+    use super::super::{fork::records, id};
+    let entries = records(26);
+    for back in [false, true] {
+        let f = Fixture::seed_at(&entries, Some(id(15))).await?;
+        let mut m = Mailbox::new(f.open().await?)?;
+        let (origin, _rx) = Connection::new();
+        let (sender, _out) = Connection::new();
+        let old = m.activation();
+        let follow = input(&f, FollowUp, "queued", None);
+        let steer = input(&f, Steer, "late", None);
+        // Keep the same Store claim and connection throughout.
+        m.select_head(&old, &origin, 26, None)?;
+        assert!(matches!(m.next().await?, Progress::Selected));
+        m = Mailbox::new(*m.take_writer()?)?;
+        if back {
+            m.select_head(&m.activation(), &origin, 27, Some(id(15)))?;
+            assert!(matches!(m.next().await?, Progress::Selected));
+            m = Mailbox::new(*m.take_writer()?)?;
+        }
+        let current = m.activation();
+        let run = start(&mut m, target(&current, &origin, 1), 1).await?;
+        let mut snapshot = config()?;
+        snapshot.revision = 50;
+        let queued = m.enqueue(&current, &sender, follow.clone(), snapshot)?;
+        for request in [steer, follow.clone()] {
+            assert!(matches!(
+                m.enqueue(&old, &sender, request, config()?),
+                Err(e) if e.code == "stale_target"
+            ));
+        }
+        sender.close();
+        m.disconnect(&sender);
+        assert!(matches!(
+            m.enqueue(&current, &sender, follow, config()?),
+            Err(e) if e.code == "stale_target"
+        ));
+        assert!(m.pending().map(|p| p.message_id).eq([queued]));
+        complete(&mut m, run, 2).await?;
+        assert_eq!(m.reserved(), Some(queued));
+        let Progress::Delivered {
+            message_id,
+            config_revision: 50,
+            run,
+            work: Some(_),
+            ..
+        } = m.next().await?
+        else {
+            return Err("missing queued start".into());
+        };
+        assert_eq!(message_id, queued);
+        complete(&mut m, run, 3).await?;
+        let mut writer = m.take_writer()?;
+        let mut fresh = f.reopen(&mut writer).await?;
+        assert!(fresh.view.entries.starts_with(&entries));
+        let tail = &fresh.view.recording.history.entries[entries.len()..];
+        assert_eq!(tail.len(), 6);
+        assert!(tail[0].parent_id == back.then(|| id(15)));
+        assert!(matches!(&tail[3].data, EntryData::Start { text } if text == "queued"));
+        fresh.release().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn tool_turn_scope_rejects_pending_steering_queued_delivery_and_later_direct_turns() -> Test {
     use crate::core::Registry;
     let f = Fixture::seed(&[]).await?;
@@ -63,7 +128,7 @@ async fn tool_turn_scope_rejects_pending_steering_queued_delivery_and_later_dire
         .to_str()
         .ok_or("path")?
         .into();
-    let id = m.enqueue(input(&f, Steer, "queued", None), config()?)?;
+    let id = m.enqueue(&a, &c, input(&f, Steer, "queued", None), config()?)?;
     assert_eq!(
         m.enable_tools(first, Registry::default(), cfg.clone()),
         Err(Reject::Busy)
@@ -112,11 +177,11 @@ async fn priority_fifo_preserves_send_time_config_and_reopens_in_delivery_order(
     new.revision += 1;
     new.config.as_mut().ok_or("missing config")?.workspace = "other".into();
 
-    let follow = m.enqueue(input(&f, FollowUp, "f1", None), old.clone())?;
-    let removed = m.enqueue(input(&f, Steer, "discard", None), old.clone())?;
-    let steer = m.enqueue(input(&f, Steer, " β\n", None), old.clone())?;
-    let later_follow = m.enqueue(input(&f, FollowUp, "f2", None), new.clone())?;
-    let later_steer = m.enqueue(input(&f, Steer, "s2", None), new.clone())?;
+    let follow = m.enqueue(&a, &c, input(&f, FollowUp, "f1", None), old.clone())?;
+    let removed = m.enqueue(&a, &c, input(&f, Steer, "discard", None), old.clone())?;
+    let steer = m.enqueue(&a, &c, input(&f, Steer, " β\n", None), old.clone())?;
+    let later_follow = m.enqueue(&a, &c, input(&f, FollowUp, "f2", None), new.clone())?;
+    let later_steer = m.enqueue(&a, &c, input(&f, Steer, "s2", None), new.clone())?;
     m.discard(removed)?;
     assert!(matches!(m.discard(removed), Err(e) if e.code == "not_pending"));
     complete(&mut m, first, 2).await?;
@@ -179,10 +244,10 @@ async fn targets_expire_together_and_direct_cancellation_cannot_stop_the_next_ru
     let key = target(&a, &c, 1);
     let first = start(&mut m, key, 1).await?;
     let targeted = input(&f, Steer, "only first", Some(first));
-    let before = m.enqueue(targeted.clone(), config()?)?;
+    let before = m.enqueue(&a, &c, targeted.clone(), config()?)?;
     let untargeted = input(&f, Steer, "next", None);
-    let next = m.enqueue(untargeted.clone(), config()?)?;
-    let behind = m.enqueue(targeted.clone(), config()?)?;
+    let next = m.enqueue(&a, &c, untargeted.clone(), config()?)?;
+    let behind = m.enqueue(&a, &c, targeted.clone(), config()?)?;
     complete(&mut m, first, 2).await?;
     assert_eq!(m.reserved(), Some(next));
     let expected = [
@@ -211,7 +276,14 @@ async fn targets_expire_together_and_direct_cancellation_cannot_stop_the_next_ru
     };
     assert_eq!(message_id, next);
     assert_ne!(run, first);
-    assert!(matches!(m.enqueue(targeted, config()?), Err(e) if e.code == "stale_run"));
+    let current = input(&f, Steer, "only next", Some(run));
+    assert!(matches!(
+        m.enqueue(&a, &c, current.clone(), config()?),
+        Err(e) if e.code == "stale_target"
+    ));
+    let id = m.enqueue(&a, &other, current, config()?)?;
+    m.discard(id)?;
+    assert!(matches!(m.enqueue(&a, &other, targeted, config()?), Err(e) if e.code == "stale_run"));
     assert_eq!(m.cancel(collision, 4), Err(Reject::TooLate));
     assert_eq!(m.cancel(target(&a, &other, 2), 4)?, Cancellation::Preempted);
     assert!(m.cancel_run(first, 4).is_err());
@@ -240,23 +312,25 @@ async fn invalid_or_unconfigured_sends_never_enter_the_queue() -> Test {
     let (c, _rx) = Connection::new();
     let a = m.activation();
     let valid = input(&f, FollowUp, "x", None);
-    assert!(m.enqueue(valid.clone(), config()?).is_err());
+    assert!(
+        matches!(m.enqueue(&a, &c, valid.clone(), config()?), Err(e) if e.code == "not_active")
+    );
     let run = start(&mut m, target(&a, &c, 1), 1).await?;
     let mut foreign = valid.clone();
     foreign.session_id = SessionId::new();
-    assert!(m.enqueue(foreign, config()?).is_err());
+    assert!(matches!(m.enqueue(&a, &c, foreign, config()?), Err(e) if e.code == "unknown_session"));
     let unset = ConfigSnapshot {
         revision: 0,
         config: None,
     };
-    assert!(matches!(m.enqueue(valid, unset), Err(e) if e.code == "not_configured"));
+    assert!(matches!(m.enqueue(&a, &c, valid, unset), Err(e) if e.code == "not_configured"));
     let over = "β".repeat(32 * 1024) + "x";
     for bad in [
         input(&f, Steer, "", None),
         input(&f, Steer, &over, None),
         input(&f, FollowUp, "x", Some(run)),
     ] {
-        assert!(matches!(m.enqueue(bad, config()?), Err(e) if e.code == "invalid_params"));
+        assert!(matches!(m.enqueue(&a, &c, bad, config()?), Err(e) if e.code == "invalid_params"));
     }
     assert!(m.pending().next().is_none());
     complete(&mut m, run, 2).await?;
@@ -274,7 +348,7 @@ async fn held_inputs_still_count_toward_both_limits_but_never_restart() -> Test 
     let full = "β".repeat(32 * 1024);
     let assert_full = |m: &mut Mailbox| -> Test {
         let extra = input(&f, FollowUp, "x", None);
-        assert!(matches!(m.enqueue(extra, config()?), Err(e) if e.code == "queue_full"));
+        assert!(matches!(m.enqueue(&a, &c, extra, config()?), Err(e) if e.code == "queue_full"));
         Ok(())
     };
     for (n, text, limit) in [(1, "x", 16), (3, full.as_str(), 2)] {
@@ -282,7 +356,7 @@ async fn held_inputs_still_count_toward_both_limits_but_never_restart() -> Test 
         let run = start(&mut m, key, 1).await?;
         let mut ids = Vec::new();
         for _ in 0..limit {
-            ids.push(m.enqueue(input(&f, Steer, text, None), config()?)?);
+            ids.push(m.enqueue(&a, &c, input(&f, Steer, text, None), config()?)?);
         }
         assert_full(&mut m)?;
         let expected = if n == 1 {
@@ -306,7 +380,7 @@ async fn held_inputs_still_count_toward_both_limits_but_never_restart() -> Test 
         let fresh = start(&mut m, target(&a, &c, n + 1), 3).await?;
         assert_full(&mut m)?;
         m.discard(ids.pop().ok_or("missing held input")?)?;
-        let replacement = m.enqueue(input(&f, Steer, text, None), config()?)?;
+        let replacement = m.enqueue(&a, &c, input(&f, Steer, text, None), config()?)?;
         assert_full(&mut m)?;
         m.discard(replacement)?;
         complete(&mut m, fresh, 4).await?;
