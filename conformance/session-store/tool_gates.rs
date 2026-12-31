@@ -8,6 +8,9 @@ use moly_protocol::{
 use std::path::Path;
 use tokio::{io::BufReader, net::TcpStream};
 
+#[path = "steering_gates.rs"]
+mod steering;
+
 fn offline() -> Test<moly_protocol::ResolvedConfig> {
     let mut config = config()?.config.ok_or("config")?;
     config.provider.command.executable = std::env::current_exe()?

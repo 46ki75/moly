@@ -11,6 +11,9 @@ from uuid import UUID
 peer = runpy.run_path(str(Path(__file__).with_name("owned_peer.py")))
 receive, reply, block = peer["receive"], peer["reply"], peer["block"]
 
+# Eight protected commits can cover one optional steer after the batch.
+STEER = {"steer", "steer_loss", "lose_steer", "miss_steer", "preview_loss"}
+
 
 def records(ids, scenario):
     # Recreate the exact compact bytes from synthetic identities, never saved payloads.
@@ -36,6 +39,9 @@ def records(ids, scenario):
         elif n == 5 and scenario != "unanswered":
             time = 30
             data = dict(kind="tool_result", dispatch_id=ids[3], output=None)
+        elif n == 6 and scenario in STEER:
+            time = 30
+            data = dict(kind="steer", text="queued")
         else:
             time = 40
             data = dict(kind="end", run_id=ids[0], disposition="cancelled")
@@ -47,13 +53,16 @@ def records(ids, scenario):
 
 def main():
     session, scenario, _port, *args = sys.argv[1:]
-    marker = Path(args[0]) if scenario in {"lose_result", "miss_result"} else None
+    uncertain = {"lose_result": 5, "miss_result": 5, "lose_steer": 6, "miss_steer": 6}.get(scenario)
+    close_at = {"dispatch_loss": 4, "result_loss": 5, "preview_loss": 5, "steer_loss": 6}.get(scenario)
+    last = {"unanswered": 5, "full": 3}.get(scenario, 7 if scenario in STEER else 6)
+    marker = Path(args[0]) if uncertain else None
     retry = marker is not None and marker.exists()
     ids = []
     if retry:
         operation, *ids = marker.read_text().split()
-        assert len(ids) == 5
-        if scenario == "miss_result":
+        assert len(ids) == uncertain
+        if scenario in {"miss_result", "miss_steer"}:
             ids.pop()
     claim = peer["uid"](101 + int(retry))
     rpc, params = receive("initialize")
@@ -69,11 +78,13 @@ def main():
     view = dict(session_id=session, revision=str(len(ids)), count=len(ids),
                 head=ids[-1] if ids else None)
     capacity = 6 if scenario == "full" else 7
+    if scenario in STEER:
+        capacity = 8
     reply(rpc, header=header, claim=claim, guaranteed_commits=capacity - len(ids),
           summary=dict(availability="in_use", **view))
     reply(peer["read_page"](view, 0), offset=0, entries=records(ids, scenario),
           next_offset=None, **view)
-    if retry and scenario == "miss_result":
+    if retry and len(ids) < uncertain:
         # The old base rules out publication. Reject even an exact resend.
         return peer["release"](session, claim)
 
@@ -86,24 +97,24 @@ def main():
             operations.add(operation)
             ids.append(params["head"])
         n = len(ids)
-        # At revision 5 only the original operation against base 4 can settle it.
+        # A published result or steer requires the original operation under the new claim.
         assert params == dict(session_id=session, claim=claim, operation_id=operation,
                               base_revision=str(n - 1), revision=str(n), head=ids[-1],
                               entries=records(ids, scenario)[-1:])
         if not retry and n >= 4:
-            block()  # Intent, result (if any), and cancelled end, before each receipt.
-            if marker is not None and n == 5:
+            block()  # Intent, result, optional steer and cancelled end, before each receipt.
+            if n == uncertain:
                 assert all(str(UUID(i)) == i for i in [operation, *ids])
                 marker.write_text(" ".join([operation, *ids]))
                 return
         reply(rpc, session_id=session, operation_id=operation,
               revision=str(n), durable_through=str(n))
-        if n == {"dispatch_loss": 4, "result_loss": 5}.get(scenario):
+        if n == close_at:
             block()  # Wait for the completed join, not just the pipe write.
             os.close(1)
             block()  # Remain alive while the mailbox observes loss of stdout.
             return
-        if retry or n == {"unanswered": 5, "full": 3}.get(scenario, 6):
+        if retry or n == last:
             return peer["release"](session, claim)
 
 

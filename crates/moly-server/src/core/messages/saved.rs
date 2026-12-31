@@ -1,4 +1,4 @@
-//! Private queued-start decisions for the saved mailbox. Reuse the v3
+//! Private delivery decisions for the saved mailbox. Reuse the v3
 //! waiting list and its limits, not its immediate acceptance or events.
 use super::*;
 
@@ -38,6 +38,23 @@ impl Deliveries {
         self.queue.discard(id)
     }
 
+    // Only the waiting head is eligible. Held input, follow-ups, and
+    // steers targeted at another run cannot enter this continuation.
+    pub(in crate::core) fn steer(&self, run: RunId) -> Option<&PendingMessage> {
+        let input = &self.queue.waiting.front()?.input;
+        (input.mode == MessageMode::Steer && input.expected_run_id.is_none_or(|id| id == run))
+            .then_some(input)
+    }
+
+    pub(in crate::core) fn reserve_steer(&mut self, run: RunId, id: MessageId) -> bool {
+        debug_assert!(self.reserved.is_none());
+        if self.steer(run).is_none_or(|input| input.message_id != id) {
+            return false;
+        }
+        self.reserved = Some((id, run));
+        true
+    }
+
     // Only a confirmed completion can select a new start. Expire all
     // targeted items, even those behind an eligible head. Held entries
     // keep the target for inspection but not the send-time configuration.
@@ -66,7 +83,7 @@ impl Deliveries {
         }
     }
 
-    pub(in crate::core) fn deliver(&mut self) -> (MessageId, u64, ResolvedConfig) {
+    pub(in crate::core) fn deliver(&mut self) -> (PendingMessage, u64, ResolvedConfig) {
         let (id, _) = self.reserved.take().expect("reserved input");
         let waiting = &mut self.queue.waiting;
         let index = waiting
@@ -74,6 +91,6 @@ impl Deliveries {
             .position(|item| item.input.message_id == id)
             .expect("reservation cannot be discarded");
         let item = waiting.remove(index).expect("reserved item");
-        (id, item.config_revision, item.config)
+        (item.input, item.config_revision, item.config)
     }
 }

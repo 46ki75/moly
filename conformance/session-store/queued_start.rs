@@ -56,7 +56,7 @@ fn unresolved(m: &mut Mailbox, id: MessageId) {
     assert!(matches!(m.take_writer(), Err(Reject::Busy)));
 }
 
-async fn stopped(m: &mut Mailbox) {
+pub(super) async fn stopped(m: &mut Mailbox) {
     // A mistakenly revived mailbox could wait for idle loss forever.
     tokio::select! {
         biased;
@@ -189,7 +189,7 @@ fn an_unresolved_item_stays_charged_and_cannot_be_replaced_by_a_steer() -> Test 
         q.discard(ids[1])?;
         let new = q.enqueue(reserved, steer, config()?)?;
         assert_eq!(q.pending().next().map(|p| p.message_id), Some(new));
-        assert_eq!(q.deliver().0, ids[0]);
+        assert_eq!(q.deliver().0.message_id, ids[0]);
         assert_eq!(q.pending().count(), n - 1);
         assert_eq!(q.pending().next().map(|p| p.message_id), Some(new));
     }
