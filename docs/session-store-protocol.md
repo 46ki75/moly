@@ -531,8 +531,8 @@ throughout. This is a consistent page, not a snapshot across pages.
 - In a filtered scan omit those candidates and set `unverified_scope` true
   iff at least one such gap occurred on the page. This does not assert a
   match. The backend position itself may identify a nonmatch. Never reveal
-  it to Clients; use a bounded opaque continuation scoped to the authorized
-  connection, binding and filter.
+  it to Clients; use a [bounded opaque continuation](protocol.md#saved-catalog-transfer-v1)
+  scoped to the authorized connection, binding and filter.
 - Namespace, enumeration, resource or unclassified I/O failures invalidate
   the **whole page**. Classify at the source: e.g. a known missing sidecar
   can be item-local `unavailable`, while an unexpected read failure cannot.

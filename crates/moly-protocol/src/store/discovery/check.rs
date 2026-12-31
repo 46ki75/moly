@@ -28,16 +28,7 @@ impl Command {
                 scope,
                 after,
                 limit,
-            } => {
-                validation::limit(*limit)
-                    && after.is_none_or(|id| !id.0.is_nil())
-                    && match scope {
-                        Scope::All => true,
-                        Scope::Workspace { workspace } => {
-                            (1..=MAX_WORKSPACE_BYTES).contains(&workspace.len())
-                        }
-                    }
-            }
+            } => scope.valid(*limit) && after.is_none_or(|id| !id.0.is_nil()),
             Self::Inspect { session_id } => !session_id.0.is_nil(),
             Self::Read {
                 view,
@@ -81,19 +72,23 @@ impl Command {
 }
 
 impl Scope {
-    fn page(
-        &self,
-        after: Option<SessionId>,
-        limit: u32,
-        items: &[Item],
-        gap: bool,
-        next: Option<SessionId>,
-    ) -> bool {
+    pub(crate) fn valid(&self, limit: u32) -> bool {
+        validation::limit(limit)
+            && match self {
+                Self::All => true,
+                Self::Workspace { workspace } => {
+                    (1..=MAX_WORKSPACE_BYTES).contains(&workspace.len())
+                }
+            }
+    }
+
+    // The Agent Client can check visible order against a lower bound, but
+    // only the Store host knows the actual last examined identity.
+    pub(crate) fn rows(&self, lower: u128, limit: u32, items: &[Item], gap: bool) -> Option<u128> {
         let all = matches!(self, Self::All);
-        if (all && gap) || items.len() > limit as usize {
-            return false;
+        if (all && gap) || items.len() + usize::from(gap) > limit as usize {
+            return None;
         }
-        let lower = after.map_or(0, |id| id.0.as_u128());
         let mut last = lower;
         for item in items {
             let id = match item {
@@ -107,13 +102,29 @@ impl Scope {
                         | Code::Corrupt
                         | Code::LimitExceeded,
                 } if all => *session_id,
-                _ => return false,
+                _ => return None,
             };
             if id.0.as_u128() <= last {
-                return false;
+                return None;
             }
             last = id.0.as_u128();
         }
+        Some(last)
+    }
+
+    pub(crate) fn page(
+        &self,
+        after: Option<SessionId>,
+        limit: u32,
+        items: &[Item],
+        gap: bool,
+        next: Option<SessionId>,
+    ) -> bool {
+        let all = matches!(self, Self::All);
+        let lower = after.map_or(0, |id| id.0.as_u128());
+        let Some(last) = self.rows(lower, limit, items, gap) else {
+            return false;
+        };
         // An omitted cursor candidate can itself explain a scope gap. If the
         // cursor is a returned row, a gap requires a separate examined ID.
         let mut omitted = gap;

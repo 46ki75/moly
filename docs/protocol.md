@@ -492,6 +492,45 @@ Common error codes: `not_initialized`, `incompatible_version`, `unknown_method`,
 `slow_consumer`, and provider/executor-specific failures. Consumers must tolerate
 new codes and must not parse human-readable messages.
 
+## Saved catalog transfer v1
+
+This [page contract](../conformance/schemas/saved-catalog-v1.json) is for
+opt-in read-only discovery after separate affirmative negotiation. Like
+[inspection](#saved-inspection-transfer-v1), it is **not yet callable**.
+An authorized listing starts with an explicit [scope and limit](session-store-protocol.md#scanning-a-catalog).
+Keep both fixed, along with the connection and Store binding. A workspace
+filter is not authorization; never substitute all-accessible on failure.
+
+Each successful page returns exactly
+`{saved_discovery: 1, position, items, unverified_scope, more}`:
+
+- `position` is `{listing_id, page}`. Generate a fresh opaque canonical
+  nonnil UUID per listing, independent of session IDs. Number pages from
+  zero using unsigned 32-bit integers. Never wrap.
+- Preserve the [Store item and gap semantics](session-store-protocol.md#scanning-a-catalog)
+  and order, including any loss warning and advisory availability.
+  Only all-accessible pages may include problem IDs. Reject an entire
+  failed page; do not report a partial result or imply a complete listing.
+- `more` is true exactly when the Store supplied a private continuation.
+  Never send that cursor: it can identify an omitted session. Even an
+  empty filtered page can have more. This is not a cross-page snapshot.
+
+When `more` is true, send only the exact position with `page` incremented
+by one as the parameters of `saved.discovery.next`. Reject missing or extra
+fields, mismatched IDs, skipped pages and replay. Use the same frame
+and duplicate-key rules as inspection. Limit retained state and lifetime;
+discard continuations on completion, failure, expiry or disconnect.
+
+The Agent Server must check the real cursor before projecting each page.
+A Client can check only **possible** progress. Interpret UUIDs in lexical
+order as unsigned 128-bit integers. Start with lower bound zero. Require
+strictly increasing visible IDs above that bound. The minimum candidates
+examined is the row count plus one for a scope gap, or at least one when
+`more` is true. It must fit the requested limit. Advance the bound by that
+minimum, raising it to the last visible ID if greater. Reject overflow
+or a nonfinal page with no IDs remaining. All-accessible nonfinal pages
+cannot be empty. Never use this inferred bound as a Store cursor.
+
 ## Saved inspection transfer v1
 
 This is a [payload contract](../conformance/schemas/saved-inspection-v1.json)
@@ -538,7 +577,8 @@ as the parameters of `saved.discovery.read`. Never re-open, seek, skip,
 retry or mix inspections. Reject extra or missing payload fields, noncanonical
 identities, malformed integers, zero progress and any mismatched position.
 The Agent JSON decoder already requires the literal string type `request`
-for reads and `response` for replies marked by `result.saved_discovery`.
+for `saved.discovery.read` and `saved.discovery.next`, and `response` for
+replies marked by `result.saved_discovery`.
 Numeric variant indices and duplicate keys anywhere in these frames
 (including escaped spellings) are invalid. Nested opaque data alone does
 not select these framing rules.

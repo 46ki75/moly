@@ -7,13 +7,13 @@ use serde_json::Value;
 use std::fmt;
 
 /// Parse an Agent Server JSON payload before decoding its [`crate::Message`].
-/// Guarded registration, queue commands and saved inspection transfers
+/// Guarded registration, queue commands and saved discovery transfers
 /// require unique keys throughout, even with escaped spellings. The caller still
 /// enforces framing and version limits.
 pub fn decode_agent_json(bytes: &[u8]) -> serde_json::Result<Value> {
     let parsed: Parsed = serde_json::from_slice(bytes)?;
     if parsed.saved && !parsed.value["type"].is_string() {
-        return Err(de::Error::custom("Invalid saved inspection envelope"));
+        return Err(de::Error::custom("Invalid saved discovery envelope"));
     }
     if parsed.require_unique || parsed.saved {
         parsed.unique()
@@ -107,7 +107,7 @@ impl<'de> Deserialize<'de> for Parsed {
                 let mut parsed = Parsed::default();
                 let mut values = serde_json::Map::new();
                 let (mut request, mut response) = (false, false);
-                let (mut read, mut marked) = (false, false);
+                let (mut discovery, mut marked) = (false, false);
                 while let Some((key, item)) = map.next_entry::<String, Parsed>()? {
                     // Observe every discriminator before insertion, not just
                     // the last spelling of a repeated type, method or result.
@@ -115,7 +115,7 @@ impl<'de> Deserialize<'de> for Parsed {
                         "type" => {
                             // Serde also accepts the numeric indices of Body
                             // variants. Recognize them to reject (not normalize)
-                            // non-string tags on saved inspection frames.
+                            // non-string tags on saved discovery frames.
                             request |= item.value == "request" || item.value.as_u64() == Some(0);
                             response |= item.value == "response" || item.value.as_u64() == Some(1);
                         }
@@ -129,7 +129,10 @@ impl<'de> Deserialize<'de> for Parsed {
                                         | "message.list_pending"
                                 )
                             );
-                            read |= item.value == "saved.discovery.read";
+                            discovery |= matches!(
+                                item.value.as_str(),
+                                Some("saved.discovery.read" | "saved.discovery.next")
+                            );
                         }
                         "result" => {
                             parsed.require_unique |= item.value.get("guarded").is_some();
@@ -142,7 +145,7 @@ impl<'de> Deserialize<'de> for Parsed {
                 }
                 // Only apply new rules to the corresponding envelope kind.
                 // A request can have an unrelated result extension and vice versa.
-                parsed.saved = (request && read) || (response && marked);
+                parsed.saved = (request && discovery) || (response && marked);
                 parsed.value = Value::Object(values);
                 Ok(parsed)
             }
