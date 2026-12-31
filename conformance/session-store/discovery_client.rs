@@ -8,7 +8,10 @@ use moly_protocol::{
         discovery::{Integrity, Item, Scope},
     },
 };
-use moly_store_client::{Error, discovery::Config};
+use moly_store_client::{
+    Error,
+    discovery::{Config, Failure},
+};
 use serde_json::json;
 use tokio::net::TcpListener;
 
@@ -25,8 +28,7 @@ fn config(command: &ComponentCommand, scenario: &str, history: HistoryVersion) -
     }
 }
 
-#[tokio::test]
-async fn validate_discovery_before_spawning_a_child() -> Test {
+async fn missing_executable() -> Test<(tempfile::TempDir, ComponentCommand)> {
     let dir = tempfile::tempdir()?;
     let mut peer = fixture("discovery_peer.py").await?;
     peer.executable = dir
@@ -35,6 +37,12 @@ async fn validate_discovery_before_spawning_a_child() -> Test {
         .to_str()
         .ok_or("test path")?
         .into();
+    Ok((dir, peer))
+}
+
+#[tokio::test]
+async fn validate_discovery_before_spawning_a_child() -> Test {
+    let (_dir, peer) = missing_executable().await?;
     let binding = || config(&peer, "unused", HistoryVersion::V2);
     let mut bad = binding();
     bad.namespace = "../invalid".into();
@@ -193,23 +201,133 @@ async fn reject_inconsistent_pages_and_invalid_assembled_trees() -> Test {
 }
 
 #[tokio::test]
+async fn cancellation_before_launch_wins_over_a_missing_executable() -> Test {
+    let (_dir, peer) = missing_executable().await?;
+    let binding = || config(&peer, "unused", HistoryVersion::V1);
+    let result = binding().list_until(Scope::All, None, 1, async {}).await;
+    assert_eq!(result.err(), Some(Failure::Cancelled));
+    let result = binding().inspect_until(SessionId::new(), async {}).await;
+    assert_eq!(result.err(), Some(Failure::Cancelled));
+    let result = binding()
+        .inspect_until(SessionId::new(), std::future::pending())
+        .await;
+    // A failure from the process builder is not proof that no child
+    // started. The same error can follow OS launch during pipe setup.
+    assert_eq!(result.err(), Some(Failure::LaunchUnconfirmed));
+    let mut invalid = binding();
+    invalid.command.executable.clear();
+    let result = invalid
+        .list_until(Scope::All, None, 1, std::future::pending())
+        .await;
+    assert_eq!(result.err(), Some(Failure::Operation(Error::InvalidConfig)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interruptible_observation_still_requires_a_validated_result() -> Test {
+    bounded(async {
+        let peer = fixture("discovery_peer.py").await?;
+        let binding = |scenario| config(&peer, scenario, HistoryVersion::V1);
+        let session = SessionId::new();
+        let stop = std::future::pending::<()>;
+        let page = binding("all")
+            .list_until(Scope::All, None, 1, stop())
+            .await?;
+        assert!(matches!(
+            page.items.as_slice(),
+            [Item::Problem {
+                code: Code::Unavailable,
+                ..
+            }]
+        ));
+        let data = binding("warned").inspect_until(session, stop()).await?;
+        assert!(
+            data.view.session_id == session
+                && data.view.integrity
+                    == Integrity::LaterWritesMayBeLost {
+                        verified_bytes: 909
+                    }
+        );
+        for (scenario, error) in [
+            ("other_history", Error::Incompatible),
+            ("denied", Error::Rejected(Code::Denied)),
+            ("expired", Error::Rejected(Code::RevisionConflict)),
+            ("duplicate", Error::Protocol),
+        ] {
+            assert_eq!(
+                binding(scenario).inspect_until(session, stop()).await.err(),
+                Some(Failure::Operation(error)),
+                "{scenario}"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn interruption_settles_the_direct_child_at_each_exchange() -> Test {
+    bounded(async {
+        let peer = fixture("discovery_peer.py").await?;
+        let one = SessionId("00000000-0000-0000-0000-000000000001".parse()?);
+        for scenario in GATES {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let binding = gated(&peer, scenario, &listener)?;
+            let (cancel, wait) = tokio::sync::oneshot::channel();
+            let mut running = std::pin::pin!(async {
+                let stop = async {
+                    let _ = wait.await;
+                };
+                if scenario == "list_gate" {
+                    binding
+                        .list_until(workspace(), Some(one), 2, stop)
+                        .await
+                        .map(drop)
+                } else {
+                    binding
+                        .inspect_until(SessionId::new(), stop)
+                        .await
+                        .map(drop)
+                }
+            });
+            let mut child = tokio::select! {
+                _ = &mut running => return Err("operation ended before interruption".into()),
+                child = super::ready(&listener) => child?,
+            };
+            cancel.send(()).map_err(|_| "lost stop receiver")?;
+            assert_eq!(running.await, Err(Failure::Cancelled), "{scenario}");
+            gate::child_stopped(&mut child).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+const GATES: [&str; 5] = [
+    "negotiate_gate",
+    "bind_gate",
+    "list_gate",
+    "inspect_gate",
+    "read_gate",
+];
+
+fn gated(peer: &ComponentCommand, scenario: &str, listener: &TcpListener) -> Test<Config> {
+    let mut binding = config(peer, scenario, HistoryVersion::V2);
+    binding
+        .command
+        .args
+        .push(listener.local_addr()?.port().to_string());
+    Ok(binding)
+}
+
+#[tokio::test]
 async fn cancelling_at_each_discovery_exchange_retires_its_child() -> Test {
     bounded(async {
         let peer = fixture("discovery_peer.py").await?;
         let one = SessionId("00000000-0000-0000-0000-000000000001".parse()?);
-        for scenario in [
-            "negotiate_gate",
-            "bind_gate",
-            "list_gate",
-            "inspect_gate",
-            "read_gate",
-        ] {
+        for scenario in GATES {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
-            let mut binding = config(&peer, scenario, HistoryVersion::V2);
-            binding
-                .command
-                .args
-                .push(listener.local_addr()?.port().to_string());
+            let binding = gated(&peer, scenario, &listener)?;
             let mut child = if scenario == "list_gate" {
                 cancel(binding.list(workspace(), Some(one), 2), &listener).await?
             } else {

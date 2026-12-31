@@ -479,8 +479,25 @@ request and binding before launch and requires exact read-only negotiation
 before sending options. It never sends a credential. An inspection reads
 all pages from that one channel, even for an empty history. In addition to
 the per-exchange deadlines, all entry reads share a 120 s I/O budget.
-Failure discards the entire observation. Normal return requires reaping the
-child. Cancellation still uses best-effort cleanup.
+Failure discards the entire observation. Success requires reaping the
+direct child. Dropping the operation uses best-effort cleanup only.
+
+For bounded supervision use `list_until` or `inspect_until`. Signal a stop
+and keep polling the operation even after the requester disconnects. A
+ready stop before spawn prevents launch; a stop during I/O ends the
+exchange, not the cleanup. Termination and reaping have a separate 3 s
+deadline. A stop during cleanup discards a successful observation, not a
+prior refusal. Neither spawning nor synchronous validation is preemptible.
+Recheck authorization before delivery.
+
+Only reuse child capacity after success, `Cancelled` or `Operation`.
+A process builder can fail **after** starting a child, before returning
+a supervisor. Treat even a missing executable reported by that builder
+as `LaunchUnconfirmed`. On that error, `Cleanup` or loss of the supervising
+worker, withhold the slot: there is no proof the child is gone. The
+original `list` and `inspect` preserve their operation-first error reporting
+and cannot supply this distinction. Reaping does not join Windows blocking
+pipe workers.
 
 Before returning inspected content, the host checks the original 64 MiB
 snapshot budget (including LF delimiters and the reconstructed selection),
