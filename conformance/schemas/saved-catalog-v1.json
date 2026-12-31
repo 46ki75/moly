@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:moly:agent:saved-catalog:1",
+  "title": "Agent Server v3 saved catalog transfer v1",
+  "description": "One page result or saved.discovery.next parameters. Register session-store-discovery-v1.json by ID for logical item metadata. Also require unique keys, exact integers, scope, candidate limits, strictly increasing identities and sequential continuation. No Store scan position crosses this boundary.",
+  "oneOf": [{"$ref": "#/$defs/Page"}, {"$ref": "#/$defs/Next"}],
+  "$defs": {
+    "Position": {
+      "type": "object", "additionalProperties": false,
+      "required": ["listing_id", "page"],
+      "properties": {
+        "listing_id": {"$ref": "urn:moly:session-store:discovery:1#/$defs/Identity"},
+        "page": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+      }
+    },
+    "Next": {
+      "$ref": "#/$defs/Position",
+      "properties": {"page": {"minimum": 1}}
+    },
+    "Page": {
+      "type": "object", "additionalProperties": false,
+      "required": ["saved_discovery", "position", "items", "unverified_scope", "more"],
+      "properties": {
+        "saved_discovery": {"const": 1},
+        "position": {"$ref": "#/$defs/Position"},
+        "items": {
+          "type": "array", "maxItems": 64,
+          "items": {"$ref": "urn:moly:session-store:discovery:1#/$defs/Item"}
+        },
+        "unverified_scope": {"type": "boolean"},
+        "more": {"type": "boolean"}
+      },
+      "if": {"properties": {"more": {"const": true}}},
+      "then": {"properties": {"position": {"properties": {"page": {"maximum": 4294967294}}}}}
+    }
+  }
+}

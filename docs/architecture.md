@@ -58,8 +58,10 @@ The standalone Linux Store and internal process host implement this channel.
 The [Agent inspection codec](protocol.md#saved-inspection-transfer-v1)
 uses sequential UTF-8 slices of at most 384 KiB inside the smaller 1 MiB
 Agent Server frame. Both sides check the complete snapshot and its view.
-Runtime integration still needs authorization, bounded resource ownership,
-negotiation, opaque catalog pagination and SDK access.
+The [catalog codec](protocol.md#saved-catalog-transfer-v1) retains the
+actual Store cursor on the Agent Server side. Clients see a listing ID and
+page number, not omitted session IDs. Runtime integration still needs
+authorization, bounded resource ownership, negotiation and SDK access.
 
 The snapshot codec bounds records to 1 MiB, snapshots to 64 MiB, entries to 100,000,
 and JSON-valued payloads to 64 nested edges. Unknown semantic records, malformed

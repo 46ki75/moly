@@ -1,4 +1,4 @@
-//! Experimental Agent Server v3 saved-history inspection transfer, not MSSP.
+//! Experimental Agent Server v3 saved-history discovery payloads, not MSSP.
 //!
 //! These pure payload checks do not negotiate support or authorize access.
 //! The host must scope each transfer to the requesting connection and binding,
@@ -15,19 +15,21 @@ use serde_json::Value;
 use std::fmt;
 use uuid::Uuid;
 
+pub mod catalog;
+
 /// Agent-facing saved discovery version, independent of the Store protocol.
 pub const VERSION: u16 = 1;
 /// Largest text slice before JSON quoting. Valid JSONL has no raw control
 /// bytes other than LF and tab; quoting costs at most two bytes per byte.
 pub const MAX_CHUNK_BYTES: usize = 384 * 1024;
 
-/// Invalid snapshot, transfer position or payload. Contains no sensitive data.
+/// Invalid discovery page, snapshot, position or payload. Contains no sensitive data.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Invalid;
 
 impl fmt::Display for Invalid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("invalid saved inspection")
+        f.write_str("invalid saved discovery payload")
     }
 }
 impl std::error::Error for Invalid {}

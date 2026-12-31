@@ -133,6 +133,9 @@ The [Agent inspection transfer cases](protocol/inspection.rs) exercise
 duplicate rejection, UTF-8 cuts, full-tree checks and loss warnings in
 `cargo test --locked -p moly-protocol --test saved`. They use synthetic
 snapshots and Agent envelopes, not a live connection or a Store.
+The same suite checks [catalog pages](protocol/catalog.rs) against the
+[public payload contract](schemas/saved-catalog-v1.json), including empty
+nonfinal results, hidden cursor progress, scope gaps and replay rejection.
 
 Run `cargo test --locked -p moly-store-client` for the internal process host.
 These tests use the same volatile peer and an independent [fault script](session-store/fault.py).
