@@ -146,16 +146,69 @@ pub(super) fn load(
     session: SessionId,
     history: HistoryVersion,
 ) -> Result<Journal, Code> {
-    let (verified, complete) = scan(reader, namespace, session, history, MAX_SNAPSHOT_BYTES)?;
-    // Neither protocol can report a recovery boundary with a loss warning. Never
-    // expose a verified prefix as a complete, writable journal.
-    if !complete {
+    let verified = scan(reader, namespace, session, history, MAX_SNAPSHOT_BYTES)?;
+    // Neither MSSP version can report a loss warning. Only a complete
+    // scan has the chain state needed to prepare another append.
+    let Ending::Complete { last, commits } = verified.ending else {
         return Err(Code::Corrupt);
-    }
-    Ok(verified)
+    };
+    Ok(Journal {
+        tree: verified.tree,
+        last,
+        bytes: verified.bytes,
+        commits,
+    })
 }
 
-// Internally retain the last verified byte offset, revision, and history.
+struct Verified {
+    tree: Tree,
+    bytes: usize,
+    ending: Ending,
+}
+
+enum Ending {
+    Complete { last: [u8; 32], commits: usize },
+    Unterminated,
+}
+
+// The conformance-only consumer keeps the warning separate from normal
+// inspection replies. Neither variant exposes a Journal, Tree or claim.
+#[cfg(test)]
+pub(super) enum Inspection {
+    Intact(View),
+    LaterWritesMayBeLost(View),
+}
+
+#[cfg(test)]
+pub(super) struct View {
+    pub verified_bytes: usize,
+    pub revision: Revision,
+    pub head: Option<EntryId>,
+    pub header: String,
+    pub entries: Vec<String>,
+}
+
+#[cfg(test)]
+pub(super) fn inspect(
+    reader: impl BufRead,
+    namespace: &str,
+    session: SessionId,
+    history: HistoryVersion,
+) -> Result<Inspection, Code> {
+    let verified = scan(reader, namespace, session, history, MAX_SNAPSHOT_BYTES)?;
+    let view = View {
+        verified_bytes: verified.bytes,
+        revision: verified.tree.revision,
+        head: verified.tree.head,
+        header: verified.tree.header,
+        entries: verified.tree.entries,
+    };
+    Ok(match verified.ending {
+        Ending::Complete { .. } => Inspection::Intact(view),
+        Ending::Unterminated => Inspection::LaterWritesMayBeLost(view),
+    })
+}
+
 // Only an unterminated final line can follow an otherwise valid prefix.
 fn scan(
     mut reader: impl BufRead,
@@ -163,7 +216,7 @@ fn scan(
     session: SessionId,
     history: HistoryVersion,
     snapshot_limit: usize,
-) -> Result<(Journal, bool), Code> {
+) -> Result<Verified, Code> {
     let mut tree = None;
     let mut boundaries = vec![];
     let mut bytes = 0;
@@ -233,15 +286,18 @@ fn scan(
     };
     let tree = tree.ok_or(Code::Corrupt)?;
     check_boundaries(&tree, &boundaries, snapshot_limit)?;
-    Ok((
-        Journal {
-            tree,
-            last,
-            bytes,
-            commits: boundaries.len() - 1,
+    Ok(Verified {
+        tree,
+        bytes,
+        ending: if complete {
+            Ending::Complete {
+                last,
+                commits: boundaries.len() - 1,
+            }
+        } else {
+            Ending::Unterminated
         },
-        complete,
-    ))
+    })
 }
 
 fn compact(record: impl Serialize) -> Result<usize, Code> {

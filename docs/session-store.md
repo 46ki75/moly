@@ -123,8 +123,10 @@ of an RPC ID, claim, connection or tool call. Serialize decisions per session:
 
 The [experimental Linux implementation](session-store-protocol.md#linux-jsonl-implementation)
 supports v1 and v2 trees independently of the runtime. The table below describes
-the recovery **target**. Neither MSSP version can report a prefix with a recovery
-warning, so ordinary reads of a torn journal fail closed for now.
+the [recovery and discovery target](https://github.com/46ki75/moly/issues/68#issuecomment-8240702323).
+Neither MSSP version can report a recovery warning or a mixed page of healthy
+and damaged sessions. Ordinary reads and listing pages that encounter a
+torn journal still fail closed.
 
 Use one private UTF-8 JSONL journal per session plus a stable advisory lock
 file. Create the journal exclusively, sync its contents and containing
@@ -148,9 +150,15 @@ into independently visible fragments.
 | Observation on open | Action |
 |---|---|
 | Complete valid commits | Rebuild identities, operation results and explicit selection. Synchronize recovered data before any new durable acknowledgment. |
-| Incomplete last line after a verified prefix | Report the last valid offset and revision, warn of possible loss and allow read-only inspection. No automatic truncation, append or activation. |
+| Incomplete last line after a verified prefix | Report the byte offset immediately after the last verified LF, revision and selected head. Warn that later writes may have been lost. Allow read-only inspection. No automatic truncation, append or activation. |
 | Missing/partial header, malformed complete line, broken chain, graph or revision | Fail closed. Never skip a bad middle record or present an empty conversation. |
 | Unknown version or unsupported data | Report incompatibility. Never rewrite the only copy on load. |
+
+For discovery, mark individual damaged sessions and continue listing healthy
+ones. A namespace-wide failure must not look like an empty or complete
+listing. A verified prefix is evidence, not a complete history or a new
+durability acknowledgment. Even if the last line appears parseable, without
+its LF the entire change is outside the verified boundary.
 
 Start with cooperating writers on a trusted, stable local Linux filesystem.
 Target process-crash recovery; a process kill does **not** simulate power
@@ -384,7 +392,8 @@ trees. A checkpoint is separate again.
 
 The [wire conformance tests](../conformance/README.md#session-store-protocol)
 cover both history versions with a non-Rust peer and both bundled backends.
-Add warned prefix recovery and exercise persistence through the Agent Server.
+Expose warned inspection and damage-aware discovery over a compatible
+protocol and exercise persistence through the Agent Server.
 Verify the CLI default and opt-out together,
 including unsupported peers, unavailable bindings and no Store access
 for `--no-session`. The [current probes](../conformance/README.md#session-store-experiment)

@@ -6,6 +6,8 @@ use std::{
 };
 use tempfile::TempDir;
 
+mod inspection;
+
 fn root() -> TempDir {
     tempfile::Builder::new()
         .permissions(disk::Permissions::from_mode(0o700))
