@@ -110,7 +110,57 @@ where
     tracing::debug!(server_id = %server.id(), connection_id = %connection.id(), "connection detached");
 }
 /// Accept multiple direct Clients on one logical endpoint until shutdown.
-pub async fn serve(
+pub fn serve(
+    server: Server,
+    listener: local::Listener,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> impl Future<Output = std::io::Result<()>> {
+    #[cfg(test)]
+    let owner = server.clone();
+    let service = listen(server, listener, shutdown);
+    #[cfg(test)]
+    let service = supervise(owner, service);
+    service
+}
+
+#[cfg(test)]
+pub(crate) fn supervise(
+    server: Server,
+    service: impl Future<Output = std::io::Result<()>>,
+) -> impl Future<Output = std::io::Result<()>> {
+    #[derive(Debug, thiserror::Error)]
+    #[error("discovery settlement unconfirmed")]
+    struct Unconfirmed(#[source] Option<std::io::Error>);
+
+    struct Guard(Server);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.shutdown();
+        }
+    }
+
+    // Arm before the first poll. Only the private composition owns
+    // discovery; disabled Servers keep the ordinary listener path.
+    let guard = server.discovery().is_some().then(|| Guard(server));
+    async move {
+        let Some(guard) = guard else {
+            return service.await;
+        };
+        let host = guard.0.discovery().expect("enabled at construction");
+        let result = tokio::select! {
+            biased;
+            result = service => result,
+            () = host.stopped() => Ok(()),
+        };
+        guard.0.shutdown();
+        if !host.settled().await {
+            return Err(std::io::Error::other(Unconfirmed(result.err())));
+        }
+        result
+    }
+}
+
+async fn listen(
     server: Server,
     listener: local::Listener,
     shutdown: tokio_util::sync::CancellationToken,

@@ -175,6 +175,11 @@ The [reply tests](session-store/discovery_delivery.rs) drive the single
 connection writer over in-memory streams. They gate earlier events,
 first and partial writes, and flush to check shared reply limits,
 expiry, shutdown and follow-ups that race delivery.
+The [lifecycle tests](session-store/discovery_lifecycle.rs) install the
+private host on one Server. They use real local connections for signal,
+explicit shutdown and dropped service tasks, and inject a listener error
+alongside a stalled writer and a scripted Store read. The public route
+remains unavailable even in this composition.
 Run `cargo test --locked -p moly-server --bin moly-server core::discovery`.
 
 The Agent Server test binary exercises the internal writer and Linux

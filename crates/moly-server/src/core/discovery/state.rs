@@ -12,7 +12,7 @@ use moly_protocol::{
 use moly_store_client::discovery::Config;
 use serde_json::Value;
 use std::{
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::Duration,
 };
 use tokio::{
@@ -56,8 +56,71 @@ impl From<Invalid> for Refusal {
     }
 }
 
+// Only Shared owns this handle. Its background task must never keep
+// the Server itself alive, or final-owner shutdown could not run.
+pub(crate) struct Host {
+    state: Arc<Discovery>,
+    drained: watch::Receiver<bool>,
+}
+
+// Construct outside the future: runtime teardown can discard the task
+// before its first poll. Close admission before losing the result sender.
+struct Supervisor {
+    state: Arc<Discovery>,
+    done: watch::Sender<bool>,
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.state.close();
+    }
+}
+
+impl Supervisor {
+    async fn run(self) {
+        self.state.maintain().await;
+        if self.state.shutdown().await.is_ok() {
+            let _ = self.done.send(true);
+        }
+    }
+}
+
+impl Host {
+    fn start() -> Self {
+        let state = Arc::new(Discovery::new());
+        let (done, drained) = watch::channel(false);
+        let supervisor = Supervisor {
+            state: state.clone(),
+            done,
+        };
+        tokio::spawn(supervisor.run());
+        Self { state, drained }
+    }
+
+    pub(in crate::core) fn close(&self) {
+        self.state.close();
+    }
+
+    pub(crate) async fn stopped(&self) {
+        self.state.workers.shutdown.cancelled().await;
+    }
+
+    // The task, not any one waiter, owns the single drain attempt.
+    // Sender loss without confirmation includes timeout or task failure.
+    pub(crate) async fn settled(&self) -> bool {
+        self.drained.clone().wait_for(|done| *done).await.is_ok()
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 struct Discovery {
     workers: Workers,
+    drain_until: OnceLock<Instant>,
     pending: Mutex<Vec<Entry>>,
     listings: Arc<Semaphore>,
     inspections: Arc<Semaphore>,
@@ -167,6 +230,7 @@ impl Discovery {
     fn new() -> Self {
         Self {
             workers: Workers::new(),
+            drain_until: OnceLock::new(),
             pending: Mutex::default(),
             listings: Arc::new(Semaphore::new(LISTINGS)),
             inspections: Arc::new(Semaphore::new(INSPECTIONS)),
@@ -207,10 +271,13 @@ impl Discovery {
     }
 
     fn reserve(&self) -> Result<OwnedSemaphorePermit, Refusal> {
-        self.replies
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Refusal::Full)
+        let slot = self.replies.clone().try_acquire_owned();
+        // A request racing the final drain must not admit new work
+        // after the supervisor observed every slot returned.
+        if self.workers.shutdown.is_cancelled() {
+            return Err(Refusal::Closed);
+        }
+        slot.map_err(|_| Refusal::Full)
     }
 
     fn reply(
@@ -442,9 +509,46 @@ impl Discovery {
         Ok(self.reply(peer, reply, expires, slot, ready))
     }
 
-    async fn shutdown(&self) -> Result<(), Fault> {
+    fn close(&self) -> Instant {
+        let deadline = *self
+            .drain_until
+            .get_or_init(|| Instant::now() + super::DRAIN);
         self.workers.close();
-        self.sweep().clear();
-        self.workers.shutdown().await
+        // Drop may run during unwinding. Discard the entire table,
+        // never try to interpret or reuse potentially poisoned state.
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        deadline
+    }
+
+    async fn shutdown(&self) -> Result<(), Fault> {
+        let deadline = self.close();
+        tokio::time::timeout_at(deadline, async {
+            // Even a lost worker must not short-circuit other cleanup.
+            let workers = self.workers.shutdown().await;
+            // Include in-flight positions and replies, even after the
+            // worker has returned. Never wait for unrelated ordinary I/O.
+            for (pool, limit) in [
+                (&self.replies, REPLIES),
+                (&self.listings, LISTINGS),
+                (&self.inspections, INSPECTIONS),
+            ] {
+                drop(
+                    pool.acquire_many(limit as u32)
+                        .await
+                        .map_err(|_| Fault::Unconfirmed)?,
+                );
+            }
+            workers
+        })
+        .await
+        .map_err(|_| Fault::Unconfirmed)??;
+        // A ready inner future can win over an already elapsed timer.
+        if Instant::now() >= deadline {
+            return Err(Fault::Unconfirmed);
+        }
+        Ok(())
     }
 }

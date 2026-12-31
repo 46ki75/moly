@@ -559,8 +559,24 @@ Only local flush opens the gate for the next request, even if the Client
 saw the complete frame earlier. A waiting follow-up consumes the position
 immediately but leaves the snapshot in the table for cleanup on failure,
 abandonment or expiry. Local flush does not prove Client receipt. Failed
-handoffs leave no usable position. The runtime still needs a launch
-policy, request routing and error handling, maintenance and shutdown wiring.
+handoffs leave no usable position.
+
+Only an explicit test fixture installs a discovery host on the shared
+Server. Its maintenance task owns the registry, not a Server clone.
+Server shutdown, final owner drop, losing the task, or exiting the
+[listener](../crates/moly-server/src/transport/server.rs) even by failure
+or cancellation closes admission, interrupts work and clears idle state.
+Disconnecting one Client does not shut down the host.
+
+The same task drains workers and outstanding reply and transfer reservations
+within **one** five-second budget from the first shutdown. Losing a worker
+does not skip other cleanup. Dropping a waiter cannot cancel or restart
+the drain. The listener preserves its I/O failure; if settlement is
+unconfirmed, it reports that instead and retains the I/O failure as the
+source. Task loss cannot confirm settlement. This needs a running host
+runtime and does not join unrelated traffic or guarantee OS termination.
+Runtime launch policy, host installation, RPC routing and public error
+handling are still absent.
 
 Each Agent Server session actor alone commits its canonical sequence. Different sessions
 progress independently. Provider/executor tasks return results through that
