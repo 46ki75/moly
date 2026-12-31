@@ -81,10 +81,15 @@ impl Backend {
         if current.config.is_some() {
             return Ok(current);
         }
+        // A lossy path could give the Server's tools a different workspace.
+        let workspace = std::env::current_dir()?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| Error::InvalidEnvironment("working directory"))?;
         let resolved = resolve_provider(self.named.as_deref())?;
         let config = ResolvedConfig {
             provider: resolved.config,
-            workspace: std::env::current_dir()?.to_string_lossy().into_owned(),
+            workspace,
             secret_ref: resolved.secret_ref,
         };
         rpc(self.client.validate_config(&config)).await?;

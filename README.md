@@ -197,8 +197,7 @@ for remote gateways. The same profile works with `--direct`. An already
 configured Server keeps its own settings. Moly sends only the selected
 authentication header and does not retry a rejected request with another scheme.
 
-Keep credentials outside the workspace. In normal mode the CLI uses its current
-directory as the initial workspace. By default `read_file` can read even
+Keep credentials outside the workspace. By default `read_file` can read even
 Git-ignored files such as `.env` there and send their contents to the model.
 For a model-only check with mise-loaded settings, use
 `mise exec -- ./target/debug/moly --direct` (no tools).
@@ -287,9 +286,14 @@ Local peers are trusted: use an owner-only Unix directory, and review Windows pi
 controls before sharing a machine across trust boundaries. File-path confinement
 is not an OS sandbox.
 
-An attached CLI creates a new session and does not overwrite an existing Agent Server
-configuration. Protocol Clients can attach to an existing session by SessionId and
-subscribe from the last observed sequence. The endpoint is not the Agent Server identity.
+When configuring an Agent Server, the CLI uses its current directory as the
+initial workspace. The path must be valid Unicode: replacing invalid characters
+could give tools access to a different directory. An already configured Agent
+Server keeps its own workspace and other settings.
+
+An attached CLI creates a new session. Protocol Clients can attach to an
+existing session by SessionId and subscribe from the last observed sequence.
+The endpoint is not the Agent Server identity.
 
 ### Standalone tool profiles
 

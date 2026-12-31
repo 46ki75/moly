@@ -812,6 +812,76 @@ async fn configure(
     Ok(())
 }
 
+// APFS rejects the invalid directory name itself.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn initial_workspace_never_uses_a_lossy_sibling() -> Result<(), TestError> {
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (directory, endpoint, mut server, listener, observer) = fixture(false).await?;
+        let actual = directory.path().join(OsStr::from_bytes(b"private-\xff \n"));
+        let sibling = directory.path().join("private-\u{fffd} \n");
+        fs::create_dir(&actual)?;
+        fs::create_dir(&sibling)?;
+        let provider = provider_process::provider(json!({}))?;
+        let url = format!("http://{}/chat/completions", listener.local_addr()?);
+        let settings = [
+            (
+                "MOLY_PROVIDER_EXECUTABLE",
+                provider.command.executable.as_str(),
+            ),
+            ("MOLY_MODEL_ENDPOINT", &url),
+            ("MOLY_MODEL", "repl-mock"),
+        ];
+
+        let mut cli = Cli::spawn_with_env(&endpoint, &actual, &settings)?;
+        assert_eq!(cli.prompt().await?, "moly> ");
+        cli.send("not submitted\n").await?;
+        let error = cli.diagnostic().await?;
+        assert_eq!(observer.config().await?.revision, 0);
+        assert!(error.contains("invalid_config") && error.contains("working directory"));
+        assert!(error.contains("Unicode") && !error.contains("private-"));
+        assert_eq!(cli.prompt().await?, "moly> ");
+
+        // Direct mode needs no workspace. A literal replacement character in
+        // an actual Unicode path, on the other hand, must survive setup.
+        let mut direct = Cli::spawn_with_args(&["--direct"], &actual, &settings)?;
+        let mut other = Cli::spawn_with_env(&endpoint, &sibling, &settings)?;
+        direct.prompt().await?;
+        other.prompt().await?;
+        for (client, message, revision) in [
+            (&mut direct, "direct", 0),
+            (&mut other, "configure", 1),
+            // The first REPL can now use the existing Server configuration.
+            (&mut cli, "attached", 1),
+        ] {
+            client.send(&format!("{message}\n")).await?;
+            let (body, stream) = request(&listener).await?;
+            assert_eq!(body["messages"], json!([{"role":"user","content":message}]));
+            let snapshot = observer.config().await?;
+            assert_eq!(snapshot.revision, revision);
+            if revision != 0 {
+                client.session(&server).await?;
+                let config = snapshot.config.ok_or("missing configuration")?;
+                assert_eq!(
+                    config.workspace.as_bytes(),
+                    sibling.canonicalize()?.as_os_str().as_bytes()
+                );
+            }
+            respond(stream, 200, "done").await?;
+            assert_eq!(client.prompt().await?, "done\nmoly> ");
+        }
+        for client in [cli, direct, other] {
+            assert_eq!(client.finish().await?, (String::new(), String::new()));
+        }
+        observer.close();
+        server.stop().await?;
+        Ok::<_, TestError>(())
+    })
+    .await?
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn non_unicode_settings_never_fall_back_and_configured_servers_still_win()
