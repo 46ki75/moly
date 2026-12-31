@@ -1,5 +1,5 @@
 //! Isolated workers for already authorized local Store observations.
-//! No authority, binding selection or continuation registry here.
+//! The state module owns connection-scoped negotiations and continuations.
 use super::Connection;
 use moly_protocol::{
     SessionId,
@@ -31,12 +31,14 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 #[path = "../../../../conformance/session-store/discovery_workers.rs"]
 mod tests;
 
+mod state;
+
 const CHANNELS: usize = 2;
 const BUDGET: Duration = Duration::from_secs(150);
 const DRAIN: Duration = Duration::from_secs(5);
 
 enum Operation {
-    List(Scan),
+    List(Scan, Option<Instant>),
     Inspect(SessionId),
 }
 
@@ -131,8 +133,12 @@ impl Workers {
         config: Config,
         operation: Operation,
     ) -> Result<(Value, Option<Next>), Fault> {
-        self.run(connection, async move |stop| match operation {
-            Operation::List(scan) => {
+        let expires = match &operation {
+            Operation::List(_, expires) => *expires,
+            Operation::Inspect(_) => None,
+        };
+        self.run(connection, expires, async move |stop| match operation {
+            Operation::List(scan, _) => {
                 let (scope, after, limit) = scan.query();
                 let page = config
                     .list_until(scope.clone(), after, limit, stop.wait())
@@ -155,13 +161,17 @@ impl Workers {
     async fn run<T: Send + 'static>(
         &self,
         connection: &Connection,
+        expires: Option<Instant>,
         job: impl AsyncFnOnce(Stop) -> Result<T, Failure> + Send + 'static,
     ) -> Result<T, Fault> {
+        // A catalog continuation cannot extend the original transfer,
+        // even if the requesting task stops polling during the exchange.
+        let budget = Instant::now() + BUDGET;
         let stop = Stop {
             shutdown: self.shutdown.clone(),
             closed: connection.closed.clone(),
             abandoned: CancellationToken::new(),
-            deadline: Instant::now() + BUDGET,
+            deadline: expires.map_or(budget, |end| budget.min(end)),
         };
         stop.check()?;
         // Closing a tracker does not prevent new tokens. Register *before*

@@ -63,8 +63,9 @@ actual Store cursor on the Agent Server side. Clients see a listing ID and
 page number, not omitted session IDs. The [Agent handshake codec](protocol.md#saved-discovery-negotiation-v1)
 checks a one-use agreement before a trusted Client supplies the resolved
 Store binding and initial query. The [native SDK](../crates/moly-client/README.md#read-only-saved-discovery)
-implements the Client side. The bundled Agent Server still needs
-authorization, negotiation state and bounded ownership of Store resources.
+implements the Client side. The bundled Agent Server still refuses
+discovery. Its worker and connection-state tests use trusted fixtures,
+not a runtime launch policy.
 
 Each SDK connection remembers up to 4,096 accepted discovery agreements
 and at most one initial transfer ID per agreement, without eviction.
@@ -518,9 +519,29 @@ Disconnect, a dropped wait, shutdown or a 150 s observation deadline signals
 interruption. The deadline also excludes late results; it cannot preempt
 synchronous work. Shutdown closes admission and waits up to 5 s. It reports
 unconfirmed settlement on lost capacity or a drain timeout, without aborting
-workers. A stuck syscall can outlive that wait. Runtime integration must share
-one pool across connections, authorize each request, bound retained transfers
-separately and drain the pool on shutdown.
+workers. A stuck syscall can outlive that wait.
+
+The [discovery state machine](../crates/moly-server/src/core/discovery/state.rs)
+is also conformance-only. It shares one worker pool across connections.
+It accepts up to 64 pending negotiations (16 per connection) for 30 s.
+Taking a matching ID consumes that connection's state before decoding
+the rest of the request, even on failure. Negotiation never starts a Store.
+
+A trusted host checks the whole compact binding (up to 1 MiB) before
+admission and again before handing back a result. Pin the exact command,
+namespace, options and history format. A catalog continuation launches a
+fresh reader for the next page; an inspection continuation reads only the
+retained snapshot. Neither accepts replacement configuration.
+
+Reserve up to 16 listings and two inspections across the host, counting
+in-flight requests and stored continuations together. Worker charges
+remain independent on cancellation. The five-minute transfer lifetime
+starts with the first result and never resets. It also limits work on
+later pages. Check expiry and connection closure on access; one host
+maintenance loop sweeps idle state every second. Shutdown clears the table
+and drains workers. Runtime integration still needs a launch policy,
+request routing, maintenance and shutdown wiring, and separate accounting
+for queued replies.
 
 Each Agent Server session actor alone commits its canonical sequence. Different sessions
 progress independently. Provider/executor tasks return results through that
