@@ -503,9 +503,24 @@ Before returning inspected content, the host checks the original 64 MiB
 snapshot budget (including LF delimiters and the reconstructed selection),
 compact sizes, cross-page sequence order and all branches. The portable
 snapshot does not encode the possible-loss warning; keep the exact view
-with it. A later Agent Server integration must run these synchronous
-checks off the mailbox and bound simultaneous workers, memory, child
-processes and cleanup. History size limits are not process memory limits.
+with it. History size limits are not process memory limits.
+
+[Agent Server discovery workers](../crates/moly-server/src/core/discovery.rs)
+are compiled only for conformance. One pool admits at most two operations,
+with no queue. Each runs on a dedicated thread with a private Tokio runtime
+and two blocking workers available for pipes. The thread drives the exchange,
+cleanup and full-tree checks even if the requesting task goes away. Runtime
+teardown joins outstanding blocking work before releasing capacity. A successful
+result waiting in the reply channel still occupies its slot. An unconfirmed
+launch or cleanup, or worker loss, permanently removes that slot from the pool.
+
+Disconnect, a dropped wait, shutdown or a 150 s observation deadline signals
+interruption. The deadline also excludes late results; it cannot preempt
+synchronous work. Shutdown closes admission and waits up to 5 s. It reports
+unconfirmed settlement on lost capacity or a drain timeout, without aborting
+workers. A stuck syscall can outlive that wait. Runtime integration must share
+one pool across connections, authorize each request, bound retained transfers
+separately and drain the pool on shutdown.
 
 Each Agent Server session actor alone commits its canonical sequence. Different sessions
 progress independently. Provider/executor tasks return results through that

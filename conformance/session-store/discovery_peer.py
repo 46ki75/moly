@@ -50,7 +50,8 @@ def inspect():
     head = {"absent_head": THREE, "duplicate": ONE}.get(SCENARIO, TWO)
     pin = dict(session_id=sid, revision="4", count=0 if blank else 2,
                head=None if blank else head, integrity=integrity)
-    send(3, dict(view=pin, availability="in_use", header="\t" + json.dumps(header) + " "))
+    padding = "\t" * (400_000 if SCENARIO == "split" else 1)
+    send(3, dict(view=pin, availability="in_use", header=padding + json.dumps(header) + " "))
     for offset in range(1 if blank else 2):
         rpc = 4 + offset
         assert receive(rpc, "read") == dict(view=pin, offset=offset, limit=64)

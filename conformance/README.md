@@ -163,6 +163,13 @@ In-memory transport tests check disclosure ordering and deadlines using
 a paused clock. Neither an Agent Server nor a persistent backend is
 involved in these process host tests.
 
+The [Agent Server worker tests](session-store/discovery_workers.rs) use
+the same scripted Store for private catalog cursors, split warned snapshots
+and interruption during a pinned read. Synthetic gates hold both blocking
+workers past the exchange and exercise queue refusal, shutdown and lost
+capacity. These are not Client authorization or live Server RPC tests.
+Run `cargo test --locked -p moly-server --bin moly-server core::discovery`.
+
 The Agent Server test binary exercises the internal writer and Linux
 [read-only discovery host](session-store/owned_linux.rs) with real
 supervised Store processes. Discovery inspects a multi-page history

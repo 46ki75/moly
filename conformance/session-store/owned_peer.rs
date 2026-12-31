@@ -15,17 +15,10 @@ use serde_json::json;
 use std::{path::Path, time::Duration};
 use tokio::{net::TcpListener, time::timeout};
 
-#[path = "child.rs"]
-pub(super) mod child;
-#[path = "../support/provider_gate.rs"]
-mod gate;
+pub(super) use crate::tests::child;
+use crate::tests::{Test, gate};
 #[path = "handoff.rs"]
 pub(super) mod handoff;
-
-#[path = "interpreter.rs"]
-mod interpreter;
-
-type Test<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 async fn config(scenario: &str, marker: &Path) -> Test<Config> {
     let mut command = child::fixture("owned_peer.py").await?;
