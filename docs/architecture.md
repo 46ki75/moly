@@ -54,9 +54,9 @@ The separate [read-only discovery v1 codec](session-store-protocol.md#read-only-
 uses the same frame and record limits. A page examines at most 64 candidates,
 not just matches. Explicit workspace filters are 1–16,384 UTF-8 bytes.
 Inspection pins one immutable view per channel, including any loss warning.
-The standalone Linux Store implements this channel. Host and SDK integration
-still require bounded supervision and separate Client-facing pagination for
-the smaller Agent Server frame limit.
+The standalone Linux Store and internal process host implement this channel.
+Runtime integration still needs Agent Server authorization, resource limits
+and separate Client-facing pagination for the smaller Agent Server frame.
 
 The snapshot codec bounds records to 1 MiB, snapshots to 64 MiB, entries to 100,000,
 and JSON-valued payloads to 64 nested edges. Unknown semantic records, malformed
@@ -442,6 +442,24 @@ causing replacement timeouts or unbounded runtime shutdown. Budget two
 blocking workers per channel including overlapping cleanup, in addition
 to unrelated work. Explicit release and reconciliation under fresh ownership
 remain host responsibilities.
+
+The [read-only host](../crates/moly-store-client/src/discovery.rs)
+uses the same process supervision and frame checks, not a writer binding.
+Each explicit list page or inspection starts its own child. It validates the
+request and binding before launch and requires exact read-only negotiation
+before sending options. It never sends a credential. An inspection reads
+all pages from that one channel, even for an empty history. In addition to
+the per-exchange deadlines, all entry reads share a 120 s I/O budget.
+Failure discards the entire observation. Normal return requires reaping the
+child. Cancellation still uses best-effort cleanup.
+
+Before returning inspected content, the host checks the original 64 MiB
+snapshot budget (including LF delimiters and the reconstructed selection),
+compact sizes, cross-page sequence order and all branches. The portable
+snapshot does not encode the possible-loss warning; keep the exact view
+with it. A later Agent Server integration must run these synchronous
+checks off the mailbox and bound simultaneous workers, memory, child
+processes and cleanup. History size limits are not process memory limits.
 
 Each Agent Server session actor alone commits its canonical sequence. Different sessions
 progress independently. Provider/executor tasks return results through that

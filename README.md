@@ -52,7 +52,8 @@ terminology aliases Agent Server.
 - [`moly-provider-client`](crates/moly-provider-client/README.md): common experimental
   MPP host SDK; explicit resolved Provider commands, child supervision,
   authentication/step operations, and private STDIO transport.
-- `moly-store-client`: internal MSSP process client, used by Agent Server conformance only.
+- `moly-store-client`: internal MSSP and read-only discovery process host,
+  used by Agent Server conformance only.
   Not a user-facing SDK or a Store implementation.
 - `moly-store`: binary-only [volatile](docs/session-store-protocol.md#volatile-reference-implementation)
   and [Linux JSONL](docs/session-store-protocol.md#linux-jsonl-implementation)

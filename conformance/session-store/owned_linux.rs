@@ -178,6 +178,83 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn isolated_discovery_checks_multiple_pages_without_replacing_the_writer()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use moly_protocol::store::{
+        Availability,
+        discovery::{Integrity, Item, Scope},
+    };
+    use moly_store_client::discovery;
+
+    let entries: Vec<_> = run(32)
+        .iter()
+        .enumerate()
+        .map(|(i, data)| format!(" {}\t", entry(i + 1, data)))
+        .collect();
+    assert!(entries.len() > MAX_ITEMS);
+    let fixture = Fixture::seed(&entries).await?;
+    let id = fixture.session_id;
+    let reader = || {
+        let Config {
+            mut command,
+            namespace,
+            options,
+            ..
+        } = fixture.config();
+        command.args = vec!["--jsonl-discovery".into()];
+        discovery::Config {
+            command,
+            namespace,
+            options,
+            history: HistoryVersion::V2,
+        }
+    };
+    let mut owner = fixture.open().await?;
+    let intact = reader().inspect(id).await?;
+    assert!(
+        intact.view.integrity == Integrity::Intact && intact.availability == Availability::InUse
+    );
+    assert!(
+        intact
+            .snapshot
+            .lines()
+            .skip(1)
+            .take(entries.len())
+            .eq(entries.iter().map(String::as_str))
+    );
+    assert!(matches!(
+        fixture.open().await,
+        Err(Failure::Store(Error::Rejected(Code::InUse)))
+    ));
+    owner.release().await?;
+
+    // Simulate an incomplete later write only in this unowned fixture.
+    let journal = fixture
+        .root
+        .path()
+        .join("owned_fixture")
+        .join(format!("{id}.jsonl"));
+    let mut raw = std::fs::read(&journal)?;
+    let verified_bytes = raw.len() as u64;
+    raw.extend_from_slice(b"{");
+    std::fs::write(&journal, &raw)?;
+    let mut view = intact.view;
+    view.integrity = Integrity::LaterWritesMayBeLost { verified_bytes };
+    let page = reader().list(Scope::All, None, 1).await?;
+    assert!(
+        page.items
+            == [Item::Verified {
+                view,
+                availability: Availability::Available
+            }]
+    );
+    let warned = reader().inspect(id).await?;
+    assert!(warned.view == view && warned.snapshot == intact.snapshot);
+    assert!(std::fs::read(&journal)? == raw);
+    Ok(())
+}
+
 fn evidence(writer: &Writer) -> Inspection<'_> {
     writer.view.recording.history.inspect().expect("valid tree")
 }

@@ -134,10 +134,18 @@ They exercise explicit launch, credential and environment separation,
 reacquisition, cancellation, damaged write receipts and direct child lifetime.
 The scripted child also exercises opt-in history v2 and refusal of mismatched
 handshakes and pages. It is not a v2 Store implementation.
-Neither an Agent Server nor a persistent backend is involved.
+The separate [discovery host tests](session-store/discovery_client.rs)
+use a [scripted read-only peer](session-store/discovery_peer.py) to check
+negotiation, scoped results, whole-tree validation, warnings, channel
+isolation and cancellation. In-memory transport tests check disclosure
+ordering and deadlines using a paused clock. Neither an Agent Server nor a
+persistent backend is involved in these process host tests.
 
-The Agent Server test binary exercises the internal writer with real
-supervised Store processes. Run `cargo build --locked --workspace --bins`
+The Agent Server test binary exercises the internal writer and Linux
+[read-only discovery host](session-store/owned_linux.rs) with real
+supervised Store processes. Discovery inspects a multi-page history
+alongside an independent writer and checks a warned prefix after release.
+Run `cargo build --locked --workspace --bins`
 then `cargo test --locked -p moly-server --bin moly-server core::recording::owned`.
 [Fresh creation tests](session-store/creation.rs) use a [scripted
 Store](session-store/creation.py) to separate receipt, acquisition and
