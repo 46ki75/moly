@@ -167,6 +167,17 @@ enum Step {
     Resolve,
 }
 
+impl Step {
+    // A successful completion can hand off work or the writer itself.
+    // Never depend on queue contents: discard can race the receipt.
+    fn monitor_handoff(&self) -> bool {
+        match self {
+            Self::Start | Self::Tools(_) | Self::End(..) | Self::Resolve | Self::Select => true,
+            Self::Check(_) | Self::Answer(_) | Self::Release => false,
+        }
+    }
+}
+
 enum Outcome {
     Released,
     Recorded,
@@ -191,7 +202,7 @@ pub(in crate::core) struct Mailbox {
     turn: Option<Turn>,
     queue: messages::saved::Deliveries,
     lane: Lane,
-    // Conformance observer for readiness during the input handoff.
+    // Conformance observer for readiness during a writer handoff.
     // Waking alone is never treated as evidence of loss.
     handoff: Waker,
 }
@@ -369,7 +380,6 @@ impl Mailbox {
             return Err(Reject::Invalid);
         }
 
-        let handoff = self.handoff.clone();
         self.launch(Step::Select, move |mut writer| async move {
             let result = async {
                 let entries = &writer.view.recording.history.entries;
@@ -381,7 +391,6 @@ impl Mailbox {
                     return Err(Failure::Refused(Refusal::Invalid));
                 }
                 writer.commit(head, Vec::new()).await?;
-                probe(&mut writer, &handoff);
                 Ok(Outcome::Recorded)
             }
             .await;
@@ -547,7 +556,19 @@ impl Mailbox {
             Lane::Stopped(Some(writer)) if matches!(step, Step::Resolve) => writer,
             _ => unreachable!("mailbox serializes writes"),
         };
-        self.lane = Lane::Pending(step, worker(move || job(writer)));
+        let handoff = step.monitor_handoff().then(|| self.handoff.clone());
+        let task = worker(move || async move {
+            let (mut writer, result) = job(writer).await;
+            // A cold Windows pipe read can require a blocking task.
+            // Arm it before the completion sits in the slot.
+            if let Some(waker) = handoff
+                && result.is_ok()
+            {
+                probe(&mut writer, &waker);
+            }
+            (writer, result)
+        });
+        self.lane = Lane::Pending(step, task);
     }
 
     fn entry(
@@ -576,7 +597,6 @@ impl Mailbox {
     fn record(&mut self, step: Step, id: EntryId, data: EntryData, time: u64) {
         let preview = matches!(step, Step::Check(_));
         let start = matches!(step, Step::Start);
-        let handoff = self.monitor_handoff(&step).then(|| self.handoff.clone());
         self.launch(step, move |mut writer| async move {
             let result = async {
                 let command = Self::entry(&mut writer, id, data, time)?;
@@ -584,11 +604,6 @@ impl Mailbox {
                     return Ok(Outcome::Checked(command));
                 }
                 writer.publish(command).await?;
-                if let Some(waker) = handoff {
-                    // A cold Windows pipe read can require a blocking
-                    // task. Arm it before the receipt sits in the slot.
-                    probe(&mut writer, &waker);
-                }
                 if start {
                     writer
                         .view
@@ -601,12 +616,6 @@ impl Mailbox {
             .await;
             (writer, result)
         });
-    }
-
-    fn monitor_handoff(&self, step: &Step) -> bool {
-        matches!(step, Step::Start | Step::Tools(_) | Step::Select)
-            || matches!(step, Step::End(Disposition::Completed, _))
-                && self.pending().next().is_some()
     }
 
     fn end(&mut self, disposition: Disposition, time: u64) {
@@ -648,8 +657,7 @@ impl Mailbox {
         };
         // A confirmed change cannot be erased, but observe loss while its
         // receipt was queued before handing off work or an idle writer.
-        if matches!(&self.lane, Lane::Pending(step, _) if self.monitor_handoff(step))
-            && result.is_ok()
+        if matches!(&self.lane, Lane::Pending(step, _) if step.monitor_handoff()) && result.is_ok()
         {
             probe(&mut writer, Waker::noop());
         }
@@ -811,8 +819,11 @@ impl Mailbox {
             return Err(Reject::Busy);
         }
         match std::mem::replace(&mut self.lane, Lane::Stopped(None)) {
-            Lane::Ready(w) | Lane::Stopped(Some(w)) => {
+            Lane::Ready(mut w) | Lane::Stopped(Some(mut w)) => {
                 self.activation.0.cancel();
+                // Loss may have become observable since settlement,
+                // e.g. while waiting for held input to be discarded.
+                probe(&mut w, Waker::noop());
                 Ok(w)
             }
             _ => Err(Reject::Fenced),

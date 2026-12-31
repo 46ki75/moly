@@ -227,12 +227,10 @@ impl Mailbox {
         mut run: Box<Run>,
         task: impl AsyncFnOnce(&mut Run, &mut Writer) -> Result<Change, Failure> + Send + 'static,
     ) {
-        let handoff = self.handoff.clone();
         self.launch(Step::Tools(time), move |mut writer| async move {
-            let result = task(&mut run, &mut writer).await.map(|change| {
-                probe(&mut writer, &handoff);
-                Outcome::Tool(Box::new(Finished { run, change }))
-            });
+            let result = task(&mut run, &mut writer)
+                .await
+                .map(|change| Outcome::Tool(Box::new(Finished { run, change })));
             (writer, result)
         });
     }

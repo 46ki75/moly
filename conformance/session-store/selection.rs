@@ -64,6 +64,8 @@ async fn selection_receipt_survives_loss_but_the_claim_does_not() -> Test {
     let _closed = close_before_next(&mut m, &listener, loss).await?;
     assert!(matches!(next(&mut m).await?, Progress::Selected));
     queued_start::stopped(&mut m).await;
+    // Extraction probes again; verify the loss was already detected here.
+    assert!(matches!(&m.lane, Lane::Stopped(Some(w)) if w.is_fenced()));
     let writer = m.take_writer()?;
     assert!(writer.is_fenced() && writer.pending.is_none());
     assert!(writer.view.grant.summary.head.is_none());

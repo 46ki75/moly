@@ -44,11 +44,22 @@ pub(in crate::core::recording::owned) fn allow(
 }
 
 async fn open(scenario: &str, argument: String) -> Test<Mailbox> {
+    open_with_marker(scenario, argument, None).await
+}
+
+async fn open_with_marker(
+    scenario: &str,
+    argument: String,
+    marker: Option<&std::path::Path>,
+) -> Test<Mailbox> {
     let session = SessionId::new();
     let mut command = child::fixture("mailbox.py").await?;
     command
         .args
         .extend([session.to_string(), scenario.into(), argument]);
+    if let Some(path) = marker {
+        command.args.push(path.to_str().ok_or("marker")?.into());
+    }
     let binding = Config {
         command,
         namespace: "fixture".into(),

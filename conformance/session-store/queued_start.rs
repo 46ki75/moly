@@ -3,6 +3,9 @@ use super::*;
 use crate::core::{queued_tools::config, recording::Refusal};
 use moly_protocol::{MessageId, MessageMode, MessageSend, MessageState};
 
+#[path = "idle_handoff.rs"]
+mod idle_handoff;
+
 fn add(m: &mut Mailbox, text: &str) -> Test<MessageId> {
     let Lane::Ready(writer) = &m.lane else {
         return Err("no running turn".into());
