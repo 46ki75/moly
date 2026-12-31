@@ -132,6 +132,59 @@ fn open(dir: &File, name: &str, write: bool) -> Result<Option<File>, Code> {
     Ok(Some(file))
 }
 
+fn open_root(root: &Path) -> Result<File, Code> {
+    if !root.is_absolute() {
+        return Err(Code::InvalidParams);
+    }
+    let parent: File = fs::openat2(
+        fs::CWD,
+        root,
+        DIRECTORY,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(errno)?
+    .into();
+    private_directory(&parent)?;
+    Ok(parent)
+}
+
+// As in Files::bind, the caller supplies a validated MSSP namespace component.
+fn open_namespace(parent: &File, namespace: &str) -> Result<Option<File>, Code> {
+    let dir = match fs::openat2(parent, namespace, DIRECTORY, Mode::empty(), CHILD) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(errno(error)),
+    };
+    private_directory(&dir)?;
+    Ok(Some(dir))
+}
+
+fn transaction(dir: &File) -> Result<File, Code> {
+    // Short transaction lock, separate from lifetime ownership. Readers
+    // can inspect an owned session but never an append in progress.
+    let gate = File::from(fs::openat(dir, ".", DIRECTORY, Mode::empty()).map_err(errno)?);
+    gate.try_lock().map_err(|_| Code::Unavailable)?;
+    metadata(&gate, true)?;
+    Ok(gate)
+}
+
+// No MSSP route yet: opening for inspection must not create a missing
+// namespace, synchronize a recovered journal or acquire a lifetime claim.
+#[cfg(test)]
+fn inspect_existing(
+    root: &Path,
+    namespace: &str,
+    id: SessionId,
+    history: HistoryVersion,
+) -> Result<journal::Inspection, Code> {
+    let dir = open_namespace(&open_root(root)?, namespace)?.ok_or(Code::NotFound)?;
+    let _gate = transaction(&dir)?;
+    let file = open(&dir, &format!("{id}.jsonl"), false)?.ok_or(Code::NotFound)?;
+    open(&dir, &format!("{id}.lock"), false)?.ok_or(Code::Unavailable)?;
+    journal::inspect(BufReader::new(file), namespace, id, history)
+}
+
 struct Owner {
     claim: Claim,
     lock: File,
@@ -148,27 +201,12 @@ pub(super) struct Files {
 
 impl Files {
     pub fn bind(root: &Path, namespace: &str, history: HistoryVersion) -> Result<Self, Code> {
-        if !root.is_absolute() {
-            return Err(Code::InvalidParams);
-        }
-        let parent: File = fs::openat2(
-            fs::CWD,
-            root,
-            DIRECTORY,
-            Mode::empty(),
-            ResolveFlags::NO_SYMLINKS,
-        )
-        .map_err(errno)?
-        .into();
-        private_directory(&parent)?;
+        let parent = open_root(root)?;
         match fs::mkdirat(&parent, namespace, PRIVATE | Mode::XUSR) {
             Ok(()) | Err(Errno::EXIST) => (),
             Err(error) => return Err(errno(error)),
         }
-        let dir = fs::openat2(&parent, namespace, DIRECTORY, Mode::empty(), CHILD)
-            .map_err(errno)?
-            .into();
-        private_directory(&dir)?;
+        let dir = open_namespace(&parent, namespace)?.ok_or(Code::Unavailable)?;
         parent.sync_all().map_err(|_| Code::Unavailable)?;
         Ok(Self {
             history,
@@ -357,11 +395,7 @@ impl Files {
     }
 
     pub fn execute(&mut self, command: &Command) -> Result<Response, Code> {
-        // Short transaction lock, separate from lifetime ownership. Readers
-        // can inspect an owned session but never an append in progress.
-        let gate = File::from(fs::openat(&self.dir, ".", DIRECTORY, Mode::empty()).map_err(errno)?);
-        gate.try_lock().map_err(|_| Code::Unavailable)?;
-        metadata(&gate, true)?;
+        let _gate = transaction(&self.dir)?;
         match command {
             Command::Create {
                 session_id,

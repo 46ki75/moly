@@ -101,12 +101,12 @@ fn verify_cuts(history: HistoryVersion) -> Result<(), Code> {
         let input = &data[..len];
         if len < header {
             assert!(matches!(
-                scan(input, "a", ID, history, MAX_SNAPSHOT_BYTES),
+                inspect(input, "a", ID, history),
                 Err(Code::Corrupt)
             ));
             continue;
         }
-        let (j, complete) = scan(input, "a", ID, history, MAX_SNAPSHOT_BYTES)?;
+        let inspection = inspect(input, "a", ID, history)?;
         let (end, rev, head) = if len == data.len() {
             (len, 8, None)
         } else if len >= first {
@@ -114,14 +114,54 @@ fn verify_cuts(history: HistoryVersion) -> Result<(), Code> {
         } else {
             (header, 0, None)
         };
-        assert_eq!(j.bytes, end);
-        assert!(j.tree.revision == Revision(rev) && j.tree.head == head);
-        assert_eq!(complete, len == end);
-        if complete {
-            load(input, "a", ID, history)?;
-        } else {
+        let view = match inspection {
+            Inspection::Intact(view) if len == end => view,
+            Inspection::LaterWritesMayBeLost(view) if len > end => view,
+            _ => panic!("wrong recovery status at cut {len}"),
+        };
+        assert_eq!(view.verified_bytes, end);
+        assert!(view.revision == Revision(rev) && view.head == head);
+        let expected = load(&input[..end], "a", ID, history)?;
+        assert!(view.header == expected.tree.header && view.entries == expected.tree.entries);
+        if len > end {
             assert!(matches!(load(input, "a", ID, history), Err(Code::Corrupt)))
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_warning_requires_a_bounded_tail_and_actual_eof() -> Result<(), Code> {
+    struct Fail;
+    impl Read for Fail {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("injected"))
+        }
+    }
+
+    let mut data = bytes([create(), append()])?;
+    let end = data.len();
+    for len in [0, 1, MAX_LINE] {
+        data.resize(end + len, b'x');
+        let failed = std::io::BufReader::new(data.as_slice().chain(Fail));
+        assert!(matches!(
+            inspect(failed, "a", ID, HistoryVersion::V1),
+            Err(Code::Unavailable)
+        ));
+    }
+    let Inspection::LaterWritesMayBeLost(view) =
+        inspect(data.as_slice(), "a", ID, HistoryVersion::V1)?
+    else {
+        panic!("maximum unterminated line");
+    };
+    assert_eq!(view.verified_bytes, end);
+    for &suffix in b"x\n" {
+        data.truncate(end + MAX_LINE);
+        data.push(suffix);
+        assert!(matches!(
+            inspect(data.as_slice(), "a", ID, HistoryVersion::V1),
+            Err(Code::Corrupt)
+        ));
     }
     Ok(())
 }
@@ -228,9 +268,14 @@ fn rechecksummed_root_selection_cannot_hide_an_unfinished_run() -> Result<(), Co
         "data":{"kind":"start","text":"next"}})
         .to_string(),
     );
-    let data = bytes([create_for(history), first_entry(history), second])?;
+    let mut data = bytes([create_for(history), first_entry(history), second])?;
     assert!(matches!(
         load(data.as_slice(), "a", ID, history),
+        Err(Code::Corrupt)
+    ));
+    data.push(b'{');
+    assert!(matches!(
+        inspect(data.as_slice(), "a", ID, history),
         Err(Code::Corrupt)
     ));
     Ok(())
@@ -264,8 +309,14 @@ fn verify_each_cut_even_if_the_final_projection_would_be_valid() -> Result<(), C
         vec![create(), append(), change(5, 4, 8, None, Some(6))],
         vec![create(), create()],
     ] {
+        let mut invalid = bytes(records)?;
         assert!(matches!(
-            load(bytes(records)?.as_slice(), "a", ID, HistoryVersion::V1),
+            load(invalid.as_slice(), "a", ID, HistoryVersion::V1),
+            Err(Code::Corrupt)
+        ));
+        invalid.push(b'{');
+        assert!(matches!(
+            inspect(invalid.as_slice(), "a", ID, HistoryVersion::V1),
             Err(Code::Corrupt)
         ));
     }
@@ -275,6 +326,10 @@ fn verify_each_cut_even_if_the_final_projection_would_be_valid() -> Result<(), C
     data.pop();
     assert!(matches!(
         load(data.as_slice(), "a", ID, HistoryVersion::V1),
+        Err(Code::Corrupt)
+    ));
+    assert!(matches!(
+        inspect(data.as_slice(), "a", ID, HistoryVersion::V1),
         Err(Code::Corrupt)
     ));
     let mut future = create();

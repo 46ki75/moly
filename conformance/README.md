@@ -106,7 +106,10 @@ history v2 recovery preserves unanswered attempts across restart and rewind.
 A lost reply and an MSSP v1 writer exercise v2 grant accounting across restarts.
 Unit tests cover file and directory policies, publication and recovery sync
 errors, every byte cut of a small journal in each format
-and invalid histories with correct checksums. These are not tests of
+and invalid histories with correct checksums. Private
+[inspection cases](../crates/moly-store/src/files/tests/inspection.rs)
+check read-only access to a verified prefix with a loss warning, including
+a torn tool result. Neither MSSP version exposes this path. These are not tests of
 power loss, hostile replacement, storage hardware or live Agent Server saving.
 
 Run `cargo test --locked -p moly-store-client` for the internal process host.

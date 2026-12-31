@@ -375,7 +375,15 @@ with cross-process claims and synchronized append-only commits. It
 requires an explicit private root and never falls back to memory. Both
 backends validate the full proposed snapshot in the negotiated format
 before publication, including v2 run order on unselected branches.
-Neither the CLI nor the running Agent Server starts either mode yet.
+
+The Linux scanner constructs an appendable journal only after a complete
+scan. For a known ID, a conformance-only path opens an existing namespace
+without creating it. It holds the ordinary transaction lock and reads a
+private journal with a valid sidecar. A bounded unterminated last line
+after a verified creation yields a distinct possible-loss warning with the
+last verified byte offset, revision, head and original records. This view
+has no claim or append state. Ordinary MSSP operations still reject torn
+journals. Neither the CLI nor the running Agent Server starts either mode yet.
 
 The internal `moly-store-client` is reserved for the Agent Server. The
 Agent Server links it only for conformance; no product binary uses it.
