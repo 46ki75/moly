@@ -1,5 +1,5 @@
 //! Test-only display policy for fresh plans.
-use super::Plan;
+use super::{Plan, Workspace};
 use std::io::Write;
 
 #[path = "../../../../conformance/session-store/cli_notice.rs"]
@@ -11,12 +11,6 @@ mod tests;
 enum Destination {
     Jsonl(String),
     Other(String),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Workspace<'a> {
-    directory: &'a str,
-    group: &'a str,
 }
 
 struct Locations<'a> {

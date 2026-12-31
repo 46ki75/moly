@@ -974,6 +974,27 @@ Group rows by accepted, uncertain or absent user input, independently
 of titles and blockers. The fixture models neither title generation
 nor listing acquisition, pagination, interactive input or authorization.
 
+### Continuation workspace policy (conformance only)
+
+The [CLI fixture](../crates/moly/src/saving/location.rs) checks
+[where a saved conversation would continue](session-store.md#where-would-it-run).
+It assumes one authorized session in one binding and an immutable proposal
+with exact Agent Server directory and group, not the CLI launch directory.
+Inspection needs neither a proposal nor confirmation. For a changed directory
+or group, or an unknown original directory, display the session ID and both
+locations, identifying unknown fields. Quote and escape the values. Require
+an affirmative answer after flushing the prompt. The check remembers nothing
+and grants no authority.
+
+The [v3 queue](protocol.md#steering-and-follow-ups) shows why a current
+configuration lookup cannot supply that proposal. If two untargeted steers
+queue during run A, the first can start run B on completion of A. The second
+can then enter B after a tool batch. It uses B's execution directory, not
+necessarily A's, its own send-time directory or the current global setting.
+A future Server must ensure that the actual execution location is covered
+by the check. The fixture does not resolve paths, bind a response to live
+Server state, handle queued delivery or replace permission and recovery checks.
+
 ## Deliberate limits and pressure points
 
 - No Daemon yet: no Agent Server adoption, Daemon supervision/restart, or scheduler.

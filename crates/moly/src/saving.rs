@@ -4,11 +4,18 @@ use moly_client::protocol::store::discovery::MAX_WORKSPACE_BYTES;
 use std::{ffi::OsString, path::PathBuf};
 
 mod latest;
+mod location;
 mod notice;
 mod picker;
 
 #[path = "../../../conformance/session-store/cli_saving.rs"]
 mod tests;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Workspace<'a> {
+    directory: &'a str,
+    group: &'a str,
+}
 
 fn workspace_key(value: Option<&str>) -> Option<&str> {
     value.filter(|s| (1..=MAX_WORKSPACE_BYTES).contains(&s.len()))

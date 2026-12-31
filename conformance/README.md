@@ -86,6 +86,13 @@ acceptance facts with synthetic titles and workspace groups. They check
 masking, explicit reveal, separate empty and uncertain sections, quoting
 and failed output. There is no runtime `--continue` or picker.
 
+The [workspace tests](session-store/cli_location.rs) check a single
+proposed execution location with injected answers and memory sinks.
+They do not resume a session. Separately, the [v3 queue tests](state-transitions/messages.rs)
+use two Clients, a standalone Server, the bundled Provider and loopback
+HTTP. They check which directory the bundled file reader uses when an
+untargeted steer joins a run started by an earlier queued message.
+
 ## Session Store protocol
 
 Run `cargo test --locked -p moly-protocol --test store` with Python 3.9+
