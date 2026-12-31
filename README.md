@@ -56,7 +56,8 @@ terminology aliases Agent Server.
   Not a user-facing SDK or a Store implementation.
 - `moly-store`: binary-only [volatile](docs/session-store-protocol.md#volatile-reference-implementation)
   and [Linux JSONL](docs/session-store-protocol.md#linux-jsonl-implementation)
-  implementations; not a saved-session CLI.
+  implementations, including a separate [read-only Linux discovery channel](docs/session-store-protocol.md#linux-discovery-channel).
+  Not a saved-session CLI.
 - `moly-server`: standalone Agent Server; agentic-loop Core, credential authority,
   MPP host adapter, executors, and Agent Server transport are private modules.
 - `moly-provider-openai`: replaceable STDIO Provider executable; owns Chat Completions

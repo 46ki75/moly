@@ -5,8 +5,18 @@ use std::{path::Path, process::Command};
 
 #[test]
 fn filesystem_ownership_and_crash_recovery() -> std::io::Result<()> {
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/session-store/filesystem.py");
+    run("filesystem.py")
+}
+
+#[test]
+fn read_only_discovery_and_immutable_inspection() -> std::io::Result<()> {
+    run("discovery.py")
+}
+
+fn run(name: &str) -> std::io::Result<()> {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance/session-store")
+        .join(name);
     let root = tempfile::tempdir()?;
     let status = Command::new("python3")
         .env_clear()

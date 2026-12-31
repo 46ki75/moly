@@ -175,8 +175,8 @@ of an RPC ID, claim, connection or tool call. Serialize decisions per session:
 The [experimental Linux implementation](session-store-protocol.md#linux-jsonl-implementation)
 supports v1 and v2 trees independently of the runtime. The table below describes
 the [recovery and discovery target](https://github.com/46ki75/moly/issues/68#issuecomment-8240702323).
-Only the separate [discovery codec](session-store-protocol.md#read-only-discovery-v1)
-can represent a recovery warning or a mixed page of healthy and damaged
+Only the separate [Linux discovery channel](session-store-protocol.md#linux-discovery-channel)
+can report a recovery warning or a mixed page of healthy and damaged
 sessions. Ordinary MSSP v1/v2 reads and listings that encounter a torn
 journal still fail closed.
 
@@ -213,7 +213,7 @@ durability acknowledgment. Even if the last line appears parseable, without
 its LF the entire change is outside the verified boundary.
 
 For [workspace discovery](#choosing-a-saved-session), the
-[private Linux catalog](../crates/moly-store/src/files/catalog.rs) tests
+[private Linux catalog](../crates/moly-store/src/files/catalog.rs) supports
 exact matching of supplied hints, not how a host identifies a workspace
 or chooses an association at creation. If damage prevents verification,
 signal the gap without including unmatched IDs in scoped results. Keep
@@ -451,8 +451,8 @@ trees. A checkpoint is separate again.
 
 The [wire conformance tests](../conformance/README.md#session-store-protocol)
 cover both history versions with a non-Rust peer and both bundled backends.
-Implement the [approved read-only path](https://github.com/46ki75/moly/issues/68#issuecomment-8244574338)
-through the Store, Agent Server and Rust Client SDK before separately
+Extend the [approved read-only path](https://github.com/46ki75/moly/issues/68#issuecomment-8244574338)
+through the Agent Server and Rust Client SDK before separately
 enabling persistence. Only an explicit request may launch a trusted local
 Store. Negotiate before disclosing configuration, use no credentials and
 never create a namespace on discovery.

@@ -113,19 +113,13 @@ def summary(revision):
 
 
 @contextmanager
-def store(root, namespace="fixture", *, umask=-1, history_version=1, protocol=1):
-    child = subprocess.Popen([sys.argv[1], "--jsonl"], env={}, cwd=root, umask=umask,
+def process(root, mode, *, umask=-1):
+    child = subprocess.Popen([sys.argv[1], mode], env={}, cwd=root, umask=umask,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL)
     with child.stdin, child.stdout:
         try:
-            peer = Peer(child)
-            versions = dict(protocol_version=protocol, history_version=history_version)
-            assert peer.call("initialize", versions) == dict(role="session_store", **versions)
-            config = dict(namespace=namespace, options=dict(root=str(root)), credential=None)
-            binding = dict(namespace=namespace, durability="process_crash")
-            assert peer.call("configure", config) == binding
-            yield peer
+            yield Peer(child)
             if child.returncode is None:
                 child.stdin.close()
                 assert child.wait(timeout=TIMEOUT) == 0
@@ -133,6 +127,17 @@ def store(root, namespace="fixture", *, umask=-1, history_version=1, protocol=1)
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=TIMEOUT)
+
+
+@contextmanager
+def store(root, namespace="fixture", *, umask=-1, history_version=1, protocol=1):
+    with process(root, "--jsonl", umask=umask) as peer:
+        versions = dict(protocol_version=protocol, history_version=history_version)
+        assert peer.call("initialize", versions) == dict(role="session_store", **versions)
+        config = dict(namespace=namespace, options=dict(root=str(root)), credential=None)
+        binding = dict(namespace=namespace, durability="process_crash")
+        assert peer.call("configure", config) == binding
+        yield peer
 
 
 def contention(root):
@@ -221,24 +226,30 @@ def inherited_umask(root):
             restarted.write("commit", dict(APPEND, claim=claim))
 
 
+@contextmanager
+def descriptor_limit(peer, free):
+    # Change only this idle, disposable child's soft limit. Account for holes.
+    pid = peer.child.pid
+    opened = {int(item.name) for item in Path(f"/proc/{pid}/fd").iterdir()}
+    limit = sorted(set(range(len(opened) + free + 1)) - opened)[free]
+    before = resource.prlimit(pid, resource.RLIMIT_NOFILE)
+    resource.prlimit(pid, resource.RLIMIT_NOFILE, (limit, before[1]))
+    try:
+        yield
+    finally:
+        resource.prlimit(pid, resource.RLIMIT_NOFILE, before)
+
+
 def descriptor_pressure(root):
     with store(root) as writer, store(root) as contender:
         writer.write("create", CREATE)
         claim = writer.acquire("0")
-        pid = writer.child.pid
-        # Leave one free slot for the directory gate but none to reopen the
-        # lifetime lock. Change only this idle, disposable child's soft limit.
-        opened = {int(item.name) for item in Path(f"/proc/{pid}/fd").iterdir()}
-        limit = next(n for n in range(len(opened) + 1) if n not in opened) + 1
-        before = resource.prlimit(pid, resource.RLIMIT_NOFILE)
-        resource.prlimit(pid, resource.RLIMIT_NOFILE, (limit, before[1]))
-        try:
+        # Leave one slot for the directory gate but none to reopen the lifetime lock.
+        with descriptor_limit(writer, 1):
             other = str(UUID(int=9))
             writer.call("commit", dict(APPEND, claim=other), "stale_owner")
             writer.call("commit", dict(APPEND, claim=claim), "unavailable")
             contender.call("acquire", SESSION, "in_use")
-        finally:
-            resource.prlimit(pid, resource.RLIMIT_NOFILE, before)
         writer.write("commit", dict(APPEND, claim=claim))
         contender.check_view("1")
 

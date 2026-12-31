@@ -171,15 +171,12 @@ enum Ending {
     Unterminated,
 }
 
-// The conformance-only consumer keeps the warning separate from normal
-// inspection replies. Neither variant exposes a Journal, Tree or claim.
-#[cfg(test)]
+// Neither read-only variant exposes a Journal, Tree or claim.
 pub(super) enum Inspection {
     Intact(View),
     LaterWritesMayBeLost(View),
 }
 
-#[cfg(test)]
 pub(super) struct View {
     pub verified_bytes: usize,
     pub revision: Revision,
@@ -188,7 +185,6 @@ pub(super) struct View {
     pub entries: Vec<String>,
 }
 
-#[cfg(test)]
 pub(super) fn inspect(
     reader: impl BufRead,
     namespace: &str,

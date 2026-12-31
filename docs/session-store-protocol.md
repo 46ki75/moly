@@ -15,11 +15,11 @@ MPP v2 and [conversation history v1](conversation-history.md) are unchanged.
 
 The executable Python stdio peer is a conformance fixture for synthetic inputs
 only. It does not establish crash durability or coordination across processes.
-The separate Rust executable implements the modes below. Both bundled modes
+The Rust executable implements the modes below. Both bundled writer modes
 and the Python peer support either MSSP version with either history v1 or
 [history v2](conversation-history-v2.md), one negotiated pair per channel.
 There is no Agent Server integration or CLI save/resume yet.
-For the separate codec-only profile see [read-only discovery v1](#read-only-discovery-v1).
+For the separate Linux reader see [read-only discovery v1](#read-only-discovery-v1).
 See the [Session Store proposal](session-store.md) for future product behavior.
 
 ## Volatile reference implementation
@@ -70,7 +70,7 @@ The filesystem is responsible for preserving successfully synchronized
 data and previously written bytes when a process dies during append.
 
 The root and its namespace subdirectory must be owned by the effective
-user with mode 0700. The dedicated JSONL process sets umask 0077 and
+user with mode 0700. The `--jsonl` writer process sets umask 0077 and
 creates the namespace if absent. It never changes permissions on existing
 files or directories. Reject symlinks in the root path; resolve children
 relative to pinned descriptors without following symlinks or crossing
@@ -92,7 +92,7 @@ by the record's compact UTF-8 JSON bytes. Require the exact encoding.
 The version-1 creation record binds namespace, session, operation and
 original header. This journal version is independent of the history
 version in the header. Both history formats use the same filenames and
-locks. Prefer separate namespaces: discovery fails if it encounters a
+locks. Prefer separate namespaces: ordinary `store.list` fails if it encounters a
 session in the other format. Each commit records the operation ID, base and new
 revisions, nullable head and exact entry strings, never a claim or RPC.
 The chain detects accidental changes, not a forged history or removal of
@@ -110,7 +110,7 @@ Synchronize recovered data on acquisition and before duplicate receipts;
 a failed sync after possible publication is `uncertain`. No automatic
 repair. Ordinary operations on a torn journal return `corrupt`, including
 discovery of that journal. The scanner can verify a complete prefix, but
-neither MSSP version can report its boundary with a loss warning. Do **not** interpret
+only the [separate reader](#linux-discovery-channel) can report the loss warning. Do **not** interpret
 failure as absence or try to append to the damaged file.
 
 In addition to the MSSP limits, allow 100,000 commits per journal, 4 MiB
@@ -419,8 +419,9 @@ alone cannot establish safe run boundaries or resolve unknown tool outcomes.
 ## Read-only discovery v1
 
 This separate [wire profile](../conformance/schemas/session-store-discovery-v1.json)
-has a Rust codec (`moly_protocol::store::discovery`), not yet a Store
-implementation or Agent Server API. It does **not** extend a writer channel.
+has a Rust codec (`moly_protocol::store::discovery`) and a standalone
+[Linux implementation](#linux-discovery-channel), not yet an Agent Server
+API. It does **not** extend a writer channel.
 MSSP v1/v2 methods, replies and failure behavior above are unchanged.
 
 Use the same [framing and correlation](#version-and-channel), [values and
@@ -436,6 +437,32 @@ its ID. Never switch profiles or downgrade.
 | `store.discovery.list` | `List` | `Listed` |
 | `store.discovery.inspect` | `Session` | `Inspected` |
 | `store.discovery.read` | `Read` | `Page` |
+
+### Linux discovery channel
+
+Launch `moly-store --jsonl-discovery` on Linux only. This mode accepts
+discovery v1 with either history format and has no writer dispatch.
+Use the [JSONL root option, file policies and filesystem assumptions](#linux-jsonl-implementation)
+with an **existing** root and namespace. Omit the credential field entirely.
+The other modes reject discovery methods. No Agent Server or Client SDK
+starts this mode yet.
+
+The reader checks the namespace under the ordinary transaction lock on
+each list or inspection. Listing charges candidate and journal size budgets
+even for filtered and damaged journals. Unsafe files, missing sidecars and
+foreign history formats are local problems; a malformed journal filename
+or unexpected I/O error fails the page. A nonblocking shared lock probe
+on the read-only sidecar reports advisory availability. Release any probe
+lock before leaving the transaction. Neither lock lasts between calls.
+
+Inspection validates once. After returning the header, retain at most one
+view and its verified entries in memory, subject to the 64 MiB history
+limit (not a bound on process memory). Reads use only that snapshot,
+even after a concurrent commit. A new inspection replaces it, never a list.
+An unsuccessful inspection discards it. This implementation also expires
+the snapshot on any malformed parameters rejected by the decoder, which
+cannot always identify the attempted operation. Close the channel to free
+the snapshot. There is no automatic repair or fresh durability acknowledgment.
 
 ### Establishing a discovery channel
 

@@ -26,8 +26,9 @@ use std::{
 };
 use uuid::Uuid;
 
-#[cfg(test)]
 mod catalog;
+mod reader;
+pub(super) use reader::channel as discovery_channel;
 #[cfg(test)]
 mod tests;
 
@@ -133,6 +134,23 @@ fn open(dir: &File, name: &str, write: bool) -> Result<Option<File>, Code> {
         return Err(Code::Unavailable);
     }
     Ok(Some(file))
+}
+
+pub(super) fn root_path(options: &serde_json::Value) -> Result<&Path, Code> {
+    let params = options.as_object().ok_or(Code::InvalidParams)?;
+    options["root"]
+        .as_str()
+        .filter(|s| params.len() == 1 && !s.contains('\0'))
+        .map(Path::new)
+        .ok_or(Code::InvalidParams)
+}
+
+fn probe(file: &File) -> Availability {
+    match file.try_lock_shared() {
+        Ok(()) => Availability::Available,
+        Err(TryLockError::WouldBlock) => Availability::InUse,
+        Err(_) => Availability::Unknown,
+    }
 }
 
 fn open_root(root: &Path) -> Result<File, Code> {
@@ -261,11 +279,7 @@ impl Files {
         let Ok(file) = self.lock(id) else {
             return Availability::Unknown;
         };
-        match file.try_lock_shared() {
-            Ok(()) => Availability::Available,
-            Err(TryLockError::WouldBlock) => Availability::InUse,
-            Err(_) => Availability::Unknown,
-        }
+        probe(&file)
     }
 
     fn create(&self, id: SessionId, op: OperationId, header: &str) -> Result<Reply, Code> {

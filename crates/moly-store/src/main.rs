@@ -1,4 +1,4 @@
-//! Bundled MSSP v1/v2 Stores. Mode selection is explicit; no fallback.
+//! Bundled MSSP v1/v2 Stores and a separate Linux discovery channel. Mode selection is explicit; no fallback.
 use moly_protocol::store::{
     Code, Command, Durability, Error, HistoryVersion, MAX_FRAME_BYTES, Phase, Protocol, Reply,
     Request, Response, encode_error,
@@ -47,11 +47,11 @@ impl Backend {
             Self::Memory(_) => Err(Code::InvalidParams),
             #[cfg(target_os = "linux")]
             Self::Jsonl { store } => {
-                let root = options["root"]
-                    .as_str()
-                    .filter(|s| params.len() == 1 && !s.contains('\0'))
-                    .ok_or(Code::InvalidParams)?;
-                *store = Some(files::Files::bind(root.as_ref(), namespace, history)?);
+                *store = Some(files::Files::bind(
+                    files::root_path(options)?,
+                    namespace,
+                    history,
+                )?);
                 Ok(())
             }
             #[cfg(not(target_os = "linux"))]
@@ -65,7 +65,7 @@ impl Backend {
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
-    let backend = match (args.next().as_deref().and_then(|s| s.to_str()), args.next()) {
+    let mut backend = match (args.next().as_deref().and_then(|s| s.to_str()), args.next()) {
         (Some("--memory"), None) => Backend::Memory(None),
         (Some("--jsonl"), None) => {
             // This dedicated process creates only private directories and
@@ -77,21 +77,61 @@ fn main() -> ExitCode {
                 store: None,
             }
         }
+        #[cfg(target_os = "linux")]
+        (Some("--jsonl-discovery"), None) => return serve(files::discovery_channel()),
         _ => {
+            #[cfg(target_os = "linux")]
+            eprintln!("Usage: moly-store --memory | --jsonl | --jsonl-discovery");
+            #[cfg(not(target_os = "linux"))]
             eprintln!("Usage: moly-store --memory | --jsonl");
             return ExitCode::FAILURE;
         }
     };
-    match serve(backend, io::stdin().lock(), io::stdout().lock()) {
+    let mut negotiated: Option<(Protocol, Phase)> = None;
+    serve(|line, previous| {
+        let call = match negotiated {
+            None => Request::decode_offer(line, previous),
+            Some((protocol, phase)) => protocol.decode(line, phase, previous),
+        }?;
+        let reply = dispatch(&mut backend, &call).map_err(|code| Error::Rejected {
+            id: call.id(),
+            code,
+        })?;
+        match reply {
+            Response::Standard(Reply::Initialized { .. }) => {
+                negotiated = Some((call.protocol(), Phase::Initialized))
+            }
+            Response::Standard(Reply::Configured { .. }) => {
+                negotiated = Some((call.protocol(), Phase::Configured))
+            }
+            _ => {}
+        }
+        Ok(Outbound {
+            id: call.id(),
+            frame: call.encode_response(&reply, Some(backend.durability())),
+        })
+    })
+}
+
+// A local encoding failure is a process error, not malformed input or a refusal.
+struct Outbound {
+    id: u32,
+    frame: Result<Vec<u8>, Error>,
+}
+
+fn serve(exchange: impl FnMut(&[u8], u32) -> Result<Outbound, Error>) -> ExitCode {
+    match frames(exchange, io::stdin().lock(), io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(()) => ExitCode::FAILURE,
     }
 }
 
-fn serve(mut backend: Backend, mut input: impl BufRead, mut output: impl Write) -> Result<(), ()> {
-    // The process and channel have the same lifetime: one binding, one
-    // namespace, no child processes, background work or inherited sessions.
-    let mut negotiated: Option<(Protocol, Phase)> = None;
+// Share only the framed, correlated exchange loop, never dispatch or binding.
+fn frames(
+    mut exchange: impl FnMut(&[u8], u32) -> Result<Outbound, Error>,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> Result<(), ()> {
     let mut previous = 0;
     let mut line = Vec::new();
     loop {
@@ -104,35 +144,12 @@ fn serve(mut backend: Backend, mut input: impl BufRead, mut output: impl Write) 
         if line.pop() != Some(b'\n') {
             return Ok(());
         }
-        let request = match negotiated {
-            None => Request::decode_offer(&line, previous),
-            Some((protocol, phase)) => protocol.decode(&line, phase, previous),
-        };
-        let (id, reply) = match request {
-            Ok(call) => {
-                let result = dispatch(&mut backend, &call);
-                if let Ok(Response::Standard(reply)) = &result {
-                    match reply {
-                        Reply::Initialized { .. } => {
-                            negotiated = Some((call.protocol(), Phase::Initialized))
-                        }
-                        Reply::Configured { .. } => {
-                            negotiated = Some((call.protocol(), Phase::Configured))
-                        }
-                        _ => {}
-                    }
-                }
-                let bytes = match result {
-                    Ok(reply) => call.encode_response(&reply, Some(backend.durability())),
-                    Err(code) => encode_error(call.id(), code),
-                };
-                (call.id(), bytes)
-            }
-            Err(Error::Rejected { id, code }) => (id, encode_error(id, code)),
+        let (id, mut frame) = match exchange(&line, previous) {
+            Ok(Outbound { id, frame }) => (id, frame.map_err(|_| ())?),
+            Err(Error::Rejected { id, code }) => (id, encode_error(id, code).map_err(|_| ())?),
             Err(Error::InvalidFrame | Error::TooLarge) => return Ok(()),
         };
         previous = id;
-        let mut frame = reply.map_err(|_| ())?;
         frame.push(b'\n');
         output
             .write_all(&frame)

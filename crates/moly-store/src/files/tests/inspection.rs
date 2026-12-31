@@ -1,7 +1,7 @@
 use super::*;
 use catalog::Catalog;
-use journal::Inspection::{Intact, LaterWritesMayBeLost};
 use moly_protocol::history::EntryId;
+use moly_protocol::store::discovery::{Integrity, Item, Scope, View};
 use serde_json::json;
 
 fn fingerprint(path: &Path) -> (u64, u64, i64, i64, i64, i64, Vec<u8>) {
@@ -40,7 +40,7 @@ fn inspection_requires_an_existing_private_namespace_and_transaction() -> Result
     let sidecar = dir.join(format!("{id}.lock"));
     let saved = fingerprint(&journal);
     let lock = fingerprint(&sidecar);
-    assert!(matches!(inspect(), Ok(Intact(_))));
+    assert!(inspect()?.view.integrity == Integrity::Intact);
     assert!(saved == fingerprint(&journal) && lock == fingerprint(&sidecar));
     let mut other = Files::bind(path, "a", HistoryVersion::V1)?;
     assert!(matches!(acquire(&mut other, id), Err(Code::InUse)));
@@ -121,17 +121,18 @@ fn partial_result_leaves_the_exact_dispatch_visible_but_never_writable() -> Resu
             entries: vec![record],
         })?;
     }
-    let intact = catalog::Status::Intact {
-        revision: Revision(5),
-        head,
+    let intact = Item::Verified {
+        view: View {
+            session_id: id,
+            revision: Revision(5),
+            head,
+            count: 5,
+            integrity: Integrity::Intact,
+        },
+        availability: Availability::InUse,
     };
     let catalog = Catalog::open(path, "a", h)?;
-    assert!(
-        catalog
-            .page(catalog::Scope::All, None, 64)?
-            .rows
-            .contains(&(id, intact))
-    );
+    assert!(catalog.page(&Scope::All, None, 64)?.rows.contains(&intact));
     drop(writer);
     // Seed the fixture after writer exit. Even a missing final LF invalidates
     // the whole last commit, not just its terminator.
@@ -143,27 +144,34 @@ fn partial_result_leaves_the_exact_dispatch_visible_but_never_writable() -> Resu
     disk::write(&journal, data).expect("cut");
     let before = fingerprint(&journal);
     let lock = fingerprint(&sidecar);
-    let page = catalog.page(catalog::Scope::All, None, 64)?;
-    let warning = catalog::Status::LaterWritesMayBeLost {
-        verified_bytes: end,
+    let page = catalog.page(&Scope::All, None, 64)?;
+    let warning = View {
+        session_id: id,
         revision: Revision(4),
         head: Some(entry(4)),
+        count: 4,
+        integrity: Integrity::LaterWritesMayBeLost {
+            verified_bytes: end as u64,
+        },
     };
-    assert!(page.rows.contains(&(id, warning)));
-    assert!(page.rows.contains(&(
-        healthy,
-        catalog::Status::Intact {
+    assert!(page.rows.contains(&Item::Verified {
+        view: warning,
+        availability: Availability::Available
+    }));
+    assert!(page.rows.contains(&Item::Verified {
+        view: View {
+            session_id: healthy,
             revision: Revision(0),
-            head: None
-        }
-    )));
-    let LaterWritesMayBeLost(view) = catalog.inspect(id)? else {
-        panic!("missing loss warning");
-    };
-    assert_eq!(view.verified_bytes, end);
-    assert!(view.head == Some(entry(4)) && view.revision == Revision(4));
-    assert!(view.entries == records[..4]);
-    assert!(matches!(&original, Command::Create { header, .. } if *header == view.header));
+            head: None,
+            count: 0,
+            integrity: Integrity::Intact
+        },
+        availability: Availability::InUse,
+    }));
+    let checked = catalog.inspect(id)?;
+    assert!(checked.view == warning);
+    assert!(checked.entries == records[..4]);
+    assert!(matches!(&original, Command::Create { header, .. } if *header == checked.header));
     assert!(matches!(
         Catalog::open(path, "a", HistoryVersion::V1)?.inspect(id),
         Err(Code::Unsupported)
