@@ -139,13 +139,13 @@ Store honesty, detect silent remote lease loss or validate user consent.
 
 A [private mailbox](../crates/moly-server/src/core/recording/owned/mailbox.rs)
 exercises the [saved cancellation rules](session-store.md#cancellation-races)
-for a start and one synthetic final model response. It requires an owned,
-settled tree at a boundary. Its activation is an in-process identity, not
-a public address. It retains up to 1,024 nonzero submission IDs per live
-connection and activation, including early cancellations and rejected
-starts. A new scope is needed at exhaustion. Retire the scope on disconnect
-without cancelling the turn. The submission, live run, durable start entry
-and Store operation have separate identities.
+for successive starts with one synthetic final model response per turn.
+It requires an owned, settled tree at a boundary. Its activation is an
+in-process identity, not a public address. It retains up to 1,024 nonzero
+submission IDs per live connection and activation, including early
+cancellations and rejected starts. A new scope is needed at exhaustion.
+Retire the scope on disconnect without cancelling the turn. The submission,
+live run, durable start entry and Store operation have separate identities.
 
 The mailbox owns one writer, either idle or in one worker. The join handle
 ties a completion to the pending step; no second turn can replace it.
@@ -157,11 +157,31 @@ still live. A checked final proposal belongs to the exact
 installed view. If cancellation wins before the mailbox accepts it, discard
 the proposal. Otherwise record it and then the completed end. A rejected
 candidate instead leads to a failed end. An uncertain write stops the
-mailbox; take the writer for explicit reconciliation, never resume the
-old run automatically.
+mailbox; reconcile explicitly, never resume the old run automatically.
+
+The [queued-start proof](../crates/moly-server/src/core/messages/saved.rs)
+reuses v3 input validation, send-time configuration and the bounded priority
+list. It accepts test sends only during a confirmed running turn, not while
+idle or during a pending write. At a confirmed completed end, expire all
+targeted input and reserve the eligible head in the same mailbox transition.
+Recheck for observed ownership loss before doing so. A failure or cancellation
+holds pending input instead. The reserved item stays inspectable and charged
+against both limits but cannot be discarded. It has no Client submission ID.
+An exact internal run cancellation is distinct from discard and confers no
+public cancellation permission.
+
+Confirming a queued start consumes its reservation even if no work can
+follow. Definite nonpublication holds the input and stops automatic delivery;
+an uncertain receipt leaves it reserved. The stopped mailbox keeps its
+writer and reuses the worker slot for explicit reconciliation without
+requiring the user to discard held input. An unchanged exclusive base can
+rule out publication even if a later read fails. Hold the input in that
+case but keep the writer fenced. Even a recovered delivery cannot signal
+work or revive the mailbox. Pending or held input blocks ordinary
+writer extraction and remains volatile.
 
 This is test-only, not the live v3 session actor. It neither starts work
-nor handles tool steps, steering, queue delivery or Client notifications.
+nor handles tool steps, in-run steering or Client notifications.
 The host must retain the mailbox through settlement. Synchronous validation
 and Store I/O use a blocking worker per outstanding step in these tests;
 a runtime host must budget workers **and** pipe capacity, handle shutdown

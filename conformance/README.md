@@ -134,6 +134,10 @@ A [scripted child](session-store/mailbox.py) holds individual receipts or
 loses replies. [Linux cases](session-store/mailbox_linux.rs) check the
 private mailbox against real JSONL processes, including early cancellation,
 identity exhaustion, activation changes, scheduling and restored context.
+[Queued starts](session-store/queued_start.rs) exercise reservation, lost
+receipts, explicit reconciliation and observed ownership loss. The
+[Linux queue cases](session-store/queued_start_linux.rs) check priority,
+expiry, held limits and projected input order after reopening.
 Model completions and submission IDs are synthetic, not live IPC.
 
 ## Session Store experiment

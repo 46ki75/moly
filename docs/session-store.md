@@ -329,13 +329,14 @@ fork may bypass an open run or an unacknowledged effect on another branch.
 
 For saved sessions, reserve a queued message in the mailbox **before**
 submitting its acceptance write. Discard wins only before reservation.
-While reserved, expose delivery as unresolved and refuse discard rather
-than reporting success. A confirmed commit makes delivery irrevocable;
-publish it before any run cancellation terminal event, even if cancellation
-prevented inference. On definite noncommit hold the input for inspection;
-on uncertainty freeze progress until reconciliation. Do not resend. These
-intermediate states need a persistence-aware Client, not a new variant
-sent to old v3 peers.
+While reserved, keep the input charged against the queue's count and
+text limits so it can still be held without eviction. Expose delivery as
+unresolved and refuse discard rather than reporting success. A confirmed
+commit makes delivery irrevocable; publish it before any run cancellation
+terminal event, even if cancellation prevented inference. On definite
+noncommit hold the input for inspection; on uncertainty freeze progress
+until reconciliation. Do not resend. These intermediate states need a
+persistence-aware Client, not a new variant sent to old v3 peers.
 
 ### History evolution
 

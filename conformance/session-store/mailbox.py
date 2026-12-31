@@ -15,7 +15,13 @@ def records(ids, cancelled):
     # Reconstruct exact fixture bytes from IDs alone, including after restart.
     entries = []
     for i, identity in enumerate(ids):
-        if i == 0:
+        if i == 3:
+            timestamp = 30
+            data = dict(kind="start", text="queued")
+        elif i == 4:
+            timestamp = 40
+            data = dict(kind="end", run_id=ids[3], disposition="cancelled")
+        elif i == 0:
             timestamp = 10
             data = dict(kind="start", text="fixture")
         elif i == 1 and not cancelled:
@@ -36,16 +42,22 @@ def main():
     session, scenario, argument = sys.argv[1:]
     cancelled = scenario in {"cancel", "lose_cancel", "refuse_start"}
     loss = {"lose_start": 1, "lose_answer": 2, "lose_end": 3, "lose_cancel": 2,
-            "refuse_start": 1, "miss_end": 3}.get(scenario)
+            "refuse_start": 1, "miss_end": 3, "lose_queued": 4,
+            "miss_queued": 4, "miss_queued_page": 4}.get(scenario)
+    close_at = {"stdout_loss": 1, "queue_end_eof": 3, "queue_start_eof": 4}.get(scenario)
+    capacity = 6 if "queue" in scenario else 3
+    if scenario == "queue_full":
+        capacity = 5
     marker = Path(argument) if loss else None
     retry = marker is not None and marker.exists()
     ids = []
     if retry:
         operation, *ids = marker.read_text().split()
         assert len(ids) == loss
-        if scenario in {"refuse_start", "miss_end"}:
+        if scenario in {"refuse_start", "miss_end", "miss_queued", "miss_queued_page"}:
             ids.pop()  # Reacquisition at the old base proves nonpublication.
-    claim = peer["uid"](102 if retry else 101)
+    lost_retry = retry and marker.with_suffix(".retry").exists()
+    claim = peer["uid"](101 + int(retry) + int(lost_retry))
     rpc, params = receive("initialize")
     assert params == dict(protocol_version=2, history_version=2)
     reply(rpc, role="session_store", **params)
@@ -58,11 +70,18 @@ def main():
                              created_at_ms=0, scope="full_tree"))
     view = dict(session_id=session, revision=str(len(ids)), count=len(ids),
                 head=ids[-1] if ids else None)
-    reply(rpc, header=header, claim=claim, guaranteed_commits=3 - len(ids),
+    reply(rpc, header=header, claim=claim, guaranteed_commits=capacity - len(ids),
           summary=dict(availability="in_use", **view))
-    reply(peer["read_page"](view, 0), offset=0, entries=records(ids, cancelled),
+    read = peer["read_page"](view, 0)
+    if retry and scenario == "miss_queued_page" and not lost_retry:
+        marker.with_suffix(".retry").touch()
+        return
+    reply(read, offset=0, entries=records(ids, cancelled),
           next_offset=None, **view)
 
+    if scenario == "before_queued":
+        peer["block"]()
+        return
     if retry and len(ids) < loss:
         return peer["release"](session, claim)
 
@@ -84,11 +103,15 @@ def main():
                 reply(rpc, code="limit_exceeded")
                 sys.stdin.buffer.read(1)
             return
-        if scenario in {"cancel", "stdout_loss"} or (scenario == "complete" and n > 1):
+        if retry and scenario == "lose_queued" and not lost_retry:
+            marker.with_suffix(".retry").touch()
+            return
+        if (scenario == "cancel" or n == close_at or (scenario == "complete" and n > 1)
+                or (scenario == "queue" and n >= 3)):
             peer["block"]()
         reply(rpc, session_id=session, operation_id=operation,
               revision=str(n), durable_through=str(n))
-        if scenario == "stdout_loss":
+        if n == close_at:
             peer["block"]()
             os.close(1)
             peer["block"]()  # Keep the child alive until retirement.
@@ -96,7 +119,9 @@ def main():
         if scenario == "idle_loss":
             peer["block"]()
             return
-        if retry or n == (2 if cancelled else 3):
+        last = {"queue": 5, "queue_start_eof": 4, "lose_queued": 4,
+                "miss_queued": 4, "miss_queued_page": 4}.get(scenario, 2 if cancelled else 3)
+        if retry or n == last:
             return peer["release"](session, claim)
 
 
