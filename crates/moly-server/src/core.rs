@@ -15,6 +15,9 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+// Read-only worker ownership. Not yet reachable from Client requests.
+#[cfg(test)]
+mod discovery;
 mod guarded;
 mod messages;
 // Not a v3 entry point. Compile against the real Core under conformance
