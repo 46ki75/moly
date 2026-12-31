@@ -229,6 +229,13 @@ synthetic decisions on pinned inspections, acknowledgment and interrupted
 closure, including projection after reopening. They do not establish user
 consent or involve live activation, inference, tools or the CLI.
 
+The writer tests also check fork evidence after reconciliation and at
+zero remaining commits. [Linux fork fixtures](session-store/fork_linux.rs)
+check hidden blockers and mid-run selections. They seed small synthetic
+copies in separate private JSONL roots, then reopen them to compare
+original record bytes, provenance and projected context. These are not
+tests of atomic fork publication or deletion.
+
 The same command exercises [saved turn cancellation](session-store/mailbox.rs).
 A [scripted child](session-store/mailbox.py) holds individual receipts or
 loses replies. [Accepted-run cases](session-store/accepted.rs) distinguish

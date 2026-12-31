@@ -200,18 +200,7 @@ impl Mailbox {
     // Only for a newly reconciled, idle writer. Never use stored messages
     // as submissions or continue an open run from history.
     pub(in crate::core) fn new(writer: Writer) -> Result<Self, Unavailable> {
-        let reason = if writer.is_fenced() {
-            Some(Failure::Fenced)
-        } else {
-            match writer.view.recording.history.inspect() {
-                Ok(v) if v.at_boundary && v.open_run.is_none() && v.unacknowledged.is_none() => {
-                    None
-                }
-                Ok(_) => Some(Failure::Refused(Refusal::Invalid)),
-                Err(_) => Some(Failure::Inconsistent),
-            }
-        };
-        if let Some(reason) = reason {
+        if let Err(reason) = writer.settled_selection() {
             return Err(Unavailable {
                 reason,
                 writer: Box::new(writer),

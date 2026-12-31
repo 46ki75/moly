@@ -268,6 +268,21 @@ async fn lost_recovery_receipts_fence_decisions_until_explicit_reconciliation() 
 }
 
 #[tokio::test]
+async fn fork_retains_the_acknowledgment_even_after_spending_the_last_commit() -> Test {
+    let dir = tempfile::tempdir()?;
+    let mut writer = open("recovery_last", &dir.path().join("fork")).await?;
+    let pin = inspect_attempt(&writer)?;
+    writer.recover(pin, interrupt(SelectEnd), 42).await?;
+    assert_eq!(writer.view.grant.guaranteed_commits, 0);
+    let evidence = writer.fork_evidence()?;
+    assert_eq!(evidence.origin.entry_id, writer.view.grant.summary.head);
+    assert_eq!(evidence.entries.len(), 6);
+    assert!(evidence.entries == writer.view.entries);
+    writer.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn recovery_checks_remaining_commits_and_sequences_without_hiding_evidence() -> Test {
     let dir = tempfile::tempdir()?;
     for (scenario, revision, grant) in [
@@ -525,6 +540,7 @@ async fn exclusive_acquisition_proves_nonpublication_even_if_read_fails_before_a
     let dir = tempfile::tempdir()?;
     let marker = dir.path().join("other_owner");
     let mut writer = open("other_owner", &marker).await?;
+    assert_eq!(writer.fork_evidence()?.origin.entry_id, Some(id(2)));
     assert!(matches!(
         writer.commit(None, vec![]).await,
         Err(Failure::Store(Error::Uncertain))
@@ -536,13 +552,19 @@ async fn exclusive_acquisition_proves_nonpublication_even_if_read_fails_before_a
     assert!(
         writer.is_fenced() && writer.pending.is_some() && marker.with_extension("retry").exists()
     );
+    // Even a settled old branch cannot supply a fork during reconciliation.
+    assert!(matches!(writer.fork_evidence(), Err(Failure::Fenced)));
     // Another owner independently selected root. The peer expects only release.
     assert_eq!(writer.reconcile(None).await?, Reconciled::NotPublished);
     assert!(writer.pending.is_none() && !writer.is_fenced());
     assert_eq!(writer.view.grant.summary.revision.0, 3);
     assert!(writer.view.grant.summary.head.is_none());
     assert_eq!(writer.view.grant.guaranteed_commits, 7);
+    let root = writer.fork_evidence()?;
+    assert!(root.origin.entry_id.is_none() && root.entries.is_empty());
+    assert_eq!(root.origin.session_id, SessionId(id(100).0));
     writer.release().await?;
+    assert!(matches!(writer.fork_evidence(), Err(Failure::Fenced)));
     Ok(())
 }
 

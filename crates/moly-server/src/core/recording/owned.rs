@@ -3,7 +3,10 @@
 use super::{Recording, Refusal};
 use moly_protocol::{
     SessionId,
-    history::{EntryId, MAX_SNAPSHOT_BYTES},
+    history::{
+        EntryId, ForkOrigin, MAX_SNAPSHOT_BYTES,
+        v2::{EntryData, Inspection},
+    },
     store::{
         Claim, Command, Durability, Grant, HistoryVersion, MAX_ITEMS, OperationId, Protocol, Reply,
         Revision,
@@ -308,6 +311,12 @@ fn probe(writer: &mut Writer, waker: &Waker) {
     let _ = loss.poll(&mut Context::from_waker(waker));
 }
 
+/// Source records only. Neither a destination snapshot nor authority to copy.
+pub(in crate::core) struct ForkEvidence<'a> {
+    pub(in crate::core) origin: ForkOrigin,
+    pub(in crate::core) entries: Vec<&'a str>,
+}
+
 /// A pending command survives a dropped write future, not host process death.
 /// Keep this object outside the lifetime of any individual run or Client.
 pub(in crate::core) struct Writer {
@@ -368,6 +377,48 @@ impl Writer {
 
     pub(in crate::core) fn is_fenced(&self) -> bool {
         self.client.is_none()
+    }
+
+    fn settled_selection(&self) -> Result<Inspection<'_>, Failure> {
+        if self.is_fenced() {
+            return Err(Fenced);
+        }
+        let view = self
+            .view
+            .recording
+            .history
+            .inspect()
+            .map_err(|_| Inconsistent)?;
+        if !view.at_boundary || view.open_run.is_some() || view.unacknowledged.is_some() {
+            return Err(Refused(Refusal::Invalid));
+        }
+        Ok(view)
+    }
+
+    /// Preview the installed selection of an idle, reconciled writer.
+    pub(in crate::core) fn fork_evidence(&self) -> Result<ForkEvidence<'_>, Failure> {
+        let selection = self.settled_selection()?;
+        let selected: HashSet<_> = selection.selected.iter().map(|e| e.id).collect();
+        let history = &self.view.recording.history;
+        // Recording::load validates the original lines in sequence order.
+        // An acknowledgment is a sibling of the end, never its ancestor.
+        let entries = history
+            .entries
+            .iter()
+            .zip(&self.view.entries)
+            .filter(|(e, _)| match e.data {
+                EntryData::Acknowledge { dispatch_id } => selected.contains(&dispatch_id),
+                _ => selected.contains(&e.id),
+            })
+            .map(|(_, line)| line.as_str())
+            .collect();
+        Ok(ForkEvidence {
+            origin: ForkOrigin {
+                session_id: history.header.session_id,
+                entry_id: history.selection.head,
+            },
+            entries,
+        })
     }
 
     pub(in crate::core) async fn wait_for_loss(&mut self) -> Failure {

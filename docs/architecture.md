@@ -196,6 +196,21 @@ never moves the head. Closure explicitly keeps the old selection or selects
 the new end. The [history rules](conversation-history-v2.md#closure-and-unknown-outcomes)
 and recording budget still apply; no other execution evidence is created.
 
+The test-only `Writer::fork_evidence` previews the installed selection of
+an idle writer. Like mailbox admission, it requires an unfenced writer,
+a settled **whole tree** and a root or end selection. It borrows the
+original records in sequence order and identifies the immediate source
+session and branch point. Keep the ancestry and exactly the
+[acknowledgments](conversation-history-v2.md#closure-and-unknown-outcomes)
+of its dispatches. These administrative leaves can precede or follow an
+end. Ancestry alone loses them; a sequence prefix can also include
+unrelated branches. At the virtual root the record set is empty.
+
+This is source evidence only. It does not select a new head, check live
+work or consent, assign destination metadata, establish capacity, or
+publish a fork. Ordinary creation followed by commits would expose an
+incomplete copy. There is no runtime fork or deletion.
+
 No automatic restart, recreation, run continuation or tool retry. The
 host must monitor idle loss, keep the writer independent of run and
 Client lifetimes, and separately supply Store credentials. Pending commands
