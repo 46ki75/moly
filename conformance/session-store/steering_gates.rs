@@ -149,7 +149,12 @@ async fn cancellation_during_steer_write_or_queued_receipt_keeps_input_without_w
         }
         let work = t.m.turn.as_ref().ok_or("missing turn")?.work.child_token();
         assert!(!work.is_cancelled());
-        assert_eq!(t.m.cancel_run(t.run, 40)?, Cancellation::Stopping);
+        let (peer, _out) = Connection::new();
+        allow(&mut t.m, &peer)?;
+        assert_eq!(
+            t.m.cancel_accepted(&t.m.activation(), &peer, t.run, 40)?,
+            Cancellation::Stopping
+        );
         assert!(work.is_cancelled());
         t.unresolved();
         if gate.is_some() {

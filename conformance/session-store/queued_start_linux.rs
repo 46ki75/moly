@@ -174,6 +174,8 @@ async fn targets_expire_together_and_direct_cancellation_cannot_stop_the_next_ru
     let (c, _rx) = Connection::new();
     let (other, _other_rx) = Connection::new();
     let a = m.activation();
+    allow(&mut m, &c)?;
+    allow(&mut m, &other)?;
     let key = target(&a, &c, 1);
     let first = start(&mut m, key, 1).await?;
     let targeted = input(&f, Steer, "only first", Some(first));
@@ -268,6 +270,7 @@ async fn held_inputs_still_count_toward_both_limits_but_never_restart() -> Test 
     let mut m = Mailbox::new(f.open().await?)?;
     let (c, _rx) = Connection::new();
     let a = m.activation();
+    allow(&mut m, &c)?;
     let full = "β".repeat(32 * 1024);
     let assert_full = |m: &mut Mailbox| -> Test {
         let extra = input(&f, FollowUp, "x", None);

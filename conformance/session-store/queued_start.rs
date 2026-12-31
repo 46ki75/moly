@@ -36,7 +36,7 @@ async fn prepare(m: &mut Mailbox) -> Test<(MessageId, MessageId)> {
     Ok((first, other))
 }
 
-async fn first(m: &mut Mailbox) -> Test<(MessageId, MessageId)> {
+pub(super) async fn first(m: &mut Mailbox) -> Test<(MessageId, MessageId)> {
     let ids = prepare(m).await?;
     assert!(matches!(next(m).await?, Progress::Closing));
     assert_eq!(m.reserved(), None);

@@ -315,6 +315,13 @@ write, settle it. Publish committed input before the cancellation terminal
 event, without starting inference. Do not report a run or terminal event for
 an input that was never committed.
 
+Once the mailbox accepts a direct or queued start, [any authorized
+Client attached to that live session](https://github.com/46ki75/moly/issues/68#issuecomment-8240775414)
+may target its exact activation and run ID, even after the submitter
+disconnects. Check current attachment and cancellation permission at
+mailbox arbitration for both kinds of address. Never redirect a stale
+request to a newer run. A queued start has no Client submission ID.
+
 For a final answer, cancellation can win during validation. **Acceptance
 by the mailbox after preflight of both the answer and closure** freezes
 completion, not arrival of the model reply or a Store receipt. Cancellation
