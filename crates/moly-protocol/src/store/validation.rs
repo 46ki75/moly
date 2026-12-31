@@ -7,11 +7,20 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
-fn limit(n: u32) -> bool {
+pub(super) fn binding(namespace: &str, options: &Value) -> bool {
+    (1..=64).contains(&namespace.len())
+        && namespace
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && options.is_object()
+        && history::value_depth(options).is_ok()
+}
+
+pub(super) fn limit(n: u32) -> bool {
     (1..=MAX_ITEMS).contains(&(n as usize))
 }
 
-fn selection(head: Option<EntryId>, count: u32, revision: Revision) -> bool {
+pub(super) fn selection(head: Option<EntryId>, count: u32, revision: Revision) -> bool {
     count as usize <= MAX_ENTRIES
         && u64::from(count) <= revision.0
         && head.is_none_or(|id| count > 0 && !id.0.is_nil())
@@ -22,7 +31,26 @@ fn summary(item: &Summary) -> bool {
 }
 
 impl HistoryVersion {
-    fn header(self, text: &str, id: SessionId) -> bool {
+    // The same local entry checks apply to strict reads and warned inspection.
+    pub(super) fn page(
+        self,
+        revision: Revision,
+        count: u32,
+        offset: u32,
+        limit: u32,
+        entries: &[String],
+        next_offset: Option<u32>,
+    ) -> bool {
+        let end = offset as usize + entries.len();
+        entries.len() <= limit as usize
+            && end <= count as usize
+            && (!entries.is_empty() || offset == count)
+            && next_offset == (end < count as usize).then_some(end as u32)
+            // Leave room for one strictly later sequence per remaining entry.
+            && self.batch(entries, u64::from(offset), Revision(revision.0 - (count as usize - end) as u64))
+    }
+
+    pub(super) fn header(self, text: &str, id: SessionId) -> bool {
         if text.len() > MAX_RECORD_BYTES || text.contains(['\n', '\r']) {
             return false;
         }
@@ -93,15 +121,10 @@ impl Command {
                 credential,
                 options,
             } => {
-                (1..=64).contains(&namespace.len())
-                    && namespace
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                binding(namespace, options)
                     && credential
                         .as_ref()
                         .is_none_or(|text| (1..=MAX_CREDENTIAL_BYTES).contains(&text.len()))
-                    && options.is_object()
-                    && history::value_depth(options).is_ok()
             }
             Self::List { after, limit: n } => limit(*n) && after.is_none_or(|id| !id.0.is_nil()),
             Self::Create {
@@ -233,17 +256,18 @@ impl Request {
                     next_offset,
                 },
             ) => {
-                let end = *offset as usize + entries.len();
                 session_id == actual
                     && revision == pin
                     && start == offset
                     && selection(*head, *count, *pin)
-                    && entries.len() <= *limit as usize
-                    && end <= *count as usize
-                    && (!entries.is_empty() || offset == count)
-                    && *next_offset == (end < *count as usize).then_some(end as u32)
-                    // Leave room for one strictly later sequence per remaining entry.
-                    && self.history_version().batch(entries, u64::from(*offset), Revision(pin.0 - (*count as usize - end) as u64))
+                    && self.history_version().page(
+                        *pin,
+                        *count,
+                        *offset,
+                        *limit,
+                        entries,
+                        *next_offset,
+                    )
             }
             (
                 command,

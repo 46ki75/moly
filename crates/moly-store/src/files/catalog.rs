@@ -1,4 +1,4 @@
-//! Conformance only. No MSSP method can carry these warnings or scope a scan.
+//! Conformance only. MSSP v1/v2 cannot carry these warnings or scope a scan.
 use super::*;
 use journal::Inspection;
 use moly_protocol::{

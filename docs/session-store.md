@@ -175,9 +175,10 @@ of an RPC ID, claim, connection or tool call. Serialize decisions per session:
 The [experimental Linux implementation](session-store-protocol.md#linux-jsonl-implementation)
 supports v1 and v2 trees independently of the runtime. The table below describes
 the [recovery and discovery target](https://github.com/46ki75/moly/issues/68#issuecomment-8240702323).
-Neither MSSP version can report a recovery warning or a mixed page of healthy
-and damaged sessions. Ordinary reads and listing pages that encounter a
-torn journal still fail closed.
+Only the separate [discovery codec](session-store-protocol.md#read-only-discovery-v1)
+can represent a recovery warning or a mixed page of healthy and damaged
+sessions. Ordinary MSSP v1/v2 reads and listings that encounter a torn
+journal still fail closed.
 
 Use one private UTF-8 JSONL journal per session plus a stable advisory lock
 file. Create the journal exclusively, sync its contents and containing
@@ -450,8 +451,11 @@ trees. A checkpoint is separate again.
 
 The [wire conformance tests](../conformance/README.md#session-store-protocol)
 cover both history versions with a non-Rust peer and both bundled backends.
-Expose warned inspection and damage-aware discovery over a compatible
-protocol and exercise persistence through the Agent Server.
+Implement the [approved read-only path](https://github.com/46ki75/moly/issues/68#issuecomment-8244574338)
+through the Store, Agent Server and Rust Client SDK before separately
+enabling persistence. Only an explicit request may launch a trusted local
+Store. Negotiate before disclosing configuration, use no credentials and
+never create a namespace on discovery.
 Verify the CLI default and opt-out together,
 including unsupported peers, unavailable bindings and no Store access
 for `--no-session`. The [current probes](../conformance/README.md#session-store-experiment)

@@ -7,6 +7,8 @@ use moly_protocol::store::{
 };
 use serde_json::{Value, json};
 
+#[path = "discovery.rs"]
+mod discovery;
 #[path = "grants.rs"]
 mod grants;
 

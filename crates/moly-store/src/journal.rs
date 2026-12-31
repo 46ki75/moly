@@ -147,7 +147,7 @@ pub(super) fn load(
     history: HistoryVersion,
 ) -> Result<Journal, Code> {
     let verified = scan(reader, namespace, session, history, MAX_SNAPSHOT_BYTES)?;
-    // Neither MSSP version can report a loss warning. Only a complete
+    // MSSP v1/v2 cannot report a loss warning. Only a complete
     // scan has the chain state needed to prepare another append.
     let Ending::Complete { last, commits } = verified.ending else {
         return Err(Code::Corrupt);
