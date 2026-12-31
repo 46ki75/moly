@@ -266,9 +266,7 @@ impl Request {
                 Command::Negotiate {
                     history_version, ..
                 },
-            ) => [HistoryVersion::V1, HistoryVersion::V2]
-                .into_iter()
-                .find(|h| h.number() == *history_version)
+            ) => HistoryVersion::from_number(*history_version)
                 .ok_or_else(|| reject(Code::IncompatibleVersion))?,
             _ => return Err(reject(Code::NotInitialized)),
         };

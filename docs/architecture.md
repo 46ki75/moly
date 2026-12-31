@@ -60,8 +60,10 @@ uses sequential UTF-8 slices of at most 384 KiB inside the smaller 1 MiB
 Agent Server frame. Both sides check the complete snapshot and its view.
 The [catalog codec](protocol.md#saved-catalog-transfer-v1) retains the
 actual Store cursor on the Agent Server side. Clients see a listing ID and
-page number, not omitted session IDs. Runtime integration still needs
-authorization, bounded resource ownership, negotiation and SDK access.
+page number, not omitted session IDs. The [Agent handshake codec](protocol.md#saved-discovery-negotiation-v1)
+checks a one-use agreement before a trusted Client supplies the resolved
+Store binding and initial query. Runtime integration still needs host
+authorization, negotiation state, bounded resource ownership and SDK access.
 
 The snapshot codec bounds records to 1 MiB, snapshots to 64 MiB, entries to 100,000,
 and JSON-valued payloads to 64 nested edges. Unknown semantic records, malformed

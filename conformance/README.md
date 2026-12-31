@@ -136,6 +136,9 @@ snapshots and Agent envelopes, not a live connection or a Store.
 The same suite checks [catalog pages](protocol/catalog.rs) against the
 [public payload contract](schemas/saved-catalog-v1.json), including empty
 nonfinal results, hidden cursor progress, scope gaps and replay rejection.
+[Handshake cases](protocol/handshake.rs) check the [discovery offer,
+acknowledgment and initial query](schemas/saved-handshake-v1.json) without
+opening a connection, launching a Store or granting execution authority.
 
 Run `cargo test --locked -p moly-store-client` for the internal process host.
 These tests use the same volatile peer and an independent [fault script](session-store/fault.py).

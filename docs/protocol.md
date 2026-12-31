@@ -492,12 +492,76 @@ Common error codes: `not_initialized`, `incompatible_version`, `unknown_method`,
 `slow_consumer`, and provider/executor-specific failures. Consumers must tolerate
 new codes and must not parse human-readable messages.
 
+## Saved discovery negotiation v1
+
+The [handshake](../conformance/schemas/saved-handshake-v1.json),
+[catalog](#saved-catalog-transfer-v1) and [inspection](#saved-inspection-transfer-v1)
+are payload contracts, **not yet callable** through the Agent Server or
+SDK. They do not change ordinary v3 initialization or require a Provider.
+Only trusted local Clients may select trusted, credential-free local Stores.
+The Agent Server must authorize each request. Neither a workspace filter
+nor a negotiation or transfer ID grants access.
+
+After v3 initialization, negotiate separately for **each** new listing
+or inspection. Do not send configuration, a workspace or a session ID yet:
+
+```json
+{"version":1,"type":"request","id":2,"method":"saved.discovery.negotiate","params":{"saved_discovery":1,"history_version":2}}
+{"version":1,"type":"response","id":2,"result":{"role":"server","saved_discovery":1,"history_version":2,"read_only":true,"negotiation_id":"00000000-0000-4000-8000-000000000002"}}
+```
+
+Offer discovery 1 and history 1 or 2 as unsigned 16-bit integers.
+Distinguish unsupported versions (`incompatible_version`) from malformed
+offers (`invalid_params`). Require the exact affirmative response above
+with the offered versions and a fresh canonical nonnil UUID. Unknown method,
+legacy initialization, wrong role, refusal or malformed response: stop
+without sending configuration. Never downgrade, retry or fall back.
+
+Only then send `saved.discovery.query` with exactly
+`{negotiation_id, history_version, binding, query}` on that connection.
+Repeat the exact identity and history version. Atomically consume the
+matching negotiation before processing the request, even on failure.
+Reject unknown, expired, reused or cross-connection identities. Bound the
+number and lifetime of pending negotiations; drop them on disconnect.
+
+- `binding` is `{command, namespace, options}`. Use the [Store namespace
+  and options rules](session-store-protocol.md#establishing-a-discovery-channel).
+  The Client resolves the command explicitly; no credentials anywhere,
+  including options, literal arguments or environment. No launch data
+  from history. Opaque options cannot enforce this trust policy.
+- `command` requires an absolute local `executable`, an `args` array and
+  the complete `env` object, even when empty. No shell or inherited
+  environment. At most 128 arguments and 128 variables. No NUL. Paths,
+  arguments and values each allow 32,768 UTF-8 bytes. Variable names
+  require 1–256 UTF-8 bytes without `=`. Enforce platform launch rules
+  separately, including a native `.exe` and distinct keys on Windows.
+- `query` is either `{kind:"list", scope, limit}` for the first
+  [catalog page](#saved-catalog-transfer-v1), or
+  `{kind:"inspect", session_id}` for the first
+  [inspection chunk](#saved-inspection-transfer-v1). No Store position,
+  creation, claim or activation. Pin the binding and history format for
+  the observation. Do not send configuration again on continuations.
+
+Negotiation must never launch a Store. Only an explicit authorized query
+or catalog continuation can do so. The Agent Server independently
+[negotiates with each Store](session-store-protocol.md#establishing-a-discovery-channel)
+before sending its binding. Never create a namespace during discovery.
+
+Reject extra or missing payload fields, noncanonical identities and
+malformed integers. Check the entire encoded 1 MiB Agent frame, not just
+the configuration. The Agent JSON decoder requires literal string type
+`request` for these two methods and `saved.discovery.read` and
+`saved.discovery.next`, and `response` for replies marked by
+`result.saved_discovery`. Reject numeric variant indices and duplicate
+keys anywhere in such frames, including escaped spellings. For query
+requests also enforce the [Store numeric token rules](session-store-protocol.md#version-and-channel)
+before forwarding opaque options. Nested opaque markers alone do not
+select these framing rules.
+
 ## Saved catalog transfer v1
 
-This [page contract](../conformance/schemas/saved-catalog-v1.json) is for
-opt-in read-only discovery after separate affirmative negotiation. Like
-[inspection](#saved-inspection-transfer-v1), it is **not yet callable**.
-An authorized listing starts with an explicit [scope and limit](session-store-protocol.md#scanning-a-catalog).
+The [page contract](../conformance/schemas/saved-catalog-v1.json) requires
+an explicit [scope and limit](session-store-protocol.md#scanning-a-catalog).
 Keep both fixed, along with the connection and Store binding. A workspace
 filter is not authorization; never substitute all-accessible on failure.
 
@@ -533,11 +597,9 @@ cannot be empty. Never use this inferred bound as a Store cursor.
 
 ## Saved inspection transfer v1
 
-This is a [payload contract](../conformance/schemas/saved-inspection-v1.json)
-for opt-in read-only discovery, **not yet a callable operation**. Neither
-the running Agent Server nor the SDK supports it yet. Ordinary initialization
-does not advertise support. Require separate affirmative negotiation before
-sending Store configuration. Never treat a listing as an installed inspection.
+The [inspection contract](../conformance/schemas/saved-inspection-v1.json)
+requires a [separate negotiation](#saved-discovery-negotiation-v1).
+Never treat a listing as an installed inspection.
 
 The [Store's pinned entry pages](session-store-protocol.md#inspecting-one-history)
 are not Agent Server frames. Even a single valid header can exceed 1 MiB
@@ -576,12 +638,7 @@ the transfer; otherwise send the position with **only** that offset updated
 as the parameters of `saved.discovery.read`. Never re-open, seek, skip,
 retry or mix inspections. Reject extra or missing payload fields, noncanonical
 identities, malformed integers, zero progress and any mismatched position.
-The Agent JSON decoder already requires the literal string type `request`
-for `saved.discovery.read` and `saved.discovery.next`, and `response` for
-replies marked by `result.saved_discovery`.
-Numeric variant indices and duplicate keys anywhere in these frames
-(including escaped spellings) are invalid. Nested opaque data alone does
-not select these framing rules.
+Apply the [saved discovery framing rules](#saved-discovery-negotiation-v1).
 
 The Agent Server must bind the transfer to the authorized connection and
 Store binding, limit its lifetime and memory, and release it on completion,

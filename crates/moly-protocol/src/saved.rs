@@ -1,6 +1,6 @@
 //! Experimental Agent Server v3 saved-history discovery payloads, not MSSP.
 //!
-//! These pure payload checks do not negotiate support or authorize access.
+//! These pure payload checks do not exchange messages or authorize access.
 //! The host must scope each transfer to the requesting connection and binding,
 //! limit retained state and expire abandoned transfers. Parse Agent frames
 //! with [crate::decode_agent_json]. Never log positions or inspected data.
@@ -16,6 +16,7 @@ use std::fmt;
 use uuid::Uuid;
 
 pub mod catalog;
+pub mod handshake;
 
 /// Agent-facing saved discovery version, independent of the Store protocol.
 pub const VERSION: u16 = 1;
