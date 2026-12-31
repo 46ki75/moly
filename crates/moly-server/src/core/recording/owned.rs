@@ -1,4 +1,4 @@
-//! One private MSSP channel and immutable binding for an existing session.
+//! One private MSSP channel and immutable binding per session.
 //! No activation, implicit retries, credentials from history or run authority.
 use super::{Recording, Refusal};
 use moly_protocol::{
@@ -13,8 +13,10 @@ use moly_store_client::{Config, Error, StoreClient};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    task::{Context, Waker},
 };
 
+pub(in crate::core) mod creation;
 pub(in crate::core) mod mailbox;
 pub(in crate::core) mod recovery;
 
@@ -38,6 +40,8 @@ pub(in crate::core) enum Failure {
     InvalidRecovery,
     #[error("inconsistent saved session")]
     Inconsistent,
+    #[error("saved session changed after creation")]
+    Advanced,
     #[error("saved session ownership unavailable")]
     Fenced,
 }
@@ -279,10 +283,31 @@ fn check_grant(previous: &Grant, current: &Grant, max_spent: u64) -> Result<(), 
     Ok(())
 }
 
+// One isolated worker at a time per owned operation in conformance.
+// A live host must also budget workers and pipe capacity across sessions.
+fn worker<F, Fut>(job: F) -> tokio::task::JoinHandle<Fut::Output>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future,
+    Fut::Output: Send + 'static,
+{
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || runtime.block_on(job()))
+}
+
+// Poll exactly once, both to arm the reader and to check for observed
+// loss on receipt consumption. The join can spend the last cooperative
+// tick: even a select! with a ready branch could yield and lose the writer.
+// Pending is not proof of health. Keep monitoring while work is active.
+fn probe(writer: &mut Writer, waker: &Waker) {
+    let loss = std::pin::pin!(tokio::task::unconstrained(writer.wait_for_loss()));
+    let _ = loss.poll(&mut Context::from_waker(waker));
+}
+
 /// A pending command survives a dropped write future, not host process death.
 /// Keep this object outside the lifetime of any individual run or Client.
 pub(in crate::core) struct Writer {
-    binding: Config,
+    binding: Arc<Config>,
     view: View,
     client: Option<StoreClient>,
     pending: Option<Command>,
@@ -297,11 +322,16 @@ impl Writer {
         credential: Option<String>,
         id: SessionId,
     ) -> Result<Self, Failure> {
-        if binding.durability != Durability::ProcessCrash {
-            return Err(Error::InvalidConfig.into());
-        }
         let mut client = Self::launch(&binding, credential).await?;
         let grant = client.acquire_with_capacity(id).await?;
+        Self::load(Arc::new(binding), client, grant).await
+    }
+
+    async fn load(
+        binding: Arc<Config>,
+        mut client: StoreClient,
+        grant: Grant,
+    ) -> Result<Self, Failure> {
         let mut load = Reload::new(grant, Vec::new());
         let recording = load.read(&mut client).await?;
         let view = load.finish(recording);
@@ -317,6 +347,9 @@ impl Writer {
     }
 
     async fn launch(binding: &Config, credential: Option<String>) -> Result<StoreClient, Failure> {
+        if binding.durability != Durability::ProcessCrash {
+            return Err(Error::InvalidConfig.into());
+        }
         let config = Config {
             command: binding.command.clone(),
             namespace: binding.namespace.clone(),

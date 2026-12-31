@@ -120,6 +120,11 @@ Neither an Agent Server nor a persistent backend is involved.
 The Agent Server test binary exercises the internal writer with real
 supervised Store processes. Run `cargo build --locked --workspace --bins`
 then `cargo test --locked -p moly-server --bin moly-server core::recording::owned`.
+[Fresh creation tests](session-store/creation.rs) use a [scripted
+Store](session-store/creation.py) to separate receipt, acquisition and
+validated empty read. They cover dropped waits, intervening changes,
+failed joins and handoff loss. The Linux tests also check exclusive
+ownership and an empty tree after release and reopen.
 The [scripted peer](session-store/owned_peer.py) simulates receipt loss
 and changes across processes; its durability echo is not a persistence
 test. On Linux, [JSONL cases](session-store/owned_linux.rs) use a disposable

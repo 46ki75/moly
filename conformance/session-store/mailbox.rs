@@ -1,5 +1,11 @@
 //! Saved-turn receipt ordering against a scripted Store, not crash durability.
-use super::super::{Failure, Reconciled, Writer, peer::child};
+use super::super::{
+    Failure, Reconciled, Writer,
+    peer::{
+        child,
+        handoff::{Signal, close_queued},
+    },
+};
 use super::{Cancellation, Lane, Mailbox, Progress, Reject, Step, Submission};
 use crate::core::Connection;
 use moly_protocol::{
@@ -9,14 +15,8 @@ use moly_protocol::{
 };
 use moly_store_client::{Config, Error};
 use serde_json::json;
-use std::{
-    num::NonZeroU64,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Wake, Waker},
-    time::Duration,
-};
-use tokio::{net::TcpListener, sync::Notify, time::timeout};
+use std::{num::NonZeroU64, sync::Arc, task::Waker, time::Duration};
+use tokio::{net::TcpListener, time::timeout};
 
 type Test<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const LIMIT: Duration = Duration::from_secs(15);
@@ -254,17 +254,10 @@ pub(in crate::core::recording::owned) async fn accept_without_work_on_last_tick(
     .await??
 }
 
-struct Signal(Notify);
-impl Wake for Signal {
-    fn wake(self: Arc<Self>) {
-        self.0.notify_one();
-    }
-}
-
 fn observe(mailbox: &mut Mailbox) -> Arc<Signal> {
     // Observe the actual worker arming its idle monitor. Never poll
     // the Store ourselves: that would mask a cold Windows pipe read.
-    let loss = Arc::new(Signal(Notify::new()));
+    let loss = Signal::new();
     mailbox.handoff = Waker::from(loss.clone());
     loss
 }
@@ -278,23 +271,7 @@ async fn close_before_next(
     let Lane::Pending(_, job) = &mut mailbox.lane else {
         return Err("no worker".into());
     };
-    let done = Arc::new(Signal(Notify::new()));
-    let waker = Waker::from(done.clone());
-    assert!(
-        Pin::new(&mut *job)
-            .poll(&mut Context::from_waker(&waker))
-            .is_pending()
-    );
-    drop(before_receipt);
-    timeout(LIMIT, done.0.notified()).await?;
-    assert!(job.is_finished());
-
-    // Close stdout with the confirmed receipt still queued. Keep the child
-    // alive so process exit cannot mask a missing pipe-loss check.
-    drop(timeout(LIMIT, child::ready(listener)).await??);
-    let after_close = timeout(LIMIT, child::ready(listener)).await??;
-    timeout(LIMIT, loss.0.notified()).await?;
-    Ok(after_close)
+    timeout(LIMIT, close_queued(job, listener, before_receipt, loss)).await?
 }
 
 #[tokio::test]
