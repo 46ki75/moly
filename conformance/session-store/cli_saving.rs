@@ -8,9 +8,13 @@ use std::{
     io::{self, Write},
 };
 
+pub(super) fn session_id(id: u128) -> SessionId {
+    SessionId(format!("{id:032x}").parse().expect("fixture UUID"))
+}
+
 pub(super) fn row(id: u128, input: Recency) -> Session {
     Session {
-        id: SessionId(format!("{id:032x}").parse().expect("fixture UUID")),
+        id: session_id(id),
         input,
         blocked: None,
     }

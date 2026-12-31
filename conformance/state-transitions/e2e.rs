@@ -342,11 +342,14 @@ async fn until_model_call(events: &mut Events, run: RunId) -> Result<Vec<Session
 }
 
 fn assert_tool_output(message: &Value, call_id: &str, expected: Value) -> TestResult {
-    assert_eq!(message["role"], "tool");
-    assert_eq!(message["tool_call_id"], call_id);
+    assert!(message["role"] == "tool", "expected tool message");
+    assert!(
+        message["tool_call_id"] == call_id,
+        "unexpected tool call ID"
+    );
     let output: Value =
         serde_json::from_str(message["content"].as_str().ok_or("missing tool content")?)?;
-    assert_eq!(output, expected);
+    assert!(output == expected, "unexpected tool output");
     Ok(())
 }
 

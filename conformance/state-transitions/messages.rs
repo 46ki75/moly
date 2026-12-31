@@ -197,6 +197,92 @@ async fn one_steer_per_complete_batch_then_separate_runs_in_priority_order() -> 
     .await
 }
 
+// Give the same relative path a different meaning at each revision.
+async fn marker_workspace(fixture: &Fixture, client: &Client, revision: u64) -> TestResult {
+    let dir = fixture.directory.path().join(revision.to_string());
+    tokio::fs::create_dir(&dir).await?;
+    tokio::fs::write(dir.join("marker.txt"), revision.to_string()).await?;
+    let mut config = fixture.config()?;
+    config.workspace = dir.to_str().ok_or("non-UTF-8 fixture")?.to_owned();
+    assert_eq!(
+        client.apply_config(revision - 1, config).await?.revision,
+        revision
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn untargeted_steer_uses_the_workspace_of_the_run_that_receives_it() -> TestResult {
+    bounded(async {
+        let mut fixture = Fixture::new().await?;
+        let (client, mut events) = fixture.client().await?;
+        let (other, _updates) = fixture.client().await?;
+        let session = client.create_session().await?;
+        client.subscribe(session, 0).await?;
+
+        marker_workspace(&fixture, &other, 1).await?;
+        let initial = client.start_run(session, "initial".into()).await?;
+        let first = model(&mut fixture, &[user("initial")]).await?;
+        marker_workspace(&fixture, &other, 2).await?;
+        let head = queue(&client, input(session, Steer, "next", None)).await?;
+        marker_workspace(&fixture, &other, 3).await?;
+        let tail = queue(&client, input(session, Steer, "join", None)).await?;
+        marker_workspace(&fixture, &other, 4).await?;
+
+        first.respond(final_response("done")).await?;
+        let mut committed = until_terminal(&mut events, initial).await?;
+        let expected = [user("initial"), assistant("done"), user("next")];
+        let mut request = model(&mut fixture, &expected).await?;
+        let receiving = client
+            .list_pending(session)
+            .await?
+            .active_run_id
+            .ok_or("missing queued run")?;
+        assert_ne!(initial, receiving);
+        // The first queued steer started a new run. The second joins that
+        // run after the first read, without changing its tool root.
+        for call in ["before", "after"] {
+            let read = (call, "read_file", json!({"path":"marker.txt"}));
+            request.respond(tool_batch_response(&[read])).await?;
+            request = fixture.next_request().await?;
+            let messages = request.body["messages"]
+                .as_array()
+                .ok_or("missing model history")?;
+            let mut last = messages.iter().rev();
+            if call == "before" {
+                assert!(last.next() == Some(&user("join")));
+            }
+            let result = last.next().ok_or("missing tool result")?;
+            assert_tool_output(result, call, json!({"content":"2"}))?;
+        }
+        let pending = client.list_pending(session).await?;
+        assert!(pending.pending.is_empty());
+        assert_eq!(
+            transitions(&pending.recent, session),
+            [
+                (head, Queued),
+                (tail, Queued),
+                (head, Delivered { run_id: receiving }),
+                (tail, Delivered { run_id: receiving }),
+            ]
+        );
+        request.respond(final_response("finished")).await?;
+        let second = until_terminal(&mut events, receiving).await?;
+        assert!(matches!(second[1].kind,
+            EventKind::RunStarted { run_id, config_revision: 2 } if run_id == receiving));
+        assert!(matches!(
+            second.last().map(|e| &e.kind),
+            Some(EventKind::RunCompleted { .. })
+        ));
+        assert_tool_leases(&second, 2);
+        committed.extend(second);
+        contiguous(&committed, session, 1);
+        accepted(&committed, &["initial", "next", "join"]);
+        fixture.stop().await
+    })
+    .await
+}
+
 #[tokio::test]
 async fn simultaneous_idle_sends_have_one_winner_and_both_clients_observe_delivery() -> TestResult {
     bounded(async {
