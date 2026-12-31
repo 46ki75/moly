@@ -18,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 // Read-only worker ownership. Not yet reachable from Client requests.
 #[cfg(test)]
 mod discovery;
+#[cfg(test)]
+pub(crate) use discovery::Reply as DiscoveryReply;
 mod guarded;
 mod messages;
 // Not a v3 entry point. Compile against the real Core under conformance

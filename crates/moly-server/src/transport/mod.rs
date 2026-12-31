@@ -1,5 +1,7 @@
 //! Server-owned byte transport, bounded JSONL, and full-duplex RPC.
 //! This implementation is private; protocol conformance tests also exercise the CLI peer.
+#[cfg(test)]
+mod delivery;
 pub(crate) mod local;
 mod server;
 pub(crate) use server::serve;
@@ -87,7 +89,12 @@ pub fn encode_frame(message: &Message) -> Result<Vec<u8>, Error> {
 
 const QUEUE: usize = 128;
 type Pending = HashMap<u64, oneshot::Sender<Result<Value, Error>>>;
-struct Write {
+enum Write {
+    Frame(Frame),
+    #[cfg(test)]
+    Discovery(delivery::Turn),
+}
+struct Frame {
     bytes: Vec<u8>,
     unsent: Option<CancellationToken>,
     flushed: Option<oneshot::Sender<()>>,
@@ -179,6 +186,23 @@ impl Peer {
                     _ = writer_peer.closed() => break,
                     value = rx.recv() => match value { Some(value) => value, None => break },
                 };
+                #[cfg(not(test))]
+                let Write::Frame(write) = write;
+                #[cfg(test)]
+                let write = match write {
+                    Write::Frame(frame) => frame,
+                    Write::Discovery(turn) => {
+                        tokio::select! {
+                            biased;
+                            _ = writer_peer.closed() => {}
+                            result = turn.write(&mut writer) => if result.is_ok() { continue; },
+                        }
+                        // A graceful shutdown could flush buffered discovery
+                        // bytes after cancellation. Drop the stream instead.
+                        writer_peer.close();
+                        return;
+                    }
+                };
                 // A pending write has accepted no bytes. After any progress we
                 // must finish the JSONL frame or close the entire connection.
                 let mut remaining = write.bytes.as_slice();
@@ -207,6 +231,8 @@ impl Peer {
                 }
             }
             writer_peer.close();
+            // Shutdown can stall on buffered bytes. Release queued senders first.
+            drop(rx);
             let _ = writer.shutdown().await;
         });
         let reader_peer = peer.clone();
@@ -285,7 +311,7 @@ impl Peer {
         tokio::select! {
             biased;
             _ = self.closed() => Err(Error::Closed),
-            result = self.0.writer.send(Write { bytes, unsent, flushed: None }) => result.map_err(|_| Error::Closed),
+            result = self.0.writer.send(Write::Frame(Frame { bytes, unsent, flushed: None })) => result.map_err(|_| Error::Closed),
         }
     }
     async fn fatal(&self, code: &str, description: &str) {
@@ -298,11 +324,11 @@ impl Peer {
             let send = async {
                 self.0
                     .writer
-                    .send(Write {
+                    .send(Write::Frame(Frame {
                         bytes,
                         unsent: None,
                         flushed: Some(tx),
-                    })
+                    }))
                     .await
                     .map_err(|_| Error::Closed)?;
                 rx.await.map_err(|_| Error::Closed)

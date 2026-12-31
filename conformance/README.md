@@ -171,6 +171,10 @@ capacity. The [connection-state tests](session-store/discovery_state.rs)
 exercise single-use negotiation, host policy checks, private continuations,
 shared reservations, disconnect and absolute expiry. They call private
 methods with fixture permissions, not a live Server RPC or launch policy.
+The [reply tests](session-store/discovery_delivery.rs) drive the single
+connection writer over in-memory streams. They gate earlier events,
+first and partial writes, and flush to check shared reply limits,
+expiry, shutdown and follow-ups that race delivery.
 Run `cargo test --locked -p moly-server --bin moly-server core::discovery`.
 
 The Agent Server test binary exercises the internal writer and Linux
