@@ -1,7 +1,46 @@
 //! No ambient environment, filesystem, credentials or component launches.
+use super::latest::{Recency, Session};
 use super::{Invocation, Plan, Preference, Refusal};
 use crate::parse_args;
-use std::ffi::OsString;
+use moly_client::protocol::SessionId;
+use std::{
+    ffi::OsString,
+    io::{self, Write},
+};
+
+pub(super) fn row(id: u128, input: Recency) -> Session {
+    Session {
+        id: SessionId(format!("{id:032x}").parse().expect("fixture UUID")),
+        input,
+        blocked: None,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Sink {
+    pub(super) bytes: Vec<u8>,
+    pub(super) flushes: usize,
+    pub(super) stop: Option<usize>,
+    pub(super) fail_flush: bool,
+}
+
+impl Write for Sink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.stop.map_or(bytes.len(), |end| {
+            bytes.len().min(end.saturating_sub(self.bytes.len()))
+        });
+        self.bytes.extend_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushes += 1;
+        if self.fail_flush {
+            return Err(io::Error::other("private diagnostic"));
+        }
+        Ok(())
+    }
+}
 
 pub(super) fn invocation(args: &[&str], opt_out: bool) -> Invocation {
     let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();

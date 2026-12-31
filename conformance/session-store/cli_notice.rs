@@ -1,7 +1,9 @@
 //! Synthetic display facts and memory-only output. No terminal or Store access.
 use super::{Destination, Failure, Locations, Notice, Workspace};
-use crate::saving::{Plan, Preference, tests::invocation};
-use std::io::{self, Write};
+use crate::saving::{
+    Plan, Preference,
+    tests::{Sink, invocation},
+};
 
 const HERE: Workspace<'static> = Workspace {
     directory: "/repo/src",
@@ -220,32 +222,6 @@ fn missing_facts_fail_before_output_even_after_prior_success() -> Result<(), Fai
     }
     assert!(sink.bytes.is_empty() && sink.flushes == 1);
     Ok(())
-}
-
-#[derive(Default)]
-struct Sink {
-    bytes: Vec<u8>,
-    flushes: usize,
-    stop: Option<usize>,
-    fail_flush: bool,
-}
-
-impl Write for Sink {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let n = self.stop.map_or(bytes.len(), |end| {
-            bytes.len().min(end.saturating_sub(self.bytes.len()))
-        });
-        self.bytes.extend_from_slice(&bytes[..n]);
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.flushes += 1;
-        if self.fail_flush {
-            return Err(io::Error::other("private diagnostic"));
-        }
-        Ok(())
-    }
 }
 
 #[test]

@@ -81,7 +81,10 @@ The [latest-session tests](session-store/cli_latest.rs) use synthetic
 acceptance evidence, not listing pages. They enumerate the possible
 rankings for three sessions, check blocked winners and verify that an
 unresolved workspace or incompatible invocation never requests discovery.
-There is no runtime `--continue` or picker.
+The [picker display tests](session-store/cli_picker.rs) use the same
+acceptance facts with synthetic titles and workspace groups. They check
+masking, explicit reveal, separate empty and uncertain sections, quoting
+and failed output. There is no runtime `--continue` or picker.
 
 ## Session Store protocol
 

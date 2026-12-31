@@ -1,9 +1,6 @@
 //! Decision only. Current discovery pages cannot supply this observation.
-use super::Invocation;
-use moly_client::protocol::{
-    SessionId,
-    store::discovery::{MAX_WORKSPACE_BYTES, Scope},
-};
+use super::{Invocation, workspace_key};
+use moly_client::protocol::{SessionId, store::discovery::Scope};
 use std::collections::HashSet;
 
 #[path = "../../../../conformance/session-store/cli_latest.rs"]
@@ -12,7 +9,7 @@ mod tests;
 /// Synthetic inclusive bounds on the order of the last accepted user input,
 /// comparable across sessions. Never timestamps, revisions or commit ranks.
 #[derive(Clone, Copy, Debug)]
-enum Recency {
+pub(super) enum Recency {
     Empty,
     /// Even the existence of accepted input is uncertain.
     Possible {
@@ -35,7 +32,7 @@ impl Recency {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-enum Blocker {
+pub(super) enum Blocker {
     #[error("another Agent Server holds this session")]
     HeldElsewhere,
     #[error("the saved session is damaged")]
@@ -45,11 +42,11 @@ enum Blocker {
 }
 
 #[derive(Clone, Copy)]
-struct Session {
-    id: SessionId,
-    input: Recency,
+pub(super) struct Session {
+    pub(super) id: SessionId,
+    pub(super) input: Recency,
     // The Agent Server supplies the blocker and whether to offer inspection.
-    blocked: Option<(Blocker, bool)>,
+    pub(super) blocked: Option<(Blocker, bool)>,
 }
 
 /// One trusted binding. Complete means a single consistent observation with
@@ -103,7 +100,7 @@ impl Invocation {
         if !matches!(self, Self::Server) {
             return Choice::Error(Reason::Mode);
         }
-        let Some(key) = current().filter(|s| (1..=MAX_WORKSPACE_BYTES).contains(&s.len())) else {
+        let Some(key) = workspace_key(current()) else {
             return Choice::Error(Reason::Workspace);
         };
         let result = match observe(key) {
@@ -128,15 +125,22 @@ impl Invocation {
     }
 }
 
-fn winner(sessions: &[Session]) -> Result<&Session, Reason> {
+pub(super) fn valid_sessions(sessions: impl Iterator<Item = Session>) -> bool {
     let mut ids = HashSet::new();
     for session in sessions {
         if session.id.0.is_nil()
             || !ids.insert(session.id)
             || matches!(session.input, Recency::Accepted { lower, upper } if lower > upper)
         {
-            return Err(Reason::Invalid);
+            return false;
         }
+    }
+    true
+}
+
+fn winner(sessions: &[Session]) -> Result<&Session, Reason> {
+    if !valid_sessions(sessions.iter().copied()) {
+        return Err(Reason::Invalid);
     }
 
     // Only a session with the greatest possible rank can win. It must

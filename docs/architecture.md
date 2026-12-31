@@ -953,6 +953,27 @@ error. Direct mode, opt-out and unresolved workspace fail before discovery.
 The selector uses linear space to check distinct IDs. It neither obtains
 evidence nor implements a flag, picker, inspection or activation.
 
+### Picker display policy (conformance only)
+
+The [display fixture](../crates/moly/src/saving/picker.rs) takes one
+authorized batch of up to 64 rows in a single binding. Each synthetic
+title and its verified association belong to the same observation.
+Discovery v1 pages do not supply these facts. Do not reuse a cached
+match or reveal across bindings, even for identical IDs and revisions.
+
+[Mask titles](session-store.md#titles-and-retention) unless the verified
+group exactly matches the current Client workspace. An explicit
+all-accessible view with no usable current group masks every title.
+A workspace-filtered view requires an exact match on every row.
+An explicit reveal displays one row from that batch without changing
+the next listing. The fixture quotes and escapes previews of up to 80
+Unicode scalars, marking truncation outside the quotes. This display
+bound is not a storage limit.
+
+Group rows by accepted, uncertain or absent user input, independently
+of titles and blockers. The fixture models neither title generation
+nor listing acquisition, pagination, interactive input or authorization.
+
 ## Deliberate limits and pressure points
 
 - No Daemon yet: no Agent Server adoption, Daemon supervision/restart, or scheduler.
