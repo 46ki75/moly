@@ -15,6 +15,7 @@ mod codec;
 pub mod discovery;
 pub use codec::{decode_error, encode_error};
 mod validation;
+pub(crate) use validation::binding;
 
 /// Original MSSP version used by the legacy constructors. See [`Protocol`].
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -34,6 +35,12 @@ pub enum HistoryVersion {
 }
 
 impl HistoryVersion {
+    pub(crate) fn from_number(number: u16) -> Option<Self> {
+        [Self::V1, Self::V2]
+            .into_iter()
+            .find(|h| h.number() == number)
+    }
+
     /// Version offered and confirmed in `initialize`.
     pub const fn number(self) -> u16 {
         match self {

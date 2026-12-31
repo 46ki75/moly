@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:moly:agent:saved-handshake:1",
+  "title": "Agent Server v3 read-only discovery handshake and first query v1",
+  "description": "Payloads, not envelopes. Register session-store-discovery-v1.json by ID. Also require exact integer tokens, unique keys, UTF-8 byte limits, local absolute executable, credential-free trusted selection and a matching live negotiation on the same connection.",
+  "oneOf": [{"$ref": "#/$defs/Offer"}, {"$ref": "#/$defs/Acknowledgment"}, {"$ref": "#/$defs/Initial"}],
+  "$defs": {
+    "History": {"enum": [1, 2]},
+    "Identity": {"$ref": "urn:moly:session-store:discovery:1#/$defs/Identity"},
+    "Offer": {
+      "type": "object", "additionalProperties": false,
+      "required": ["saved_discovery", "history_version"],
+      "properties": {"saved_discovery": {"const": 1}, "history_version": {"$ref": "#/$defs/History"}}
+    },
+    "Acknowledgment": {
+      "type": "object", "additionalProperties": false,
+      "required": ["role", "saved_discovery", "history_version", "read_only", "negotiation_id"],
+      "properties": {
+        "role": {"const": "server"}, "saved_discovery": {"const": 1},
+        "history_version": {"$ref": "#/$defs/History"}, "read_only": {"const": true},
+        "negotiation_id": {"$ref": "#/$defs/Identity"}
+      }
+    },
+    "Literal": {"type": "string", "maxLength": 32768, "not": {"pattern": "\u0000"}},
+    "Command": {
+      "type": "object", "additionalProperties": false,
+      "required": ["executable", "args", "env"],
+      "properties": {
+        "executable": {"$ref": "#/$defs/Literal", "minLength": 1},
+        "args": {"type": "array", "maxItems": 128, "items": {"$ref": "#/$defs/Literal"}},
+        "env": {
+          "type": "object", "maxProperties": 128,
+          "propertyNames": {"minLength": 1, "maxLength": 256, "not": {"pattern": "[=\u0000]"}},
+          "additionalProperties": {"$ref": "#/$defs/Literal"}
+        }
+      }
+    },
+    "Binding": {
+      "type": "object", "additionalProperties": false,
+      "required": ["command", "namespace", "options"],
+      "properties": {
+        "command": {"$ref": "#/$defs/Command"},
+        "namespace": {"$ref": "urn:moly:session-store:discovery:1#/$defs/Namespace"},
+        "options": {"type": "object", "description": "Nonsecret; at most 64 nested edges from this object."}
+      }
+    },
+    "List": {
+      "type": "object", "additionalProperties": false,
+      "required": ["kind", "scope", "limit"],
+      "properties": {
+        "kind": {"const": "list"},
+        "scope": {"$ref": "urn:moly:session-store:discovery:1#/$defs/List/properties/scope"},
+        "limit": {"$ref": "urn:moly:session-store:discovery:1#/$defs/Limit"}
+      }
+    },
+    "Inspect": {
+      "type": "object", "additionalProperties": false,
+      "required": ["kind", "session_id"],
+      "properties": {"kind": {"const": "inspect"}, "session_id": {"$ref": "#/$defs/Identity"}}
+    },
+    "Initial": {
+      "type": "object", "additionalProperties": false,
+      "required": ["negotiation_id", "history_version", "binding", "query"],
+      "properties": {
+        "negotiation_id": {"$ref": "#/$defs/Identity"},
+        "history_version": {"$ref": "#/$defs/History"},
+        "binding": {"$ref": "#/$defs/Binding"},
+        "query": {"oneOf": [{"$ref": "#/$defs/List"}, {"$ref": "#/$defs/Inspect"}]}
+      }
+    }
+  }
+}

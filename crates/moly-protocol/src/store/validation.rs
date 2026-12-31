@@ -7,7 +7,7 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
-pub(super) fn binding(namespace: &str, options: &Value) -> bool {
+pub(crate) fn binding(namespace: &str, options: &Value) -> bool {
     (1..=64).contains(&namespace.len())
         && namespace
             .bytes()

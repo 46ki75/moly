@@ -15,6 +15,17 @@ pub fn decode_agent_json(bytes: &[u8]) -> serde_json::Result<Value> {
     if parsed.saved && !parsed.value["type"].is_string() {
         return Err(de::Error::custom("Invalid saved discovery envelope"));
     }
+    // Only initial discovery queries carry opaque options for a Store.
+    // Reject oversized integers from their original tokens: converting
+    // through Value alone could silently round them before forwarding.
+    if parsed.saved
+        && parsed.value["type"] == "request"
+        && parsed.value["method"] == "saved.discovery.query"
+    {
+        let text = std::str::from_utf8(bytes).map_err(|_| de::Error::custom("Invalid UTF-8"))?;
+        crate::history::check_integer_tokens(text)
+            .map_err(|_| de::Error::custom("Invalid discovery integer"))?;
+    }
     if parsed.require_unique || parsed.saved {
         parsed.unique()
     } else {
@@ -131,7 +142,12 @@ impl<'de> Deserialize<'de> for Parsed {
                             );
                             discovery |= matches!(
                                 item.value.as_str(),
-                                Some("saved.discovery.read" | "saved.discovery.next")
+                                Some(
+                                    "saved.discovery.negotiate"
+                                        | "saved.discovery.query"
+                                        | "saved.discovery.read"
+                                        | "saved.discovery.next"
+                                )
                             );
                         }
                         "result" => {
