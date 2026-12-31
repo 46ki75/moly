@@ -11,7 +11,7 @@ use moly_protocol::{
     model::ProviderMetadata,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     num::NonZeroU64,
     sync::Arc,
     task::{Context, Waker},
@@ -30,6 +30,13 @@ pub(super) const MAX_SUBMISSIONS: usize = 1024;
 // An in-process address for exactly this session incarnation, not a claim.
 #[derive(Clone)]
 pub(in crate::core) struct Activation(Arc<()>);
+
+// Current host decision for this connection on this activation. Never
+// accept it in a cancellation request or infer it from a subscription.
+pub(in crate::core) enum Access {
+    Detached,
+    Attached { can_cancel: bool },
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::core) struct Submission<'a> {
@@ -165,6 +172,7 @@ enum Lane {
 
 pub(in crate::core) struct Mailbox {
     activation: Activation,
+    controllers: HashSet<ConnectionId>,
     seen: HashMap<ConnectionId, HashMap<NonZeroU64, Used>>,
     turn: Option<Turn>,
     queue: messages::saved::Deliveries,
@@ -220,6 +228,7 @@ impl Mailbox {
         }
         Ok(Self {
             activation: Activation(Arc::default()),
+            controllers: HashSet::new(),
             seen: HashMap::new(),
             turn: None,
             queue: Default::default(),
@@ -234,6 +243,7 @@ impl Mailbox {
 
     pub(in crate::core) fn disconnect(&mut self, connection: &Connection) {
         if connection.closed.is_cancelled() {
+            self.controllers.remove(&connection.id());
             self.seen.remove(&connection.id());
         }
     }
@@ -245,15 +255,46 @@ impl Mailbox {
         )
     }
 
-    fn scope(&mut self, target: Submission<'_>) -> Result<&mut HashMap<NonZeroU64, Used>, Reject> {
+    fn check_live(&self, activation: &Activation, connection: &Connection) -> Result<(), Reject> {
         if self.fenced() {
             return Err(Reject::Fenced);
         }
-        if !Arc::ptr_eq(&self.activation.0, &target.activation.0)
-            || target.connection.closed.is_cancelled()
-        {
+        if !Arc::ptr_eq(&self.activation.0, &activation.0) || connection.closed.is_cancelled() {
             return Err(Reject::Stale);
         }
+        Ok(())
+    }
+
+    // Trusted host updates are serialized with cancellation. Only store
+    // the intersection. Detachment must not recycle submission identities.
+    pub(in crate::core) fn set_access(
+        &mut self,
+        activation: &Activation,
+        connection: &Connection,
+        access: Access,
+    ) -> Result<(), Reject> {
+        self.check_live(activation, connection)?;
+        match access {
+            Access::Attached { can_cancel: true } => self.controllers.insert(connection.id()),
+            Access::Attached { can_cancel: false } | Access::Detached => {
+                self.controllers.remove(&connection.id())
+            }
+        };
+        Ok(())
+    }
+
+    fn check_cancel(&self, activation: &Activation, connection: &Connection) -> Result<(), Reject> {
+        self.check_live(activation, connection)?;
+        if !self.controllers.contains(&connection.id()) {
+            return Err(Reject::Stale);
+        }
+        Ok(())
+    }
+
+    fn submission_ids(
+        &mut self,
+        target: Submission<'_>,
+    ) -> Result<&mut HashMap<NonZeroU64, Used>, Reject> {
         let ids = self.seen.entry(target.connection.id()).or_default();
         if ids.len() == MAX_SUBMISSIONS && !ids.contains_key(&target.id) {
             return Err(Reject::Limit);
@@ -269,7 +310,8 @@ impl Mailbox {
         text: String,
         time: u64,
     ) -> Result<(), Reject> {
-        let ids = self.scope(target)?;
+        self.check_live(target.activation, target.connection)?;
+        let ids = self.submission_ids(target)?;
         match ids.get(&target.id) {
             Some(Used::Preempted) => return Err(Reject::Preempted),
             Some(Used::Submitted) => return Err(Reject::Reused),
@@ -312,7 +354,8 @@ impl Mailbox {
         target: Submission<'_>,
         time: u64,
     ) -> Result<Cancellation, Reject> {
-        let ids = self.scope(target)?;
+        self.check_cancel(target.activation, target.connection)?;
+        let ids = self.submission_ids(target)?;
         if !matches!(ids.get(&target.id), Some(Used::Submitted)) {
             ids.insert(target.id, Used::Preempted);
             return Ok(Cancellation::Preempted);
@@ -325,8 +368,24 @@ impl Mailbox {
         self.cancel_run(turn.run, time)
     }
 
+    pub(in crate::core) fn cancel_accepted(
+        &mut self,
+        activation: &Activation,
+        connection: &Connection,
+        run: RunId,
+        time: u64,
+    ) -> Result<Cancellation, Reject> {
+        self.check_cancel(activation, connection)?;
+        // Both direct and queued starts allocate a run at reservation.
+        // Only consuming the start receipt accepts it, not worker readiness.
+        if matches!(self.lane, Lane::Pending(Step::Start, _)) {
+            return Err(Reject::Stale);
+        }
+        self.cancel_run(run, time)
+    }
+
     // Exact trusted internal control, not a Client cancellation address.
-    pub(in crate::core) fn cancel_run(
+    pub(in crate::core::recording::owned) fn cancel_run(
         &mut self,
         run: RunId,
         time: u64,

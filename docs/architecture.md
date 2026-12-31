@@ -147,6 +147,15 @@ cancellations and rejected starts. A new scope is needed at exhaustion.
 Retire the scope on disconnect without cancelling the turn. The submission,
 live run, durable start entry and Store operation have separate identities.
 
+The host fixture supplies attachment and cancellation permission as
+ordered mailbox updates, not Client assertions. Retain only the IDs of
+attached connections allowed to cancel. Check membership, connection
+closure and activation for both submission and accepted-run cancellation.
+Detachment or revocation removes permission, not submission history.
+The live run ID becomes addressable only when the mailbox consumes the
+start receipt, even for a queued start. This tests cancellation, not
+authentication, authorization to submit input or a public attach method.
+
 The mailbox owns one writer, either idle or in one worker. The join handle
 ties a completion to the pending step; no second turn can replace it.
 Poll the completion or idle loss alongside requests. Dropping the wait

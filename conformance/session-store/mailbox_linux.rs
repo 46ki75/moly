@@ -1,6 +1,7 @@
 //! Typed saved turn decisions across real durable receipts. No model or tool.
 use super::super::mailbox::{
-    Activation, Cancellation, MAX_SUBMISSIONS, Mailbox, Progress, Reject, Submission, tests::queued,
+    Access, Activation, Cancellation, MAX_SUBMISSIONS, Mailbox, Progress, Reject, Submission,
+    tests::{allow, queued},
 };
 use super::super::{Failure, Refusal};
 use super::Fixture;
@@ -39,12 +40,135 @@ fn source() -> Attribution {
 }
 
 #[tokio::test]
+async fn cancellation_rights_and_run_addresses_do_not_survive_reactivation() -> Test {
+    let f = Fixture::seed(&[]).await?;
+    let (origin, _out) = Connection::new();
+    let (peer, _other) = Connection::new();
+    let mut old = Mailbox::new(f.open().await?)?;
+    let stale = old.activation();
+    allow(&mut old, &peer)?;
+    let mut writer = old.take_writer()?;
+    let mut m = Mailbox::new(f.reopen(&mut writer).await?)?;
+    let current = m.activation();
+    let key = target(&current, &origin, 1);
+    m.start(key, "x".into(), 1)?;
+    let Progress::Accepted {
+        run,
+        work: Some(work),
+    } = m.next().await?
+    else {
+        return Err("expected run".into());
+    };
+    assert_eq!(
+        m.cancel_accepted(&current, &peer, run, 2),
+        Err(Reject::Stale)
+    );
+    assert_eq!(
+        m.set_access(&stale, &peer, Access::Attached { can_cancel: true }),
+        Err(Reject::Stale)
+    );
+    assert_eq!(
+        m.cancel_accepted(&current, &peer, run, 2),
+        Err(Reject::Stale)
+    );
+    allow(&mut m, &peer)?;
+    assert_eq!(
+        m.set_access(&stale, &peer, Access::Detached),
+        Err(Reject::Stale)
+    );
+    assert_eq!(m.cancel_accepted(&stale, &peer, run, 2), Err(Reject::Stale));
+    assert_eq!(
+        m.cancel_accepted(&current, &peer, RunId::new(), 2),
+        Err(Reject::TooLate)
+    );
+    // Submission is not an implicit grant. Nor can a second attachment
+    // revoke the peer's authority.
+    assert_eq!(m.cancel(key, 2), Err(Reject::Stale));
+    assert_eq!(
+        m.cancel_accepted(&current, &origin, run, 2),
+        Err(Reject::Stale)
+    );
+    allow(&mut m, &origin)?;
+    m.set_access(&current, &origin, Access::Detached)?;
+    assert!(!work.is_cancelled());
+    assert_eq!(
+        m.cancel_accepted(&current, &peer, run, 3)?,
+        Cancellation::Stopping
+    );
+    assert!(work.is_cancelled());
+    assert!(matches!(m.next().await?, Progress::Ended {
+        run: ended, disposition: Disposition::Cancelled, answer: None,
+    } if ended == run));
+    assert_eq!(
+        m.cancel_accepted(&current, &peer, run, 4),
+        Err(Reject::TooLate)
+    );
+    let mut w = m.take_writer()?;
+    let mut fresh = f.reopen(&mut w).await?;
+    let h = &fresh.view.recording.history;
+    assert_eq!(h.entries.len(), 2);
+    assert_eq!(h.entries[1].timestamp_ms, 3);
+    assert!(matches!(h.entries[1].data, EntryData::End {
+        run_id, disposition: Disposition::Cancelled
+    } if run_id == h.entries[0].id));
+    let p = project(h).expect("settled");
+    assert!(matches!(&p.messages[..], [ModelMessage::User { text }] if text == "x"));
+    fresh.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn detaching_cannot_recycle_ids_or_make_a_denied_cancellation_effective() -> Test {
+    let f = Fixture::seed(&[]).await?;
+    let mut m = Mailbox::new(f.open().await?)?;
+    let (c, _out) = Connection::new();
+    let a = m.activation();
+    let blocked = target(&a, &c, 1);
+    let key = target(&a, &c, 2);
+    allow(&mut m, &c)?;
+    assert_eq!(m.cancel(blocked, 1)?, Cancellation::Preempted);
+    m.set_access(&a, &c, Access::Detached)?;
+    assert_eq!(m.cancel(key, 2), Err(Reject::Stale));
+    allow(&mut m, &c)?;
+    assert_eq!(m.start(blocked, "x".into(), 3), Err(Reject::Preempted));
+    m.start(key, "x".into(), 3)?;
+    let Progress::Accepted {
+        run,
+        work: Some(work),
+    } = m.next().await?
+    else {
+        return Err("expected run".into());
+    };
+    for n in 3..=MAX_SUBMISSIONS {
+        assert_eq!(m.cancel(target(&a, &c, n), 4)?, Cancellation::Preempted);
+    }
+    m.set_access(&a, &c, Access::Attached { can_cancel: false })?;
+    assert_eq!(m.cancel(key, 5), Err(Reject::Stale));
+    allow(&mut m, &c)?;
+    assert_eq!(
+        m.cancel(target(&a, &c, MAX_SUBMISSIONS + 1), 6),
+        Err(Reject::Limit)
+    );
+    assert_eq!(m.start(key, "x".into(), 6), Err(Reject::Reused));
+    assert!(!work.is_cancelled());
+    assert_eq!(m.cancel_accepted(&a, &c, run, 7)?, Cancellation::Stopping);
+    assert!(work.is_cancelled());
+    assert!(matches!(m.next().await?, Progress::Ended {
+        run: ended, disposition: Disposition::Cancelled, answer: None,
+    } if ended == run));
+    m.take_writer()?.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn fences_are_single_use_and_scoped_even_at_the_identity_limit() -> Test {
     let f = Fixture::seed(&[]).await?;
     let mut m = Mailbox::new(f.open().await?)?;
     let a = m.activation();
     let (first, _rx) = Connection::new();
     let (second, _other) = Connection::new();
+    allow(&mut m, &first)?;
+    allow(&mut m, &second)?;
     let one = target(&a, &first, 1);
     for n in 1..=MAX_SUBMISSIONS {
         assert_eq!(m.cancel(target(&a, &first, n), 1)?, Cancellation::Preempted);
@@ -62,6 +186,7 @@ async fn fences_are_single_use_and_scoped_even_at_the_identity_limit() -> Test {
     assert_eq!(m.cancel(one, 4)?, Cancellation::Preempted);
     // Both scopes now have a submitted ID equal to the active one.
     let (third, _third_rx) = Connection::new();
+    allow(&mut m, &third)?;
     let collision = target(&a, &third, 1);
     assert_eq!(m.start(collision, "x".into(), 4), Err(Reject::Busy));
     assert_eq!(m.cancel(collision, 4), Err(Reject::TooLate));
@@ -96,6 +221,7 @@ async fn fences_are_single_use_and_scoped_even_at_the_identity_limit() -> Test {
     let mut w = m.take_writer()?;
     let mut next = Mailbox::new(f.reopen(&mut w).await?)?;
     let b = next.activation();
+    allow(&mut next, &first)?;
     let fresh = target(&b, &first, 1);
     assert_eq!(next.start(one, "x".into(), 8), Err(Reject::Stale));
     next.start(fresh, "z".into(), 9)?;
@@ -193,6 +319,7 @@ async fn cancellation_before_accepting_the_checked_answer_discards_only_the_cand
     let mut m = Mailbox::new(f.open().await?)?;
     let (c, _rx) = Connection::new();
     let a = m.activation();
+    allow(&mut m, &c)?;
     let mut previous = None;
     // Cancel during validation of both a valid and an invalid candidate.
     for i in 1..=5 {
@@ -279,6 +406,7 @@ async fn a_join_on_the_last_cooperative_tick_cannot_lose_the_writer() -> Test {
     let (c, _rx) = Connection::new();
     let a = m.activation();
     let key = target(&a, &c, 1);
+    allow(&mut m, &c)?;
     m.start(key, "x".into(), 1)?;
     queued(&m).await?;
     m.cancel(key, 2)?;
@@ -367,6 +495,7 @@ async fn refusal_debits_no_grant_and_does_not_unconsume_the_id() -> Test {
     let mut m = Mailbox::new(writer)?;
     let (c, _rx) = Connection::new();
     let a = m.activation();
+    allow(&mut m, &c)?;
     let bad = target(&a, &c, 1);
     assert_eq!(m.start(bad, String::new(), 1), Err(Reject::Invalid));
     assert_eq!(m.start(bad, "x".into(), 1), Err(Reject::Reused));

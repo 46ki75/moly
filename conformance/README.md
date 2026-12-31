@@ -131,7 +131,10 @@ consent or involve live activation, inference, tools or the CLI.
 
 The same command exercises [saved turn cancellation](session-store/mailbox.rs).
 A [scripted child](session-store/mailbox.py) holds individual receipts or
-loses replies. [Linux cases](session-store/mailbox_linux.rs) check the
+loses replies. [Accepted-run cases](session-store/accepted.rs) distinguish
+Client cancellation from internal control across direct and queued
+receipts. Attachment and permission changes are synthetic, not authentication
+tests. [Linux cases](session-store/mailbox_linux.rs) check the
 private mailbox against real JSONL processes, including early cancellation,
 identity exhaustion, activation changes, scheduling and restored context.
 [Queued starts](session-store/queued_start.rs) exercise reservation, lost

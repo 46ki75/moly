@@ -21,10 +21,23 @@ use tokio::{net::TcpListener, sync::Notify, time::timeout};
 type Test<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const LIMIT: Duration = Duration::from_secs(15);
 
+#[path = "accepted.rs"]
+mod accepted;
 #[path = "queued_start.rs"]
 mod queued_start;
 #[path = "tool_gates.rs"]
 mod tool_gates;
+
+pub(in crate::core::recording::owned) fn allow(
+    m: &mut Mailbox,
+    c: &Connection,
+) -> Result<(), Reject> {
+    m.set_access(
+        &m.activation(),
+        c,
+        super::Access::Attached { can_cancel: true },
+    )
+}
 
 async fn open(scenario: &str, argument: String) -> Test<Mailbox> {
     let session = SessionId::new();
@@ -62,6 +75,17 @@ async fn still_waiting(mailbox: &mut Mailbox) {
     }
 }
 
+async fn cancelled(m: &mut Mailbox, listener: &TcpListener, run: RunId) -> Test {
+    let end = timeout(LIMIT, child::cancel(m.next(), listener)).await??;
+    assert_eq!(m.cancel_run(run, 41), Err(Reject::TooLate));
+    still_waiting(m).await;
+    drop(end);
+    assert!(matches!(next(m).await?, Progress::Ended {
+        run: ended, disposition: Disposition::Cancelled, answer: None,
+    } if ended == run));
+    Ok(())
+}
+
 #[tokio::test]
 async fn cancelling_a_reserved_start_publishes_input_but_never_authorizes_work() -> Test {
     let (mut mailbox, listener) = gated("cancel").await?;
@@ -71,6 +95,7 @@ async fn cancelling_a_reserved_start_publishes_input_but_never_authorizes_work()
         connection: &conn,
         id: NonZeroU64::MIN,
     };
+    allow(&mut mailbox, &conn)?;
     mailbox.start(turn, "fixture".into(), 10)?;
     let start = timeout(LIMIT, child::cancel(mailbox.next(), &listener)).await??;
     assert_eq!(mailbox.cancel(turn, 20)?, Cancellation::Stopping);
@@ -82,12 +107,7 @@ async fn cancelling_a_reserved_start_publishes_input_but_never_authorizes_work()
     let Progress::Accepted { run, work: None } = next(&mut mailbox).await? else {
         return Err("expected accepted input without work".into());
     };
-    let end = timeout(LIMIT, child::cancel(mailbox.next(), &listener)).await??;
-    still_waiting(&mut mailbox).await;
-    drop(end);
-    assert!(matches!(next(&mut mailbox).await?, Progress::Ended {
-        run: ended, disposition: Disposition::Cancelled, answer: None,
-    } if ended == run));
+    cancelled(&mut mailbox, &listener, run).await?;
     mailbox.take_writer()?.release().await?;
     Ok(())
 }
@@ -126,14 +146,25 @@ async fn cancellation_loses_at_freeze_but_only_the_end_receipt_reveals_the_answe
         id: NonZeroU64::MIN,
     };
     mailbox.start(turn, "fixture".into(), 10)?;
+    let (peer, _other) = Connection::new();
+    allow(&mut mailbox, &conn)?;
+    allow(&mut mailbox, &peer)?;
     let run = freeze(&mut mailbox).await?;
     let candidate = timeout(LIMIT, child::cancel(mailbox.next(), &listener)).await??;
     assert_eq!(mailbox.cancel(turn, 40), Err(Reject::TooLate));
+    assert_eq!(
+        mailbox.cancel_accepted(turn.activation, &peer, run, 41),
+        Err(Reject::TooLate)
+    );
     still_waiting(&mut mailbox).await;
     drop(candidate);
     assert!(matches!(next(&mut mailbox).await?, Progress::Closing));
     let end = timeout(LIMIT, child::cancel(mailbox.next(), &listener)).await??;
     assert_eq!(mailbox.cancel(turn, 50), Err(Reject::TooLate));
+    assert_eq!(
+        mailbox.cancel_accepted(turn.activation, &peer, run, 51),
+        Err(Reject::TooLate)
+    );
     let fresh = Submission {
         id: NonZeroU64::new(2).expect("id"),
         ..turn
@@ -336,6 +367,7 @@ async fn lost_replies_fence_the_exact_write_until_explicit_reconciliation() -> T
             connection: &conn,
             id: NonZeroU64::MIN,
         };
+        allow(&mut mailbox, &conn)?;
         mailbox.start(turn, "fixture".into(), 10)?;
         let run = if confirmed == 0 {
             assert_eq!(mailbox.cancel(turn, 20)?, Cancellation::Stopping);
@@ -369,6 +401,10 @@ async fn lost_replies_fence_the_exact_write_until_explicit_reconciliation() -> T
         };
         assert_eq!(mailbox.start(fresh, "next".into(), 40), Err(Reject::Fenced));
         assert_eq!(mailbox.cancel(turn, 50), Err(Reject::Fenced));
+        assert_eq!(
+            mailbox.cancel_accepted(turn.activation, &conn, run, 51),
+            Err(Reject::Fenced)
+        );
         assert_eq!(answer(&mut mailbox, run), Err(Reject::Fenced));
         assert!(matches!(
             timeout(LIMIT, mailbox.next()).await?,

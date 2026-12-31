@@ -174,17 +174,6 @@ async fn valid_reply(
     Ok((m, listener, run, call))
 }
 
-async fn cancelled(m: &mut Mailbox, listener: &TcpListener, run: RunId) -> Test {
-    let end = timeout(LIMIT, child::cancel(m.next(), listener)).await??;
-    assert_eq!(m.cancel_run(run, 41), Err(Reject::TooLate));
-    still_waiting(m).await;
-    drop(end);
-    assert!(matches!(next(m).await?, Progress::Ended {
-        run: ended, disposition: Disposition::Cancelled, answer: None,
-    } if ended == run));
-    Ok(())
-}
-
 #[tokio::test]
 async fn accepted_reply_survives_cancellation_but_only_a_receipt_can_continue() -> Test {
     enum At {
@@ -197,7 +186,12 @@ async fn accepted_reply_survives_cancellation_but_only_a_receipt_can_continue() 
         if matches!(at, At::Validation) {
             // No next() since tool_done: even a finished join is still unconsumed.
             assert!(matches!(m.lane, Lane::Pending(..)));
-            assert_eq!(m.cancel_run(run, 40)?, Cancellation::Stopping);
+            let (peer, _out) = Connection::new();
+            allow(&mut m, &peer)?;
+            assert_eq!(
+                m.cancel_accepted(&m.activation(), &peer, run, 40)?,
+                Cancellation::Stopping
+            );
         }
         assert!(matches!(next(&mut m).await?, Progress::SavingResult));
         let result = timeout(LIMIT, child::cancel(m.next(), &listener)).await??;
