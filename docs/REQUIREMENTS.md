@@ -895,9 +895,10 @@ A **Session Store** is a Component responsible for saved sessions, their usage/o
 
 - The Agent Server MUST support interchangeable implementations through the same Session Store protocol. Users MUST be able to select the implementation through Client configuration without changing history semantics or Client-facing operations.
 - Client-side configuration SHOULD default to a filesystem implementation. The bundled local filesystem Store MUST use UTF-8 JSONL. Other implementations MUST NOT be required to use that physical layout.
-- The CLI MUST save new Agent Server-backed conversations by default, using the bundled local filesystem Store unless another policy is selected. An explicit ephemeral policy or `--no-session` MUST prevent Session Store persistence for that conversation. Saving by default MUST NOT implicitly resume a previous session or change direct mode (§3.3).
+- The CLI MUST save new Agent Server-backed conversations by default, using the bundled local filesystem Store unless another policy is selected. An explicit ephemeral policy or `--no-session` MUST prevent Session Store persistence for that conversation. Saving by default MUST NOT implicitly resume a previous session or change direct mode (§3.3). If the default Store is unsupported, the CLI MUST require a compatible configured Store or explicit opt-out.
 - An in-memory implementation SHOULD support hermetic tests and explicitly ephemeral sessions. It MUST NOT claim durable persistence or ownership coordination beyond its instance.
-- The Session Store protocol MUST cover session creation and discovery, metadata, paginated history reads, ordered appends, selected-head updates, persistence acknowledgments, and usage/ownership operations. Explicit history deletion SHOULD be supported subject to retention policy.
+- The Session Store protocol MUST cover session creation and discovery, metadata, paginated history reads, ordered appends, selected-head updates, persistence acknowledgments, and usage/ownership operations.
+- Persistent Stores MUST retain saved sessions without automatic expiration or eviction. Users MUST be able to delete saved sessions explicitly, with confirmation. The CLI MUST disclose retention before saving.
 - The session store MUST report, for each session, whether it is available for activation, in use, or of unknown availability. In use means a valid ownership claim exists under the store's ownership rules, not merely that history exists or a Client is connected. Status MUST NOT imply proof that the owning process is alive.
 - The session store MUST support atomic ownership acquisition and release. A preceding availability query MUST NOT authorize activation by itself. Competing Agent Servers MUST NOT both acquire valid ownership of the same session within the store's coordination scope.
 - For saved execution the Agent Server MUST negotiate a Session Store protocol with an explicit per-session capacity guarantee. Acquisition MUST report a lower bound on additional distinct commits protected against backend quotas. Only new commits to that session may consume it, including across release, loss and reacquisition. This does not supersede history limits or guarantee physical availability.
@@ -933,8 +934,12 @@ Sharing stored data MUST NOT be equated with sharing a running Session Store pro
 ## 19.7 Discovery and restoration
 
 - Clients MUST request saved-session discovery, usage status, and restoration through the Agent Server. The Agent Server MUST obtain this information from the configured Session Store, not infer usage from Client connection counts. The Agent Server MUST return the requested session information to the requesting Client through the public Agent Server protocol.
-- Users MUST be able to list, open, and resume saved conversations by logical identity. Discovery SHOULD support names and recent activity without requiring users to know storage-specific paths or keys.
+- Users MUST be able to list, open, and resume saved conversations by logical identity. Discovery MUST support titles and recent activity without requiring storage-specific paths or keys.
+- For a new saved conversation, the system MUST derive a short default title locally from the first accepted user message, without inference. Users MUST be able to rename sessions. Titles are sensitive display metadata and MUST NOT be logged or supplied as model input.
 - Discovery MUST default to sessions associated with the current workspace. Users MUST be able to explicitly list all accessible sessions in the configured Store and namespace, including unassociated sessions. Workspace association is a filter, not permission to access files.
+- Discovery MUST group subdirectories by Git worktree root, keeping separate worktrees distinct. Outside a Git worktree, it MUST use the current directory. Grouping MUST NOT change Agent Server configuration or expand tool access.
+- Plain `moly` starts fresh. The CLI MUST open an interactive picker for `moly --resume`, select the specified session for `moly --resume <id>`, and select the most recently active session in the current workspace for `moly --continue`. Selection MUST NOT start inference, execute tools, or restart interrupted work.
+- Authorized inspection MUST NOT require a workspace-switch prompt. If the execution workspace differs from the saved association, the system MUST show the mismatch and require explicit confirmation before continuing there. Confirmation MUST NOT restore permissions or bypass recovery checks.
 - Discovery MUST isolate individual damaged sessions, mark them explicitly and keep healthy sessions discoverable. A namespace-wide failure MUST be reported, not presented as a complete list.
 - Before activating restored history for live use, the Agent Server MUST acquire ownership through the configured session store and load a consistent committed revision under that ownership. A session owned by another Agent Server MUST yield an explicit in-use result rather than an independent writable copy. Unknown availability MUST NOT be treated as available.
 - If the session is already active in the requesting Agent Server, ordinary open/resume requests MUST reuse its live state rather than replace it with older persisted data. Explicit replacement MUST be coordinated with active runs and state revisions, and affected Clients MUST be notified.
@@ -980,7 +985,8 @@ The Client or Daemon originates this operation. If a Session Store process needs
 
 Every persistent Session Store implementation MUST pass a shared, implementation-independent conformance suite covering:
 
-- save/load round trips, discovery, pagination, and metadata
+- save/load round trips, workspace and all-accessible discovery, pagination, and metadata including titles and recent activity
+- retention without automatic eviction or expiration, and explicitly confirmed deletion
 - branch selection, forking, compaction, context edits, and attachment preservation
 - implementation selection from supplied configuration without implicit discovery or fallback
 - Agent Server-mediated discovery and responses, with Agent Server-owned process spawning

@@ -30,10 +30,16 @@ Saving a new session does not select an old one for resumption.
 to each new conversation in that invocation, including after `/new`. It
 neither erases saved data nor disables Provider-side retention. It cannot
 turn an existing saved session into a volatile one. Reject incompatible
-requests, including resume with `--no-session` or a host policy that forbids
-opting out, before submitting content. If a required Store is unavailable,
-unsupported or rejected by the Server, report it. Never silently switch
-backends, start unsaved or persist against the user's choice.
+requests before submitting content. For example, reject `--no-session`
+with `--resume`, `--continue` or a host policy that forbids opting out.
+If a required Store is unavailable, unsupported or rejected by the Server,
+report it. Where the default Store is unsupported, require a compatible
+configured Store or an explicit opt-out. Never silently switch backends,
+start unsaved or persist against the user's choice.
+
+Ship automatic saving and `--no-session` together.
+[Develop the filesystem Store on Linux first](https://github.com/46ki75/moly/issues/68#issuecomment-8240702323),
+adding macOS and Windows support incrementally. This is not a release plan.
 
 **JSONL is the local layout, not a requirement on other Stores.** Select
 backends through trusted Client configuration. For example,
@@ -42,6 +48,51 @@ in the same transaction. DynamoDB or a custom service could use conditional
 writes. Each must provide the same logical guarantees, including consistent
 reads and exclusive ownership. These are possible implementations, not
 bundled database adapters. Selecting a backend does not migrate data.
+
+## Choosing a saved session
+
+The [CLI selection rules](https://github.com/46ki75/moly/issues/68#issuecomment-8244446887)
+are targets for Agent Server sessions, not current flags. Plain `moly`
+starts fresh.
+
+| Invocation | Selection |
+|---|---|
+| `moly --resume` | Open an interactive picker. |
+| `moly --resume <id>` | Select that session in the configured Store and namespace. |
+| `moly --continue` | Select the most recently active session in the current workspace. |
+
+Selection does not start inference, execute tools or restart interrupted
+work. A session's revision orders changes **within that session**, not
+activity across sessions. Neither the last ID on a listing page nor the
+largest revision identifies the most recently active session.
+
+[Default discovery](https://github.com/46ki75/moly/issues/68#issuecomment-8240775414)
+groups subdirectories by Git worktree root, not by the repository shared
+between worktrees. Outside a worktree, use the current directory. Never
+broaden a failed filter. Offer an explicit all-accessible view within the
+configured Store and namespace, including unassociated sessions.
+
+Grouping changes neither the configured execution workspace nor the files
+tools may access. For example, starting in `repo/src` can show sessions
+from `repo/tests` in the same worktree without granting access to that
+directory. Allow authorized inspection without a workspace-switch prompt.
+When the execution workspace differs from the saved association, show the
+mismatch and require explicit confirmation before continuing there. This
+does not restore permissions or waive [recovery checks](#where-saving-changes-the-agent-loop).
+
+## Titles and retention
+
+Derive a short [default title](https://github.com/46ki75/moly/issues/68#issuecomment-8240775414)
+locally from the first **accepted** user message, without a model call.
+Do not use pending input or infer acceptance from an unconfirmed write.
+Allow manual renaming. Treat titles as sensitive display text. Never log
+them or add them to model context.
+
+Retain saved sessions until the user explicitly confirms deletion.
+Do not expire sessions or evict older ones to free space. Neither changing
+the title nor compacting model context deletes the transcript. The current
+MSSP versions have no rename or delete operation. A session header is part
+of the original creation operation, not a mutable title slot.
 
 ## What survives
 
@@ -160,16 +211,12 @@ listing. A verified prefix is evidence, not a complete history or a new
 durability acknowledgment. Even if the last line appears parseable, without
 its LF the entire change is outside the verified boundary.
 
-[Default discovery](https://github.com/46ki75/moly/issues/68#issuecomment-8240775414)
-is scoped to the current workspace. Offer an explicit all-accessible view
-within the selected Store and namespace, including unassociated sessions.
-Never broaden a failed filter. Association does not authorize file access.
-The [private Linux catalog](../crates/moly-store/src/files/catalog.rs)
-tests exact matching of supplied hints, not how a host identifies a
-workspace or chooses an association at creation. If damage prevents
-verification, signal the gap without including unmatched IDs in scoped
-results. Keep backend scan positions private; even an empty page can have
-a continuation.
+For [workspace discovery](#choosing-a-saved-session), the
+[private Linux catalog](../crates/moly-store/src/files/catalog.rs) tests
+exact matching of supplied hints, not how a host identifies a workspace
+or chooses an association at creation. If damage prevents verification,
+signal the gap without including unmatched IDs in scoped results. Keep
+backend scan positions private; even an empty page can have a continuation.
 
 Start with cooperating writers on a trusted, stable local Linux filesystem.
 Target process-crash recovery; a process kill does **not** simulate power
