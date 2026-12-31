@@ -2,7 +2,9 @@
 use super::{Error, HANDSHAKE, OPERATION};
 use moly_protocol::{
     model::ComponentCommand,
-    store::{Code, Durability, Error as WireError, MAX_FRAME_BYTES, Reply, Request, Response},
+    store::{
+        Code, Durability, Error as WireError, MAX_FRAME_BYTES, Reply, Request, Response, discovery,
+    },
 };
 use std::{process::Stdio, time::Duration};
 use tokio::{
@@ -11,7 +13,7 @@ use tokio::{
         BufReader,
     },
     process::{Child, ChildStdin, ChildStdout, Command},
-    time::timeout,
+    time::{Instant, timeout},
 };
 
 pub(super) type Process = Channel<ChildStdin, ChildStdout>;
@@ -49,6 +51,17 @@ pub(super) struct Channel<W, R> {
     supervisor: Supervisor,
     input: W,
     output: BufReader<R>,
+}
+
+#[cfg(test)]
+impl<W, R: AsyncRead> Channel<W, R> {
+    pub(super) fn scripted(input: W, output: R) -> Self {
+        Self {
+            supervisor: Supervisor::InMemory,
+            input,
+            output: BufReader::new(output),
+        }
+    }
 }
 
 impl Process {
@@ -124,12 +137,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Channel<W, R> {
             HANDSHAKE,
         )
         .await
-        .map_err(|error| match error {
-            Error::Protocol | Error::Rejected(Code::IncompatibleVersion | Code::UnknownMethod) => {
-                Error::Incompatible
-            }
-            other => other,
-        })?;
+        .map_err(negotiation_error)?;
         let reply = self.exchange(configure, setup, None, OPERATION).await?;
         if !matches!(
             reply,
@@ -144,14 +152,77 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Channel<W, R> {
     pub(super) async fn exchange(
         &mut self,
         request: &Request,
-        mut bytes: Vec<u8>,
+        bytes: Vec<u8>,
         durability: Option<Durability>,
         deadline: Duration,
     ) -> Result<Response, Error> {
+        let (dispatched, result) = self
+            .frame(bytes, Instant::now() + deadline, |line| {
+                request.decode_response(line, durability)
+            })
+            .await;
+        // Pending is not proof of an empty OS pipe. An error carries only
+        // the predictable RPC ID, not the operation or claim. Never infer
+        // nonpublication or continued ownership from such a frame.
+        use moly_protocol::store::Command::{Commit, Create, Release};
+        if dispatched
+            && matches!(
+                request.command(),
+                Commit { .. } | Create { .. } | Release { .. }
+            )
+        {
+            match result {
+                Err(Error::Rejected(code)) => Err(Error::Unconfirmed(code)),
+                Err(_) => Err(Error::Uncertain),
+                ok => ok,
+            }
+        } else {
+            result
+        }
+    }
+
+    pub(super) async fn bind_discovery(
+        &mut self,
+        offer: &discovery::Request,
+        bind: &discovery::Request,
+        setup: Vec<u8>,
+    ) -> Result<(), Error> {
+        self.query(
+            offer,
+            offer.encode().map_err(|_| Error::InvalidConfig)?,
+            Instant::now() + HANDSHAKE,
+        )
+        .await
+        .map_err(negotiation_error)?;
+        self.query(bind, setup, Instant::now() + OPERATION).await?;
+        Ok(())
+    }
+
+    pub(super) async fn query(
+        &mut self,
+        request: &discovery::Request,
+        bytes: Vec<u8>,
+        expires: Instant,
+    ) -> Result<discovery::Reply, Error> {
+        let (_, result) = self
+            .frame(bytes, expires, |line| request.decode_reply(line))
+            .await;
+        result
+    }
+
+    // Both profiles use the same framing, deadline and direct-child fencing.
+    // Only the writer profile needs to know whether dispatch may have begun.
+    async fn frame<T>(
+        &mut self,
+        mut bytes: Vec<u8>,
+        expires: Instant,
+        decode: impl FnOnce(&[u8]) -> Result<T, WireError>,
+    ) -> (bool, Result<T, Error>) {
         // Pipe EOF need not follow child exit (e.g., inherited handles).
         // Check the direct child at both boundaries and monitor it throughout.
-        self.supervisor.check()?;
-        let expires = tokio::time::Instant::now() + deadline;
+        if let Err(error) = self.supervisor.check() {
+            return (false, Err(error));
+        }
         let mut dispatched = false;
         let exchange = async {
             // Check already-readable bytes, not just BufReader's cache.
@@ -177,16 +248,14 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Channel<W, R> {
             if !self.output.buffer().is_empty() {
                 return Err(Error::Protocol);
             }
-            request
-                .decode_response(&line, durability)
-                .map_err(|error| match error {
-                    WireError::Rejected {
-                        code: Code::Uncertain,
-                        ..
-                    } => Error::Uncertain,
-                    WireError::Rejected { code, .. } => Error::Rejected(code),
-                    _ => Error::Protocol,
-                })
+            decode(&line).map_err(|error| match error {
+                WireError::Rejected {
+                    code: Code::Uncertain,
+                    ..
+                } => Error::Uncertain,
+                WireError::Rejected { code, .. } => Error::Rejected(code),
+                _ => Error::Protocol,
+            })
         };
         let result = tokio::select! {
             biased;
@@ -196,25 +265,16 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Channel<W, R> {
             _ = self.supervisor.lost()=>Err(Error::Unavailable),
             result=exchange=>result,
         };
-        let result = self.supervisor.check().and(result);
-        // Pending is not proof of an empty OS pipe. An error carries only
-        // the predictable RPC ID, not the operation or claim. Never infer
-        // nonpublication or continued ownership from such a frame.
-        use moly_protocol::store::Command::{Commit, Create, Release};
-        if dispatched
-            && matches!(
-                request.command(),
-                Commit { .. } | Create { .. } | Release { .. }
-            )
-        {
-            match result {
-                Err(Error::Rejected(code)) => Err(Error::Unconfirmed(code)),
-                Err(_) => Err(Error::Uncertain),
-                ok => ok,
-            }
-        } else {
-            result
+        (dispatched, self.supervisor.check().and(result))
+    }
+}
+
+fn negotiation_error(error: Error) -> Error {
+    match error {
+        Error::Protocol | Error::Rejected(Code::IncompatibleVersion | Code::UnknownMethod) => {
+            Error::Incompatible
         }
+        other => other,
     }
 }
 
@@ -243,6 +303,60 @@ mod tests {
     use super::*;
     use moly_protocol::store::{Command as Call, HistoryVersion, Protocol, encode_error};
     use serde_json::json;
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_never_discloses_binding_before_read_only_acknowledgment()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use discovery::{Command, Request};
+        let history = HistoryVersion::V2;
+        let offer = Request::new_for(
+            history,
+            1,
+            Command::Negotiate {
+                discovery_version: 1,
+                history_version: 2,
+            },
+        )?;
+        let bind = Request::new_for(
+            history,
+            2,
+            Command::Bind {
+                namespace: "fixture".into(),
+                options: json!({"synthetic":true}),
+            },
+        )?;
+        let mut expected = offer.encode()?;
+        expected.push(b'\n');
+        let valid = json!({"version":1, "id":1, "type":"response",
+            "result":{"role":"session_store","discovery_version":1,"history_version":2,"read_only":true}});
+        let mut replies = vec![format!("{valid}\n{{")];
+        for (key, value) in [
+            ("role", json!("agent_server")),
+            ("discovery_version", json!(2)),
+            ("history_version", json!(1)),
+            ("read_only", json!(false)),
+        ] {
+            let mut wrong = valid.clone();
+            wrong["result"][key] = value;
+            replies.push(format!("{wrong}\n"));
+        }
+        for raw in replies {
+            let (receiver, mut sender) = tokio::io::simplex(4096);
+            let mut channel = Channel::scripted(Vec::new(), receiver);
+            let (result, sent) = tokio::join!(
+                biased;
+                channel.bind_discovery(&offer, &bind, bind.encode()?),
+                sender.write_all(raw.as_bytes())
+            );
+            sent?;
+            assert_eq!(result, Err(Error::Incompatible));
+            assert!(
+                channel.input == expected,
+                "binding leaked before discovery negotiation"
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn recording_writer_receives_only_initialize_on_handshake_failure()
@@ -294,11 +408,7 @@ mod tests {
         }
         for raw in cases {
             let (receiver, mut sender) = tokio::io::simplex(4096);
-            let mut channel = Channel {
-                supervisor: Supervisor::InMemory,
-                input: Vec::new(),
-                output: BufReader::new(receiver),
-            };
+            let mut channel = Channel::scripted(Vec::new(), receiver);
             // Emit the reply only after binding has polled its write.
             let (result, sent) = tokio::join!(
                 biased;

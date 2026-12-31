@@ -495,6 +495,14 @@ and `encode` to send calls, `encode_reply` and `decode_reply` on the outstanding
 request for results. The peers track phase, IDs, scope, authorization, limits
 across calls and inspection lifetime, not the per-frame codec.
 
+The [internal host](../crates/moly-store-client/src/discovery.rs) exposes
+`moly_store_client::discovery::Config::list` and `inspect` for explicit
+requests. It launches a dedicated child for one list page or one complete
+inspection, not one per read. The caller supplies a trusted local command,
+existing namespace, nonsecret options and exact history version. It owns
+authorization and must not expose raw scan positions. This is not a public
+Agent Client API.
+
 ### Scanning a catalog
 
 List with `{scope, after, limit}`. Use `{"kind":"workspace","workspace":"A"}`

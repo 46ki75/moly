@@ -18,6 +18,9 @@ async fn bounded(test: impl Future<Output = Test>) -> Test {
     timeout(Duration::from_secs(25), test).await?
 }
 
+#[path = "discovery_client.rs"]
+mod discovery;
+
 mod interpreter;
 
 mod child;

@@ -25,6 +25,7 @@ use moly_protocol::{
 use serde_json::Value;
 use std::time::Duration;
 
+pub mod discovery;
 mod process;
 use process::Process;
 
