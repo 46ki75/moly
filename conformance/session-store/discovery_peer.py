@@ -11,6 +11,14 @@ FRAME = 4 * 1024 * 1024
 ONE, TWO, THREE = (str(UUID(int=n)) for n in (1, 2, 3))
 
 
+def gate():
+    with socket.create_connection(("127.0.0.1", int(sys.argv[3])), timeout=40) as sock:
+        assert sock.recv(1) == b"?"
+        sock.sendall(b"!")
+        sock.recv(1)
+        raise AssertionError
+
+
 def receive(rpc, method):
     line = sys.stdin.buffer.readline(FRAME + 2)
     assert line.endswith(b"\n") and len(line) <= FRAME + 1
@@ -19,11 +27,7 @@ def receive(rpc, method):
     assert message == dict(version=1, type="request", id=rpc,
                            method="store.discovery." + method, params=params)
     if SCENARIO == method + "_gate":
-        with socket.create_connection(("127.0.0.1", int(sys.argv[3])), timeout=40) as gate:
-            assert gate.recv(1) == b"?"
-            gate.sendall(b"!")
-            gate.recv(1)
-            raise AssertionError
+        gate()
     return params
 
 
@@ -50,7 +54,7 @@ def inspect():
     head = {"absent_head": THREE, "duplicate": ONE}.get(SCENARIO, TWO)
     pin = dict(session_id=sid, revision="4", count=0 if blank else 2,
                head=None if blank else head, integrity=integrity)
-    padding = "\t" * (400_000 if SCENARIO == "split" else 1)
+    padding = "\t" * {"split": 400_000, "long": 800_000}.get(SCENARIO, 1)
     send(3, dict(view=pin, availability="in_use", header=padding + json.dumps(header) + " "))
     for offset in range(1 if blank else 2):
         rpc = 4 + offset
@@ -101,6 +105,18 @@ def serve():
     if SCENARIO == "redirect":
         return send(2, dict(namespace="other", read_only=True))
     send(2, dict(namespace="fixture", read_only=True))
+    if SCENARIO in ("catalog", "broken_next", "next_gate"):
+        query = receive(3, "list")
+        after = query["after"]
+        assert query == dict(scope=dict(kind="workspace", workspace="A"),
+                             after=after, limit=1)
+        assert after in (None, ONE, TWO)
+        if after == TWO and SCENARIO == "next_gate":
+            gate()
+        if after and SCENARIO == "broken_next":
+            return send(3, "unavailable")
+        more = {None: ONE, ONE: TWO, TWO: None}[after]
+        return send(3, dict(items=[], next_after=more, unverified_scope=after is None))
     if SCENARIO in ("filtered", "exposed", "list_gate"):
         query = receive(3, "list")
         assert query == dict(scope=dict(kind="workspace", workspace="A"), after=ONE, limit=2)

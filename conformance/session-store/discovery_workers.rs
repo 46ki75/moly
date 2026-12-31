@@ -23,7 +23,7 @@ use serde_json::json;
 use std::time::Duration;
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
 
-async fn binding(scenario: &str, history: HistoryVersion) -> Test<Config> {
+pub(super) async fn binding(scenario: &str, history: HistoryVersion) -> Test<Config> {
     let mut command = child::fixture("discovery_peer.py").await?;
     command
         .args
@@ -37,7 +37,7 @@ async fn binding(scenario: &str, history: HistoryVersion) -> Test<Config> {
 }
 
 fn list() -> Test<Operation> {
-    Ok(Operation::List(Scan::new(Scope::All, 1)?))
+    Ok(Operation::List(Scan::new(Scope::All, 1)?, None))
 }
 
 #[tokio::test]
@@ -106,7 +106,7 @@ async fn worker_retains_the_real_cursor_and_the_original_warned_bytes() -> Test 
         .observe(
             &connection,
             binding("filtered", history).await?,
-            Operation::List(scan),
+            Operation::List(scan, None),
         )
         .await?;
     let Some(Next::Catalog(retained)) = next else {
@@ -193,7 +193,7 @@ async fn no_queue_or_reuse_before_settlement_even_after_dropping_the_wait() -> T
         let (started, entered) = oneshot::channel();
         let (stopped, interrupted) = oneshot::channel();
         let (release, cleanup) = oneshot::channel();
-        let mut job = Box::pin(workers.run(&connection, async move |stop| {
+        let mut job = Box::pin(workers.run(&connection, None, async move |stop| {
             let _ = started.send(());
             stop.wait().await;
             let _ = stopped.send(());
@@ -205,13 +205,13 @@ async fn no_queue_or_reuse_before_settlement_even_after_dropping_the_wait() -> T
             result = entered => result?,
         }
         // A second operation on this connection is independent.
-        workers.run(&connection, async |_| Ok(())).await?;
+        workers.run(&connection, None, async |_| Ok(())).await?;
         drop(job);
         interrupted.await?;
         let (other, _) = Connection::new();
         let spare = workers.slots.clone().try_acquire_owned()?;
         assert_eq!(
-            workers.run(&other, async |_| Ok(())).await,
+            workers.run(&other, None, async |_| Ok(())).await,
             Err(Fault::Busy)
         );
         let mut shutdown = std::pin::pin!(workers.shutdown());
@@ -222,7 +222,7 @@ async fn no_queue_or_reuse_before_settlement_even_after_dropping_the_wait() -> T
         }
         drop(spare);
         assert_eq!(
-            workers.run(&other, async |_| Ok(())).await,
+            workers.run(&other, None, async |_| Ok(())).await,
             Err(Fault::Closed)
         );
         release.send(()).map_err(|_| "cleanup was abandoned")?;
@@ -245,16 +245,16 @@ async fn unknown_launch_cleanup_and_lost_worker_permanently_withhold_capacity() 
         let workers = Workers::new();
         let (connection, _) = Connection::new();
         let result = workers
-            .run(&connection, async move |_| match failure {
+            .run(&connection, None, async move |_| match failure {
                 Some(failure) => Err::<(), _>(failure),
                 None => panic!("synthetic lost worker"),
             })
             .await;
         assert_eq!(result, Err(Fault::Unconfirmed));
-        workers.run(&connection, async |_| Ok(())).await?;
+        workers.run(&connection, None, async |_| Ok(())).await?;
         let _spare = workers.slots.clone().try_acquire_owned()?;
         assert_eq!(
-            workers.run(&connection, async |_| Ok(())).await,
+            workers.run(&connection, None, async |_| Ok(())).await,
             Err(Fault::Busy)
         );
         assert_eq!(workers.shutdown().await, Err(Fault::Unconfirmed));
@@ -294,7 +294,7 @@ async fn closed_connections_cannot_start_or_accept_an_observation() -> Test {
     let close = connection.clone();
     assert_eq!(
         workers
-            .run(&connection, async move |_| {
+            .run(&connection, None, async move |_| {
                 close.close();
                 Ok(())
             })
@@ -304,7 +304,7 @@ async fn closed_connections_cannot_start_or_accept_an_observation() -> Test {
     let (started, entered) = oneshot::channel();
     assert_eq!(
         workers
-            .run(&connection, async move |_| {
+            .run(&connection, None, async move |_| {
                 let _ = started.send(());
                 Ok(())
             })
@@ -317,11 +317,53 @@ async fn closed_connections_cannot_start_or_accept_an_observation() -> Test {
 }
 
 #[tokio::test]
+async fn worker_interrupts_at_the_transfer_deadline_without_requester_help() -> Test {
+    let workers = Workers::new();
+    let (connection, _) = Connection::new();
+    let expires = tokio::time::Instant::now() + Duration::from_secs(60);
+    let (start, gate) = oneshot::channel();
+    let (report, observed) = oneshot::channel();
+    let mut request = Box::pin(workers.run(&connection, Some(expires), async move |stop| {
+        gate.await.map_err(|_| Error::Unavailable)?;
+        // Only the worker's runtime advances. Register the timer first.
+        tokio::time::pause();
+        let mut wait = std::pin::pin!(stop.wait());
+        tokio::select! {
+            biased;
+            () = &mut wait => return Err(Error::Unavailable.into()),
+            () = std::future::ready(()) => (),
+        }
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let interrupted = tokio::select! {
+            biased;
+            () = &mut wait => true,
+            () = std::future::ready(()) => false,
+        };
+        let _ = report.send((stop.deadline, stop.check(), interrupted));
+        Err::<(), _>(Failure::Cancelled)
+    }));
+    tokio::select! {
+        biased;
+        _ = &mut request => return Err("early return".into()),
+        () = std::future::ready(()) => (),
+    }
+    start.send(()).map_err(|_| "worker lost")?;
+    // Keep the request alive and unpolled until the worker reports.
+    let (deadline, status, interrupted) = timeout(Duration::from_secs(10), observed).await??;
+    assert_eq!(deadline, expires);
+    assert_eq!(status, Err(Fault::Timeout));
+    assert!(interrupted);
+    drop(request);
+    workers.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn uncollected_success_and_expired_waits_cannot_publish_late() -> Test {
     let workers = Workers::new();
     let (connection, _) = Connection::new();
     let (send, gate) = oneshot::channel();
-    let mut request = std::pin::pin!(workers.run(&connection, async move |_| {
+    let mut request = std::pin::pin!(workers.run(&connection, None, async move |_| {
         gate.await.map_err(|_| Error::Unavailable)?;
         Ok(())
     }));
@@ -337,7 +379,7 @@ async fn uncollected_success_and_expired_waits_cannot_publish_late() -> Test {
     workers.tracked.close();
     timeout(Duration::from_secs(5), workers.tracked.wait()).await?;
     assert_eq!(
-        workers.run(&connection, async |_| Ok(())).await,
+        workers.run(&connection, None, async |_| Ok(())).await,
         Err(Fault::Busy)
     );
     tokio::time::pause();
@@ -360,7 +402,7 @@ fn blocking_pipe_work_stays_isolated_and_charged_through_shutdown() -> Test {
             let (opened, ready) = oneshot::channel();
             let (release_one, one) = oneshot::channel();
             let (release_two, two) = oneshot::channel();
-            let mut request = Box::pin(workers.run(&connection, async move |_| {
+            let mut request = Box::pin(workers.run(&connection, None, async move |_| {
                 // Model both directions occupied independently of the exchange
                 // future. Runtime teardown, not child reaping, joins these calls.
                 let mut started = vec![];
@@ -384,7 +426,7 @@ fn blocking_pipe_work_stays_isolated_and_charged_through_shutdown() -> Test {
                     result = ready => result?,
                 }
                 tokio::task::spawn_blocking(|| ()).await?;
-                workers.run(&connection, async |_| Ok(())).await?;
+                workers.run(&connection, None, async |_| Ok(())).await?;
                 Test::Ok(())
             })
             .await??;

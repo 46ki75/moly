@@ -167,7 +167,10 @@ The [Agent Server worker tests](session-store/discovery_workers.rs) use
 the same scripted Store for private catalog cursors, split warned snapshots
 and interruption during a pinned read. Synthetic gates hold both blocking
 workers past the exchange and exercise queue refusal, shutdown and lost
-capacity. These are not Client authorization or live Server RPC tests.
+capacity. The [connection-state tests](session-store/discovery_state.rs)
+exercise single-use negotiation, host policy checks, private continuations,
+shared reservations, disconnect and absolute expiry. They call private
+methods with fixture permissions, not a live Server RPC or launch policy.
 Run `cargo test --locked -p moly-server --bin moly-server core::discovery`.
 
 The Agent Server test binary exercises the internal writer and Linux
