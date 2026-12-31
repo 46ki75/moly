@@ -1,18 +1,21 @@
 //! Pure JSON validation shared by independent schemas, not a transport.
 use serde::{
-    Deserialize,
-    de::{self, MapAccess, SeqAccess, Visitor},
+    Deserialize, Serialize,
+    de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::Value;
 use std::fmt;
 
 /// Parse an Agent Server JSON payload before decoding its [`crate::Message`].
-/// Guarded registrations, their acknowledgments, and queue commands require
-/// unique keys throughout, even with escaped spellings. The caller still
+/// Guarded registration, queue commands and saved inspection transfers
+/// require unique keys throughout, even with escaped spellings. The caller still
 /// enforces framing and version limits.
 pub fn decode_agent_json(bytes: &[u8]) -> serde_json::Result<Value> {
     let parsed: Parsed = serde_json::from_slice(bytes)?;
-    if parsed.require_unique {
+    if parsed.saved && !parsed.value["type"].is_string() {
+        return Err(de::Error::custom("Invalid saved inspection envelope"));
+    }
+    if parsed.require_unique || parsed.saved {
         parsed.unique()
     } else {
         // Preserve ordinary v3 decoding, including opaque data.
@@ -25,6 +28,14 @@ pub(crate) fn decode_unique_json(text: &str) -> serde_json::Result<Value> {
     serde_json::from_str::<Parsed>(text)?.unique()
 }
 
+// Serde can supply missing nullable fields, normalize UUID spellings and
+// deserialize a struct from a positional array. Reject these for strict payloads.
+// Compare JSON values, never encodings; history records stay exact strings.
+pub(crate) fn strict<T: Serialize + DeserializeOwned>(value: Value) -> Option<T> {
+    let typed: T = serde_json::from_value(value.clone()).ok()?;
+    (serde_json::to_value(&typed).ok()? == value).then_some(typed)
+}
+
 #[derive(Default)]
 struct Parsed {
     value: Value,
@@ -32,6 +43,7 @@ struct Parsed {
     // method/result can identify an envelope; never infer it from nested data.
     duplicate: bool,
     require_unique: bool,
+    saved: bool,
 }
 
 impl Parsed {
@@ -94,23 +106,43 @@ impl<'de> Deserialize<'de> for Parsed {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Parsed, A::Error> {
                 let mut parsed = Parsed::default();
                 let mut values = serde_json::Map::new();
+                let (mut request, mut response) = (false, false);
+                let (mut read, mut marked) = (false, false);
                 while let Some((key, item)) = map.next_entry::<String, Parsed>()? {
-                    // Observe every spelling before insertion: a second method
-                    // cannot change registration or delivery semantics.
-                    parsed.require_unique |= (key == "method"
-                        && matches!(
-                            item.value.as_str(),
-                            Some(
-                                "tools.register_guarded"
-                                    | "message.send"
-                                    | "message.cancel"
-                                    | "message.list_pending"
-                            )
-                        ))
-                        || (key == "result" && item.value.get("guarded").is_some());
+                    // Observe every discriminator before insertion, not just
+                    // the last spelling of a repeated type, method or result.
+                    match key.as_str() {
+                        "type" => {
+                            // Serde also accepts the numeric indices of Body
+                            // variants. Recognize them to reject (not normalize)
+                            // non-string tags on saved inspection frames.
+                            request |= item.value == "request" || item.value.as_u64() == Some(0);
+                            response |= item.value == "response" || item.value.as_u64() == Some(1);
+                        }
+                        "method" => {
+                            parsed.require_unique |= matches!(
+                                item.value.as_str(),
+                                Some(
+                                    "tools.register_guarded"
+                                        | "message.send"
+                                        | "message.cancel"
+                                        | "message.list_pending"
+                                )
+                            );
+                            read |= item.value == "saved.discovery.read";
+                        }
+                        "result" => {
+                            parsed.require_unique |= item.value.get("guarded").is_some();
+                            marked |= item.value.get("saved_discovery").is_some();
+                        }
+                        _ => {}
+                    }
                     parsed.duplicate |= item.duplicate;
                     parsed.duplicate |= values.insert(key, item.value).is_some();
                 }
+                // Only apply new rules to the corresponding envelope kind.
+                // A request can have an unrelated result extension and vice versa.
+                parsed.saved = (request && read) || (response && marked);
                 parsed.value = Value::Object(values);
                 Ok(parsed)
             }

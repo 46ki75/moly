@@ -1,7 +1,7 @@
 use super::*;
 
 impl View {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         !self.session_id.0.is_nil()
             && validation::selection(self.head, self.count, self.revision)
             && !matches!(

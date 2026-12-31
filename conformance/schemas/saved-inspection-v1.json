@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:moly:agent:saved-inspection:1",
+  "title": "Agent Server v3 saved inspection transfer v1",
+  "description": "A chunk result or saved.discovery.read parameters, not a complete envelope. Also require unique keys, exact integers, UTF-8 byte bounds, a contiguous maximal split, immutable positions and whole-tree validation. Register session-store-discovery-v1.json by its ID for shared logical metadata.",
+  "oneOf": [{"$ref": "#/$defs/Chunk"}, {"$ref": "#/$defs/Position"}],
+  "$defs": {
+    "Position": {
+      "type": "object", "additionalProperties": false,
+      "required": ["inspection_id", "history_version", "view", "availability", "total_bytes", "offset"],
+      "properties": {
+        "inspection_id": {"$ref": "urn:moly:session-store:discovery:1#/$defs/Identity"},
+        "history_version": {"enum": [1, 2]},
+        "view": {"$ref": "urn:moly:session-store:discovery:1#/$defs/View"},
+        "availability": {"$ref": "urn:moly:session-store:discovery:1#/$defs/Availability"},
+        "total_bytes": {"type": "integer", "minimum": 1, "maximum": 67108864},
+        "offset": {"type": "integer", "minimum": 0, "maximum": 67108863}
+      }
+    },
+    "Chunk": {
+      "type": "object", "additionalProperties": false,
+      "required": ["saved_discovery", "position", "text"],
+      "properties": {
+        "saved_discovery": {"const": 1},
+        "position": {"$ref": "#/$defs/Position"},
+        "text": {
+          "type": "string", "minLength": 1, "maxLength": 393216,
+          "not": {"pattern": "[\\u0000-\\u0008\\u000b-\\u001f]"},
+          "description": "At most 393216 decoded UTF-8 bytes. May start or end inside a JSON record, never inside a Unicode scalar."
+        }
+      }
+    }
+  }
+}

@@ -12,10 +12,10 @@ use crate::{
 };
 use moly_protocol::{
     SessionId,
-    history::{ConversationHistory, HistoryRecord, MAX_SNAPSHOT_BYTES, Selection, v2},
+    history::{HistoryRecord, MAX_SNAPSHOT_BYTES, Selection},
     model::ComponentCommand,
     store::{
-        Availability, HistoryVersion, MAX_ITEMS,
+        HistoryVersion, MAX_ITEMS,
         discovery::{Command, DISCOVERY_VERSION, Item, Reply, Request, Scope, View},
     },
 };
@@ -54,17 +54,7 @@ pub struct Page {
     pub next_after: Option<SessionId>,
 }
 
-/// A checked full tree or a verified prefix. Neither grants execution authority.
-/// Keep the integrity warning attached; the portable data alone cannot carry it.
-pub struct Inspection {
-    /// Exact inspected boundary including any possible-loss warning.
-    pub view: View,
-    /// Advisory observation, not a claim or a durability acknowledgment.
-    pub availability: Availability,
-    /// Original header and entry lines plus an explicit selection constructed
-    /// from the pinned head and revision. Sensitive, untrusted content.
-    pub snapshot: String,
-}
+pub use moly_protocol::saved::Inspection;
 
 enum Observation {
     Listed(Page),
@@ -102,7 +92,7 @@ impl Config {
         else {
             return Err(Error::Protocol);
         };
-        result.validate(history)?;
+        result.validate(history).map_err(|_| Error::Protocol)?;
         Ok(result)
     }
 
@@ -223,30 +213,6 @@ async fn read(
     snapshot.push_str(&tail);
     snapshot.push('\n');
     Ok(snapshot)
-}
-
-impl Inspection {
-    fn validate(&self, history: HistoryVersion) -> Result<(), Error> {
-        // Portable snapshots may be out of order. Store pages may not, even
-        // across a boundary between two individually well-formed replies.
-        let ordered = match history {
-            HistoryVersion::V1 => ConversationHistory::from_jsonl(&self.snapshot).map(|tree| {
-                tree.entries
-                    .windows(2)
-                    .all(|p| p[0].sequence < p[1].sequence)
-            }),
-            HistoryVersion::V2 => v2::ConversationHistory::from_jsonl(&self.snapshot).map(|tree| {
-                tree.entries
-                    .windows(2)
-                    .all(|p| p[0].sequence < p[1].sequence)
-            }),
-        };
-        if ordered == Ok(true) {
-            Ok(())
-        } else {
-            Err(Error::Protocol)
-        }
-    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 use super::*;
+use crate::json::strict;
 use crate::{VERSION, history, json::decode_unique_json};
-use serde::de::DeserializeOwned;
 use serde_json::json;
 
 const MESSAGE: &str = "Session Store request failed";
@@ -24,14 +24,6 @@ fn encode(value: &Value) -> Result<Vec<u8>, Error> {
         return Err(Error::TooLarge);
     }
     Ok(bytes)
-}
-
-// Serde can supply missing nullable fields, normalize UUID spellings and
-// deserialize a struct from a positional array. None is allowed on this wire.
-// Compare JSON values, never encodings; history records stay exact strings.
-pub(super) fn strict<T: Serialize + DeserializeOwned>(value: Value) -> Option<T> {
-    let typed: T = serde_json::from_value(value.clone()).ok()?;
-    (serde_json::to_value(&typed).ok()? == value).then_some(typed)
 }
 
 fn envelope(id: u32, kind: &str, payload: Value) -> Value {
