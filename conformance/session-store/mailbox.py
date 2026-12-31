@@ -46,6 +46,8 @@ def main():
             "miss_queued": 4, "miss_queued_page": 4}.get(scenario)
     close_at = {"stdout_loss": 1, "queue_end_eof": 3, "queue_start_eof": 4}.get(scenario)
     capacity = 6 if "queue" in scenario else 3
+    if scenario.startswith("release_"):
+        capacity = 0
     if scenario == "queue_full":
         capacity = 5
     marker = Path(argument) if loss else None
@@ -78,6 +80,21 @@ def main():
         return
     reply(read, offset=0, entries=records(ids, cancelled),
           next_offset=None, **view)
+
+    if scenario.startswith("release_"):
+        rpc, params = receive("store.release")
+        assert params == dict(session_id=session, claim=claim)
+        peer["block"]()
+        if scenario == "release_lost":
+            return
+        if scenario == "release_stale":
+            reply(rpc, code="stale_owner")
+        else:
+            assert scenario in ("release_ok", "release_false", "release_foreign")
+            target = peer["uid"](1) if scenario == "release_foreign" else session
+            reply(rpc, session_id=target, released=scenario != "release_false")
+        sys.stdin.buffer.read(1)
+        return
 
     if scenario == "before_queued":
         peer["block"]()

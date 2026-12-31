@@ -33,6 +33,8 @@ mod peer;
 pub(in crate::core) enum Failure {
     #[error(transparent)]
     Store(#[from] Error),
+    #[error("saved session released but Store cleanup unconfirmed")]
+    ReleaseCleanup(#[source] Error),
     #[error("recording refused: {0:?}")]
     Refused(Refusal),
     #[error("saved session recording worker stopped")]
@@ -593,6 +595,13 @@ impl Writer {
     }
 
     pub(in crate::core) async fn release(&mut self) -> Result<(), Failure> {
+        self.release_with(StoreClient::close).await
+    }
+
+    async fn release_with(
+        &mut self,
+        cleanup: impl AsyncFnOnce(StoreClient) -> Result<(), Error>,
+    ) -> Result<(), Failure> {
         let mut client = self.client.take().ok_or(Fenced)?;
         self.retired = true;
         client
@@ -601,7 +610,7 @@ impl Writer {
                 claim: self.view.grant.claim,
             })
             .await?;
-        client.close().await?;
-        Ok(())
+        // A valid release receipt survives a later failure to reap the child.
+        cleanup(client).await.map_err(Failure::ReleaseCleanup)
     }
 }

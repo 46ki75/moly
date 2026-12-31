@@ -10,6 +10,7 @@ use moly_protocol::{
     },
     model::ProviderMetadata,
 };
+use moly_store_client::{Error, StoreClient};
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU64,
@@ -29,7 +30,15 @@ pub(super) const MAX_SUBMISSIONS: usize = 1024;
 
 // An in-process address for exactly this session incarnation, not a claim.
 #[derive(Clone)]
-pub(in crate::core) struct Activation(Arc<()>);
+pub(in crate::core) struct Activation(Arc<CancellationToken>);
+
+impl Activation {
+    // Local observers learn only that this address is no longer usable.
+    // They cannot retire it, and notification is not a release receipt.
+    pub(in crate::core) async fn retired(&self) {
+        self.0.cancelled().await;
+    }
+}
 
 // Current host decision for this connection on this activation. Never
 // accept it in a cancellation request or infer it from a subscription.
@@ -79,6 +88,7 @@ pub(in crate::core) enum Defer {
 // Internal observations, not wire events. Only Ended may publish an
 // answer, promote context or allow another turn. Work is revocable.
 pub(in crate::core) enum Progress {
+    Released,
     Selected,
     Accepted {
         run: RunId,
@@ -147,6 +157,7 @@ impl Drop for Turn {
 }
 
 enum Step {
+    Release,
     Select,
     Start,
     Tools(u64),
@@ -157,6 +168,7 @@ enum Step {
 }
 
 enum Outcome {
+    Released,
     Recorded,
     Tool(Box<tools::Finished>),
     Checked(Proposal),
@@ -182,6 +194,12 @@ pub(in crate::core) struct Mailbox {
     // Conformance observer for readiness during the input handoff.
     // Waking alone is never treated as evidence of loss.
     handoff: Waker,
+}
+
+impl Drop for Mailbox {
+    fn drop(&mut self) {
+        self.activation.0.cancel();
+    }
 }
 
 // Failed activation must not drop a claim, inspection or uncertain command.
@@ -233,7 +251,7 @@ impl Mailbox {
     fn fenced(&self) -> bool {
         matches!(
             self.lane,
-            Lane::Stopped(_) | Lane::Pending(Step::Resolve, _)
+            Lane::Stopped(_) | Lane::Pending(Step::Resolve | Step::Release, _)
         )
     }
 
@@ -284,16 +302,14 @@ impl Mailbox {
         Ok(ids)
     }
 
-    // The host supplies an authorized, explicit change, not a browsing
-    // position. Check the revision in this activation before handing the
-    // whole-tree validation and commit to the worker.
-    pub(in crate::core) fn select_head(
-        &mut self,
+    // The host supplies an authorized, explicit request. Cancellation
+    // rights do not authorize closing the session or moving its head.
+    fn idle_writer(
+        &self,
         activation: &Activation,
         connection: &Connection,
         revision: u64,
-        head: Option<EntryId>,
-    ) -> Result<(), Reject> {
+    ) -> Result<&Writer, Reject> {
         self.check_live(activation, connection)?;
         let Lane::Ready(writer) = &self.lane else {
             return Err(Reject::Busy);
@@ -301,11 +317,55 @@ impl Mailbox {
         if self.turn.is_some() || self.pending().next().is_some() {
             return Err(Reject::Busy);
         }
-        let base = &writer.view.grant.summary;
-        if base.revision.0 != revision {
+        if writer.view.grant.summary.revision.0 != revision {
             return Err(Reject::Stale);
         }
-        if base.head == head {
+        Ok(writer)
+    }
+
+    pub(in crate::core) fn close_idle(
+        &mut self,
+        activation: &Activation,
+        connection: &Connection,
+        revision: u64,
+    ) -> Result<(), Reject> {
+        self.close_idle_with(activation, connection, revision, StoreClient::close)
+    }
+
+    // Only the cleanup operation varies for fault injection. Exercise
+    // the same release request and receipt validation in every case.
+    fn close_idle_with(
+        &mut self,
+        activation: &Activation,
+        connection: &Connection,
+        revision: u64,
+        cleanup: impl AsyncFnOnce(StoreClient) -> Result<(), Error> + Send + 'static,
+    ) -> Result<(), Reject> {
+        self.idle_writer(activation, connection, revision)?;
+        // A successor can acquire even before we consume the reply.
+        // Fence this address and signal local observers before dispatch.
+        self.activation.0.cancel();
+        self.launch(Step::Release, move |mut writer| async move {
+            let result = writer
+                .release_with(cleanup)
+                .await
+                .map(|()| Outcome::Released);
+            (writer, result)
+        });
+        Ok(())
+    }
+
+    // A change, not a browsing position. Leave whole-tree validation
+    // and the commit to the worker.
+    pub(in crate::core) fn select_head(
+        &mut self,
+        activation: &Activation,
+        connection: &Connection,
+        revision: u64,
+        head: Option<EntryId>,
+    ) -> Result<(), Reject> {
+        let writer = self.idle_writer(activation, connection, revision)?;
+        if writer.view.grant.summary.head == head {
             return Err(Reject::Invalid);
         }
 
@@ -476,6 +536,12 @@ impl Mailbox {
         F: FnOnce(Box<Writer>) -> Fut + Send + 'static,
         Fut: Future<Output = (Box<Writer>, Result<Outcome, Failure>)>,
     {
+        if matches!(step, Step::Release) {
+            assert!(
+                self.activation.0.is_cancelled(),
+                "release before retirement"
+            );
+        }
         let writer = match std::mem::replace(&mut self.lane, Lane::Stopped(None)) {
             Lane::Ready(writer) => writer,
             Lane::Stopped(Some(writer)) if matches!(step, Step::Resolve) => writer,
@@ -554,6 +620,7 @@ impl Mailbox {
     }
 
     fn stop(&mut self, error: Failure) -> Failure {
+        self.activation.0.cancel();
         self.turn = None;
         if self.reserved().is_none() {
             self.queue.hold_all();
@@ -613,6 +680,13 @@ impl Mailbox {
     ) -> Result<Progress, Failure> {
         if matches!(step, Step::Resolve) {
             return self.settle(result);
+        }
+        if matches!(step, Step::Release) {
+            self.stop(Failure::Fenced);
+            return match result? {
+                Outcome::Released => Ok(Progress::Released),
+                _ => Err(Failure::Inconsistent),
+            };
         }
         if matches!(step, Step::Select) {
             // A local refusal leaves the old selection and activation intact.
@@ -724,8 +798,8 @@ impl Mailbox {
         }
     }
 
-    // Retire this incarnation. A fenced writer must be reconciled
-    // explicitly, never made runnable by a late or recovered receipt.
+    // Retire this incarnation. Reconcile a lost claim explicitly; a
+    // retired writer cannot be reused, even after an uncertain release.
     pub(in crate::core) fn take_writer(&mut self) -> Result<Box<Writer>, Reject> {
         // Explicit reconciliation has no live turn. All held input may
         // be discarded before its join is consumed; the worker still owns
@@ -737,7 +811,10 @@ impl Mailbox {
             return Err(Reject::Busy);
         }
         match std::mem::replace(&mut self.lane, Lane::Stopped(None)) {
-            Lane::Ready(w) | Lane::Stopped(Some(w)) => Ok(w),
+            Lane::Ready(w) | Lane::Stopped(Some(w)) => {
+                self.activation.0.cancel();
+                Ok(w)
+            }
             _ => Err(Reject::Fenced),
         }
     }

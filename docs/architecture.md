@@ -287,6 +287,22 @@ On an uncertain write, reconcile the exact operation: another owner
 could have selected the same head or superseded the change. This models
 neither public branch controls nor Client notification and reattachment.
 
+Explicit idle close uses the same activation, live connection, revision
+and idle checks. The host authorizes it separately from cancellation.
+Disconnect alone does not close the session. On admission, retire the
+address **before** dispatching `store.release` on the sole writer. Local
+observers can wait for retirement, which also occurs on mailbox loss or
+writer extraction. This signal is neither a release receipt nor delivery
+to any Client.
+
+Keep polling the worker after requester loss. `Released` requires both a
+confirmed release and successful direct-child cleanup. `ReleaseCleanup`
+preserves confirmation if cleanup fails. Neither says the session is now
+available: another owner may already hold it at the same revision. A lost
+worker, channel failure or unconfirmed reply cannot establish release or
+reaping. Never retry release or reconcile a retired writer. Closing spends
+no commit and does not delete history.
+
 The [tool-turn proof](../crates/moly-server/src/core/recording/owned/mailbox/tools.rs)
 uses the first confirmed direct input in a fresh conversation. A trusted
 fixture supplies the registry and configuration, not stored history. Each

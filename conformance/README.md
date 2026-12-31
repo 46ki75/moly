@@ -260,6 +260,12 @@ settlement. [Linux selection cases](session-store/selection_linux.rs)
 reopen the same JSONL tree after switching branches without input. They
 also check delayed submissions, queued and held input, and the parent of
 the next synthetic start.
+[Idle close](session-store/idle_close.rs) checks local retirement, a
+disconnected requester, dropped waits, worker loss, missing or invalid
+release receipts and simulated cleanup failure after confirmation.
+[Linux close cases](session-store/idle_close_linux.rs)
+exercise a successor claim before the mailbox consumes the old receipt
+and verify that closing neither changes history nor discards queued input.
 [Queued starts](session-store/queued_start.rs) exercise reservation, lost
 receipts, explicit reconciliation and observed ownership loss. The
 [Linux queue cases](session-store/queued_start_linux.rs) check priority,
