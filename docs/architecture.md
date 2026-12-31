@@ -880,6 +880,25 @@ During authentication, EOF or quit cancels/exits and other input is ignored.
 When idle, `/new` resets conversation only, not login. Direct mode does not provide
 a persistent service after CLI exit.
 
+### Fresh storage policy (conformance only)
+
+The [CLI planner](../crates/moly/src/saving.rs) models
+[saving by default](session-store.md#saving-by-default) for new conversations.
+Direct mode bypasses storage lookup. An invocation-wide opt-out skips
+that lookup for every fresh conversation. If host policy requires saving,
+reject opt-out or an explicit ephemeral choice. For explicit persistent
+storage, preserve the configured binding or propagate its resolution
+error. Only the automatic choice
+consults the [Linux defaults](session-store.md#linux-destination-and-workspace-at-creation).
+Reject an invalid nonempty data home rather than silently switching
+locations. Other platforms require a configured Store or explicit opt-out.
+
+The planner uses injected settings. A candidate path establishes neither
+filesystem safety nor Server approval. The CLI does not inspect or provision
+storage. The tests do not implement profile precedence, a pre-save notice,
+negotiation or REPL integration. Neither automatic saving nor
+`--no-session` is enabled.
+
 ## Deliberate limits and pressure points
 
 - No Daemon yet: no Agent Server adoption, Daemon supervision/restart, or scheduler.
