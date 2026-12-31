@@ -128,6 +128,12 @@ snapshot reads across concurrent commits and failed inspections. These are
 not tests of power loss, hostile replacement, storage hardware or live
 Agent Server saving.
 
+The [Agent inspection transfer cases](protocol/inspection.rs) exercise
+[bounded chunks](schemas/saved-inspection-v1.json), exact position echoes,
+duplicate rejection, UTF-8 cuts, full-tree checks and loss warnings in
+`cargo test --locked -p moly-protocol --test saved`. They use synthetic
+snapshots and Agent envelopes, not a live connection or a Store.
+
 Run `cargo test --locked -p moly-store-client` for the internal process host.
 These tests use the same volatile peer and an independent [fault script](session-store/fault.py).
 They exercise explicit launch, credential and environment separation,

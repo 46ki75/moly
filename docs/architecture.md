@@ -55,8 +55,11 @@ uses the same frame and record limits. A page examines at most 64 candidates,
 not just matches. Explicit workspace filters are 1–16,384 UTF-8 bytes.
 Inspection pins one immutable view per channel, including any loss warning.
 The standalone Linux Store and internal process host implement this channel.
-Runtime integration still needs Agent Server authorization, resource limits
-and separate Client-facing pagination for the smaller Agent Server frame.
+The [Agent inspection codec](protocol.md#saved-inspection-transfer-v1)
+uses sequential UTF-8 slices of at most 384 KiB inside the smaller 1 MiB
+Agent Server frame. Both sides check the complete snapshot and its view.
+Runtime integration still needs authorization, bounded resource ownership,
+negotiation, opaque catalog pagination and SDK access.
 
 The snapshot codec bounds records to 1 MiB, snapshots to 64 MiB, entries to 100,000,
 and JSON-valued payloads to 64 nested edges. Unknown semantic records, malformed

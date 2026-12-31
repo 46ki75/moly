@@ -578,8 +578,8 @@ selection and the whole tree before presenting a validated inspection.
 
 These 4 MiB Store frames must **not** be forwarded as Agent Server frames.
 Even the header alone can exceed that 1 MiB envelope after quoting. Any
-Client-facing inspection needs separate bounded framing that preserves
-the original data and explicit integrity status. No discovery result grants
+Client-facing inspection needs [separate bounded framing](protocol.md#saved-inspection-transfer-v1)
+that preserves original data and explicit integrity status. No discovery result grants
 activation, restoration, tool authority or approval.
 
 ### Discovery failures

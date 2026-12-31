@@ -258,7 +258,7 @@ impl Request {
             }
             _ => return Err(reject(Code::UnknownMethod)),
         }
-        let command = codec::strict(object).ok_or_else(|| reject(Code::InvalidParams))?;
+        let command = crate::json::strict(object).ok_or_else(|| reject(Code::InvalidParams))?;
         let history = match (history, &command) {
             (Some(h), _) => h,
             (
@@ -304,7 +304,7 @@ impl Request {
     /// Validate correlation, shape, method and local semantics. Not whole-tree validation.
     pub fn decode_reply(&self, bytes: &[u8]) -> Result<Reply, Error> {
         let result = codec::result(self.id, bytes, |code| self.command.accepts(code))?;
-        let reply = codec::strict(result).ok_or(Error::InvalidFrame)?;
+        let reply = crate::json::strict(result).ok_or(Error::InvalidFrame)?;
         self.check(&reply)?;
         Ok(reply)
     }

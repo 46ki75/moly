@@ -21,7 +21,7 @@ sessions, replay, tool execution, or multi-client authority. It is incompatible 
 ownership remain exclusively with the Agent Server. Session Store integration,
 conversation persistence, and CLI save/resume are not implemented.
 
-Canonical Rust schemas: `crates/moly-protocol/src/lib.rs`, `messages.rs`, `model.rs`, and `auth.rs`. Rust source compatibility,
+Canonical Rust schemas: `crates/moly-protocol/src/lib.rs`, `messages.rs`, `model.rs`, `auth.rs`, and `saved.rs`. Rust source compatibility,
 wire compatibility, and future checkpoint compatibility are separate promises.
 There is no checkpoint format in the current implementation. JSONL is the initial codec, not the semantic
 boundary. A later codec must preserve operations, identities, errors, and ordering.
@@ -491,6 +491,64 @@ Common error codes: `not_initialized`, `incompatible_version`, `unknown_method`,
 `unbounded_result`, `provider_request_too_large`, `result_contract`,
 `slow_consumer`, and provider/executor-specific failures. Consumers must tolerate
 new codes and must not parse human-readable messages.
+
+## Saved inspection transfer v1
+
+This is a [payload contract](../conformance/schemas/saved-inspection-v1.json)
+for opt-in read-only discovery, **not yet a callable operation**. Neither
+the running Agent Server nor the SDK supports it yet. Ordinary initialization
+does not advertise support. Require separate affirmative negotiation before
+sending Store configuration. Never treat a listing as an installed inspection.
+
+The [Store's pinned entry pages](session-store-protocol.md#inspecting-one-history)
+are not Agent Server frames. Even a single valid header can exceed 1 MiB
+once quoted. Instead, after independent validation, transfer one immutable
+UTF-8 JSONL snapshot: the exact original header and all entry lines in
+strictly increasing sequence order, followed by the selection constructed
+from the inspected head and revision. Terminate **each** line with LF;
+no raw CR. Require full-tree history v1 or v2 with all original and compact
+size limits. Preserve whitespace, siblings, opaque data and integer spelling.
+Carry any possible-loss warning separately on every chunk: the portable
+snapshot has no field for it.
+
+Each successful inspection or subsequent read returns a chunk
+`{saved_discovery: 1, position, text}`. The position contains:
+
+- `inspection_id`: a fresh, opaque, canonical nonnil UUID for this transfer.
+  Not a session, Store cursor, claim, live activation or permission.
+- `history_version`: the negotiated portable format, integer 1 or 2.
+- `view` and `availability`: the [exact inspected metadata](session-store-protocol.md#scanning-a-catalog),
+  including the integrity status and any verified byte boundary on every
+  chunk. Availability is advisory and frozen at inspection time.
+- `total_bytes`: integer 1–67,108,864 for the whole snapshot including LFs.
+- `offset`: zero-based integer byte position in that snapshot, initially
+  zero. Not an entry index or journal position.
+
+Take the **longest** prefix of the remaining data ending at a Unicode
+scalar boundary within 393,216 UTF-8 bytes. Measure decoded text, not
+characters or JSON-quoted length. Records can span chunks. Of the raw bytes
+below 0x20 only LF and tab are permitted. With compact UTF-8 JSON,
+use short escapes for these, double quotes and backslashes. Thus quoting
+adds at most one byte per input byte plus two delimiters. Still enforce
+the 1 MiB limit on the entire envelope.
+
+Add the decoded byte length to the offset. Equality with the total ends
+the transfer; otherwise send the position with **only** that offset updated
+as the parameters of `saved.discovery.read`. Never re-open, seek, skip,
+retry or mix inspections. Reject extra or missing payload fields, noncanonical
+identities, malformed integers, zero progress and any mismatched position.
+The Agent JSON decoder already requires the literal string type `request`
+for reads and `response` for replies marked by `result.saved_discovery`.
+Numeric variant indices and duplicate keys anywhere in these frames
+(including escaped spellings) are invalid. Nested opaque data alone does
+not select these framing rules.
+
+The Agent Server must bind the transfer to the authorized connection and
+Store binding, limit its lifetime and memory, and release it on completion,
+failure, expiry or disconnect. On either end discard incomplete transfers.
+Before presenting content, recheck all branches, selection, order, session
+ID and count against the view. Keep warnings attached. Nothing here
+authenticates the source, changes stored data or authorizes execution.
 
 ## Compatibility evidence
 
