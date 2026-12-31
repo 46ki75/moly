@@ -1,6 +1,6 @@
 //! Trusted host callbacks here are fixtures, not Client-supplied permissions.
 use super::super::{Fault, tests::binding};
-use super::{Discovery, Refusal};
+use super::{Discovery, Refusal, Reply};
 use crate::{core::Connection, tests::Test};
 use moly_protocol::{
     SessionId,
@@ -17,6 +17,50 @@ use moly_protocol::{
 use moly_store_client::discovery::Config;
 use serde_json::{Value, json};
 use std::time::Duration;
+
+#[path = "discovery_delivery.rs"]
+mod delivery;
+
+// These registry tests model immediate local flush. The delivery suite
+// drives the same staged operations through the connection writer.
+fn flush(mut reply: Reply) -> Value {
+    let result = reply.result.take();
+    reply.flushed();
+    result
+}
+
+impl Discovery {
+    fn negotiate(&self, peer: &Connection, params: Value) -> Result<Value, Refusal> {
+        self.stage_offer(peer, params).map(flush)
+    }
+
+    async fn query(
+        &self,
+        peer: &Connection,
+        params: Value,
+        allow: impl Fn(&[u8]) -> bool,
+    ) -> Result<Value, Refusal> {
+        self.stage_query(peer, params, allow).await.map(flush)
+    }
+
+    async fn next(
+        &self,
+        peer: &Connection,
+        params: Value,
+        allow: impl Fn(&[u8]) -> bool,
+    ) -> Result<Value, Refusal> {
+        self.stage_next(peer, params, allow).await.map(flush)
+    }
+
+    async fn read(
+        &self,
+        peer: &Connection,
+        params: Value,
+        allow: impl Fn(&[u8]) -> bool,
+    ) -> Result<Value, Refusal> {
+        self.stage_read(peer, params, allow).await.map(flush)
+    }
+}
 
 fn list() -> Query {
     Query::List {
@@ -312,19 +356,22 @@ async fn reads_need_the_same_authority_but_never_a_new_store() -> Test {
     let allow = |b: &[u8]| b == key;
     let params = assembly.request();
     assert_eq!(
-        server.read(&other, params.clone(), allow),
+        server.read(&other, params.clone(), allow).await,
         Err(Refusal::Invalid)
     );
     assert_eq!(
-        server.read(&other, other_assembly.request(), allow),
+        server.read(&other, other_assembly.request(), allow).await,
         Err(Refusal::Denied)
     );
     assert_eq!(
-        server.read(&other, other_assembly.request(), |b| b == second),
+        server
+            .read(&other, other_assembly.request(), |b| b == second)
+            .await,
         Err(Refusal::Invalid)
     );
     let _all = server.workers.slots.clone().try_acquire_many_owned(2)?;
-    let Progress::Complete(data) = assembly.push(server.read(&peer, params.clone(), allow)?)?
+    let Progress::Complete(data) =
+        assembly.push(server.read(&peer, params.clone(), allow).await?)?
     else {
         return Err("missing tail".into());
     };
@@ -335,7 +382,10 @@ async fn reads_need_the_same_authority_but_never_a_new_store() -> Test {
             verified_bytes: 909
         }
     ));
-    assert_eq!(server.read(&peer, params, allow), Err(Refusal::Invalid));
+    assert_eq!(
+        server.read(&peer, params, allow).await,
+        Err(Refusal::Invalid)
+    );
     assert_eq!(server.inspections.available_permits(), 2);
     server.shutdown().await?;
     Ok(())
@@ -349,9 +399,12 @@ async fn a_bad_position_discards_the_entire_transfer() -> Test {
     let allow = |b: &[u8]| b == key;
     let mut wrong = assembly.request();
     wrong["offset"] = json!(0);
-    assert_eq!(server.read(&peer, wrong, allow), Err(Refusal::Invalid));
     assert_eq!(
-        server.read(&peer, assembly.request(), allow),
+        server.read(&peer, wrong, allow).await,
+        Err(Refusal::Invalid)
+    );
+    assert_eq!(
+        server.read(&peer, assembly.request(), allow).await,
         Err(Refusal::Invalid)
     );
     assert_eq!(server.inspections.available_permits(), 2);
@@ -541,7 +594,7 @@ async fn revoked_authority_blocks_publication_and_releases_each_kind_of_state() 
     );
     let (key, assembly) = inspect(&server, &peer, V2).await?;
     assert_eq!(
-        server.read(&peer, assembly.request(), once(&key)),
+        server.read(&peer, assembly.request(), once(&key)).await,
         Err(Refusal::Denied)
     );
     let (key, pages) = open_list(&server, &peer, "catalog", V1).await?;
@@ -579,7 +632,7 @@ async fn expiry_and_disconnect_release_idle_positions_without_more_requests() ->
     assert_eq!(server.inspections.available_permits(), 2);
     assert_eq!(server.listings.available_permits(), 16);
     assert_eq!(
-        server.read(&peer, assembly.request(), |b| b == key),
+        server.read(&peer, assembly.request(), |b| b == key).await,
         Err(Refusal::Invalid)
     );
     assert_eq!(
@@ -630,7 +683,7 @@ async fn later_inspection_chunks_keep_the_original_pin_and_deadline() -> Test {
         };
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(240)).await;
-        let chunk = server.read(&peer, assembly.request(), allow)?;
+        let chunk = server.read(&peer, assembly.request(), allow).await?;
         let Progress::More(assembly) = assembly.push(chunk)? else {
             return Err("missing second".into());
         };
@@ -639,18 +692,23 @@ async fn later_inspection_chunks_keep_the_original_pin_and_deadline() -> Test {
         match mode {
             "expire" => {
                 tokio::time::advance(Duration::from_secs(61)).await;
-                assert_eq!(server.read(&peer, request, allow), Err(Refusal::Invalid));
+                assert_eq!(
+                    server.read(&peer, request, allow).await,
+                    Err(Refusal::Invalid)
+                );
             }
             "close" => {
-                let result = server.read(&peer, request, |b| {
-                    peer.close();
-                    allow(b)
-                });
+                let result = server
+                    .read(&peer, request, |b| {
+                        peer.close();
+                        allow(b)
+                    })
+                    .await;
                 assert_eq!(result, Err(Refusal::Closed));
             }
             _ => {
                 let Progress::Complete(data) =
-                    assembly.push(server.read(&peer, request, allow)?)?
+                    assembly.push(server.read(&peer, request, allow).await?)?
                 else {
                     return Err("missing final".into());
                 };

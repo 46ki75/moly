@@ -539,9 +539,28 @@ remain independent on cancellation. The five-minute transfer lifetime
 starts with the first result and never resets. It also limits work on
 later pages. Check expiry and connection closure on access; one host
 maintenance loop sweeps idle state every second. Shutdown clears the table
-and drains workers. Runtime integration still needs a launch policy,
-request routing, maintenance and shutdown wiring, and separate accounting
-for queued replies.
+and drains workers.
+
+[Discovery reply delivery](../crates/moly-server/src/transport/delivery.rs)
+also runs only in conformance. Reserve one of eight host-wide reply slots
+without waiting before starting an observation. Include offers, final pages
+and final chunks. Keep the slot until local flush or discard. The ordinary
+128-frame connection queue holds only a ticket; a separate task holds
+the bounded frame until the single writer reaches that ticket. A stalled
+earlier event cannot prevent expiry or cancellation of the queued data.
+These limits bound the number of successful replies, not process memory.
+
+Hand staged results directly to that connection's writer. Allow 10 s from
+staging through flush, capped by the original expiry. An abandoned wait,
+disconnect, shutdown or timeout before any bytes are accepted skips the
+ticket. Once bytes have been accepted, an interrupted write or flush
+closes that connection; already accepted bytes cannot be retracted.
+Only local flush opens the gate for the next request, even if the Client
+saw the complete frame earlier. A waiting follow-up consumes the position
+immediately but leaves the snapshot in the table for cleanup on failure,
+abandonment or expiry. Local flush does not prove Client receipt. Failed
+handoffs leave no usable position. The runtime still needs a launch
+policy, request routing and error handling, maintenance and shutdown wiring.
 
 Each Agent Server session actor alone commits its canonical sequence. Different sessions
 progress independently. Provider/executor tasks return results through that

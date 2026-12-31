@@ -1,5 +1,5 @@
 //! Connection-scoped discovery state, not a public RPC route.
-use super::{Connection, Fault, Next, Operation, Workers};
+use super::{Connection, Fault, Next, Operation, Stop, Workers};
 use moly_protocol::{
     ConnectionId, MAX_FRAME_BYTES, ProtocolError,
     saved::{
@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -29,6 +29,8 @@ const OFFERS: usize = 64;
 const PER_CONNECTION: usize = 16;
 const LISTINGS: usize = 16;
 const INSPECTIONS: usize = 2;
+const REPLIES: usize = 8;
+const DELIVERY: Duration = Duration::from_secs(10);
 const OFFER_LIFETIME: Duration = Duration::from_secs(30);
 const LIFETIME: Duration = Duration::from_secs(300);
 
@@ -59,6 +61,53 @@ struct Discovery {
     pending: Mutex<Vec<Entry>>,
     listings: Arc<Semaphore>,
     inspections: Arc<Semaphore>,
+    replies: Arc<Semaphore>,
+}
+
+/// A successful result and its one-use handoff to the connection writer.
+pub(crate) struct Reply {
+    pub(crate) result: Value,
+    stop: Stop,
+    ready: Option<watch::Sender<bool>>,
+    slot: OwnedSemaphorePermit,
+}
+
+impl Reply {
+    pub(crate) fn for_connection(&self, closed: &CancellationToken) -> bool {
+        &self.stop.closed == closed
+    }
+
+    pub(crate) fn abandon_on_drop(&self) -> tokio_util::sync::DropGuard {
+        self.stop.abandoned.clone().drop_guard()
+    }
+
+    pub(crate) fn live(&self) -> bool {
+        self.stop.check().is_ok()
+    }
+
+    pub(crate) async fn stopped(&self) {
+        // Timer wakeups can round up. If writer readiness wakes us at the
+        // exact deadline, don't wait for a later timer tick to fence I/O.
+        let mut wait = std::pin::pin!(self.stop.wait());
+        std::future::poll_fn(|cx| {
+            if self.live() {
+                wait.as_mut().poll(cx)
+            } else {
+                std::task::Poll::Ready(())
+            }
+        })
+        .await;
+    }
+
+    // Only a local flush can open the gate for the next request. Dropping
+    // the sender on failure leaves no usable agreement or continuation.
+    pub(crate) fn flushed(self) {
+        // Sending can immediately wake a follow-up that needs this slot.
+        drop(self.slot);
+        if let Some(ready) = self.ready {
+            let _ = ready.send(true);
+        }
+    }
 }
 
 struct Entry {
@@ -66,6 +115,8 @@ struct Entry {
     closed: CancellationToken,
     id: String,
     expires: Instant,
+    ready: watch::Receiver<bool>,
+    waiting: Option<CancellationToken>,
     state: State,
 }
 
@@ -119,13 +170,21 @@ impl Discovery {
             pending: Mutex::default(),
             listings: Arc::new(Semaphore::new(LISTINGS)),
             inspections: Arc::new(Semaphore::new(INSPECTIONS)),
+            replies: Arc::new(Semaphore::new(REPLIES)),
         }
     }
 
     fn sweep(&self) -> MutexGuard<'_, Vec<Entry>> {
         let mut pending = self.pending.lock().expect("discovery lock not poisoned");
         let now = Instant::now();
-        pending.retain(|entry| entry.expires > now && !entry.closed.is_cancelled());
+        pending.retain(|entry| {
+            entry.expires > now
+                && !entry.closed.is_cancelled()
+                && entry.waiting.as_ref().is_none_or(|waiter| !waiter.is_cancelled())
+                // Check for sender loss first: a concurrent flush can both
+                // set the flag and close the channel between these reads.
+                && (entry.ready.has_changed().is_ok() || *entry.ready.borrow())
+        });
         pending
     }
 
@@ -147,13 +206,41 @@ impl Discovery {
         Ok(())
     }
 
+    fn reserve(&self) -> Result<OwnedSemaphorePermit, Refusal> {
+        self.replies
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Refusal::Full)
+    }
+
+    fn reply(
+        &self,
+        peer: &Connection,
+        result: Value,
+        expires: Instant,
+        slot: OwnedSemaphorePermit,
+        ready: Option<watch::Sender<bool>>,
+    ) -> Reply {
+        Reply {
+            result,
+            stop: Stop {
+                closed: peer.closed.clone(),
+                shutdown: self.workers.shutdown.clone(),
+                abandoned: CancellationToken::new(),
+                deadline: expires.min(Instant::now() + DELIVERY),
+            },
+            ready,
+            slot,
+        }
+    }
+
     fn save(
         &self,
         peer: &Connection,
         id: String,
         expires: Instant,
         state: State,
-    ) -> Result<(), Refusal> {
+    ) -> Result<watch::Sender<bool>, Refusal> {
         let mut pending = self.sweep();
         self.live(peer)?;
         if expires <= Instant::now() {
@@ -176,51 +263,84 @@ impl Discovery {
             pending.swap_remove(i);
             return Err(Refusal::Invalid);
         }
+        let (tx, ready) = watch::channel(false);
         pending.push(Entry {
+            ready,
+            waiting: None,
             owner: peer.id(),
             closed: peer.closed.clone(),
             id,
             expires,
             state,
         });
-        Ok(())
+        Ok(tx)
     }
 
-    // Remove under the lock before decoding, checking policy or awaiting
-    // a worker. No failure can put the consumed position back.
-    fn take(&self, peer: &Connection, params: &Value, field: &str) -> Result<Entry, Refusal> {
+    async fn take(&self, peer: &Connection, params: &Value, field: &str) -> Result<Entry, Refusal> {
         let id = params[field].as_str().ok_or(Refusal::Invalid)?;
+        let waiting = CancellationToken::new();
+        let _cancel = waiting.clone().drop_guard();
+        let (mut ready, expires) = {
+            let mut pending = self.sweep();
+            self.live(peer)?;
+            // Consume the position before waiting, but leave any snapshot
+            // sweepable even if this request is never polled again.
+            let entry = pending
+                .iter_mut()
+                .find(|e| {
+                    e.owner == peer.id()
+                        && e.state.field() == field
+                        && e.id == id
+                        && e.waiting.is_none()
+                })
+                .ok_or(Refusal::Invalid)?;
+            entry.waiting = Some(waiting.clone());
+            (entry.ready.clone(), entry.expires)
+        };
+        // A Client may already see the previous LF while flush is pending.
+        // Never run its follow-up until that local handoff succeeds.
+        tokio::select! {
+            biased;
+            _ = self.workers.shutdown.cancelled() => return Err(Refusal::Closed),
+            _ = peer.closed() => return Err(Refusal::Closed),
+            _ = tokio::time::sleep_until(expires) => return Err(Refusal::Invalid),
+            result = ready.wait_for(|v| *v) => { result.map_err(|_| Refusal::Invalid)?; },
+        }
         let mut pending = self.sweep();
         self.live(peer)?;
         let index = pending
             .iter()
-            .position(|e| e.owner == peer.id() && e.state.field() == field && e.id == id)
+            .position(|e| e.waiting.as_ref() == Some(&waiting))
             .ok_or(Refusal::Invalid)?;
         Ok(pending.swap_remove(index))
     }
 
-    fn negotiate(&self, peer: &Connection, params: Value) -> Result<Value, Refusal> {
+    fn stage_offer(&self, peer: &Connection, params: Value) -> Result<Reply, Refusal> {
         let (ack, agreement) = Negotiation::accept(params)?;
-        self.save(
+        let slot = self.reserve()?;
+        let expires = Instant::now() + OFFER_LIFETIME;
+        let ready = self.save(
             peer,
             agreement.id().to_string(),
-            Instant::now() + OFFER_LIFETIME,
+            expires,
             State::Offer(agreement),
         )?;
-        Ok(ack)
+        Ok(self.reply(peer, ack, expires, slot, Some(ready)))
     }
 
     // The trusted host supplies a synchronous policy over the complete
     // compact binding. Never source this decision from a Client payload.
-    async fn query(
+    async fn stage_query(
         &self,
         peer: &Connection,
         params: Value,
         allow: impl Fn(&[u8]) -> bool,
-    ) -> Result<Value, Refusal> {
-        let State::Offer(agreement) = self.take(peer, &params, "negotiation_id")?.state else {
+    ) -> Result<Reply, Refusal> {
+        let State::Offer(agreement) = self.take(peer, &params, "negotiation_id").await?.state
+        else {
             return Err(Refusal::Invalid);
         };
+        let slot = self.reserve()?;
         let history = agreement.history();
         let (binding, query) = agreement.decode(params)?;
         let (pool, operation) = match query {
@@ -246,16 +366,17 @@ impl Discovery {
         };
         pin.authorize(&allow)?;
         let result = self.workers.observe(peer, pin.config()?, operation).await?;
-        self.publish(peer, pin, result, Instant::now() + LIFETIME, allow)
+        self.publish(peer, pin, result, Instant::now() + LIFETIME, allow, slot)
     }
 
-    async fn next(
+    async fn stage_next(
         &self,
         peer: &Connection,
         params: Value,
         allow: impl Fn(&[u8]) -> bool,
-    ) -> Result<Value, Refusal> {
-        let entry = self.take(peer, &params, "listing_id")?;
+    ) -> Result<Reply, Refusal> {
+        let entry = self.take(peer, &params, "listing_id").await?;
+        let slot = self.reserve()?;
         let State::Transfer(pin, Next::Catalog(listing)) = entry.state else {
             return Err(Refusal::Invalid);
         };
@@ -269,16 +390,17 @@ impl Discovery {
                 Operation::List(scan, Some(entry.expires)),
             )
             .await?;
-        self.publish(peer, pin, result, entry.expires, allow)
+        self.publish(peer, pin, result, entry.expires, allow, slot)
     }
 
-    fn read(
+    async fn stage_read(
         &self,
         peer: &Connection,
         params: Value,
         allow: impl Fn(&[u8]) -> bool,
-    ) -> Result<Value, Refusal> {
-        let entry = self.take(peer, &params, "inspection_id")?;
+    ) -> Result<Reply, Refusal> {
+        let entry = self.take(peer, &params, "inspection_id").await?;
+        let slot = self.reserve()?;
         let State::Transfer(pin, Next::Inspection(inspection)) = entry.state else {
             return Err(Refusal::Invalid);
         };
@@ -290,6 +412,7 @@ impl Discovery {
             (reply, next.map(Next::Inspection)),
             entry.expires,
             allow,
+            slot,
         )
     }
 
@@ -300,20 +423,23 @@ impl Discovery {
         (reply, next): (Value, Option<Next>),
         expires: Instant,
         allow: impl Fn(&[u8]) -> bool,
-    ) -> Result<Value, Refusal> {
+        slot: OwnedSemaphorePermit,
+    ) -> Result<Reply, Refusal> {
         pin.authorize(&allow)?;
         self.live(peer)?;
         if Instant::now() >= expires {
             return Err(Refusal::Invalid);
         }
-        if let Some(next) = next {
+        let ready = if let Some(next) = next {
             let state = State::Transfer(pin, next);
             let id = reply["position"][state.field()]
                 .as_str()
                 .ok_or(Refusal::Invalid)?;
-            self.save(peer, id.to_owned(), expires, state)?;
-        }
-        Ok(reply)
+            Some(self.save(peer, id.to_owned(), expires, state)?)
+        } else {
+            None
+        };
+        Ok(self.reply(peer, reply, expires, slot, ready))
     }
 
     async fn shutdown(&self) -> Result<(), Fault> {
