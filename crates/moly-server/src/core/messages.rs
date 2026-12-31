@@ -1,6 +1,9 @@
 //! Session mailbox only: no timers, delivery tasks, or Client-owned scheduling.
 use super::*;
 
+#[cfg(test)]
+pub(super) mod saved;
+
 const MAX_PENDING: usize = 16;
 const MAX_PENDING_BYTES: usize = 128 * 1024;
 
@@ -24,6 +27,36 @@ struct Waiting {
     input: PendingMessage,
     config_revision: u64,
     config: ResolvedConfig,
+}
+
+impl Waiting {
+    fn new(
+        request: MessageSend,
+        snapshot: ConfigSnapshot,
+        active: Option<RunId>,
+    ) -> Result<Self, ProtocolError> {
+        validate(&request.message)?;
+        if let Some(target) = request.expected_run_id {
+            if request.mode != MessageMode::Steer {
+                return Err(error("invalid_params", "only steering can target a run"));
+            }
+            if active != Some(target) {
+                return Err(error("stale_run", "target run is not active"));
+            }
+        }
+        let message_id = MessageId::new();
+        Ok(Self {
+            input: PendingMessage {
+                message_id,
+                mode: request.mode,
+                expected_run_id: request.expected_run_id,
+                message: request.message,
+                held: false,
+            },
+            config_revision: snapshot.revision,
+            config: snapshot.config.ok_or_else(not_configured)?,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -118,27 +151,8 @@ impl Session {
                     return Err(error("invalid_params", "expected message mode"));
                 }
                 let request: MessageSend = decode(params)?;
-                validate(&request.message)?;
-                if let Some(target) = request.expected_run_id {
-                    if request.mode != MessageMode::Steer {
-                        return Err(error("invalid_params", "only steering can target a run"));
-                    }
-                    if !self.is_active(target) {
-                        return Err(error("stale_run", "target run is not active"));
-                    }
-                }
-                let message_id = MessageId::new();
-                let item = Waiting {
-                    input: PendingMessage {
-                        message_id,
-                        mode: request.mode,
-                        expected_run_id: request.expected_run_id,
-                        message: request.message,
-                        held: false,
-                    },
-                    config_revision: snapshot.revision,
-                    config: snapshot.config.ok_or_else(not_configured)?,
-                };
+                let item = Waiting::new(request, snapshot, self.active.as_ref().map(|a| a.id))?;
+                let message_id = item.input.message_id;
                 if self.active.is_none() {
                     return value(self.deliver_run(item));
                 }

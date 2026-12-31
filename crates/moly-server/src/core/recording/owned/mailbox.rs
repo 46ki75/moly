@@ -1,9 +1,9 @@
 //! Receipt-gated mailbox transitions for a single model step. No Client
-//! transport, real activation, queue advancement or execution authority.
-use super::{Failure, Proposal, Refusal, Writer};
+//! transport, real activation, in-run steering or execution authority.
+use super::{Failure, Proposal, Reconciled, Refusal, Writer};
 use crate::core::{Connection, messages};
 use moly_protocol::{
-    ConnectionId, RunId,
+    ConnectionId, MessageId, MessageState, ResolvedConfig, RunId,
     history::{
         Attribution, EntryId, ProviderData,
         v2::{Disposition, EntryData, HistoryEntry, HistoryRecord},
@@ -18,6 +18,8 @@ use std::{
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+mod delivery;
 
 #[path = "../../../../../../conformance/session-store/mailbox.rs"]
 pub(super) mod tests;
@@ -68,6 +70,17 @@ pub(in crate::core) enum Progress {
         run: RunId,
         work: Option<CancellationToken>,
     },
+    Delivered {
+        message_id: MessageId,
+        run: RunId,
+        config_revision: u64,
+        config: Box<ResolvedConfig>,
+        work: Option<CancellationToken>,
+    },
+    Settled {
+        outcome: Reconciled,
+        delivery: Option<(MessageId, MessageState)>,
+    },
     Frozen,
     Closing,
     InvalidAnswer,
@@ -84,7 +97,8 @@ enum Used {
 }
 
 struct Turn {
-    owner: (ConnectionId, NonZeroU64),
+    // Automatically reserved inputs have no Client submission authority.
+    owner: Option<(ConnectionId, NonZeroU64)>,
     run: RunId,
     start: EntryId,
     work: CancellationToken,
@@ -101,12 +115,14 @@ enum Step {
     Start,
     Check(u64),
     Answer(u64),
-    End(Disposition),
+    End(Disposition, u64),
+    Resolve,
 }
 
 enum Outcome {
     Recorded,
     Checked(Proposal),
+    Resolved(Reconciled),
 }
 
 // A task owns the *only* writer. Its join handle is the one outstanding
@@ -122,6 +138,7 @@ pub(in crate::core) struct Mailbox {
     activation: Activation,
     seen: HashMap<ConnectionId, HashMap<NonZeroU64, Used>>,
     turn: Option<Turn>,
+    queue: messages::saved::Deliveries,
     lane: Lane,
     // Conformance observer for readiness during the input handoff.
     // Waking alone is never treated as evidence of loss.
@@ -176,6 +193,7 @@ impl Mailbox {
             activation: Activation(Arc::default()),
             seen: HashMap::new(),
             turn: None,
+            queue: Default::default(),
             lane: Lane::Ready(Box::new(writer)),
             handoff: Waker::noop().clone(),
         })
@@ -191,8 +209,15 @@ impl Mailbox {
         }
     }
 
+    fn fenced(&self) -> bool {
+        matches!(
+            self.lane,
+            Lane::Stopped(_) | Lane::Pending(Step::Resolve, _)
+        )
+    }
+
     fn scope(&mut self, target: Submission<'_>) -> Result<&mut HashMap<NonZeroU64, Used>, Reject> {
-        if matches!(self.lane, Lane::Stopped(_)) {
+        if self.fenced() {
             return Err(Reject::Fenced);
         }
         if !Arc::ptr_eq(&self.activation.0, &target.activation.0)
@@ -225,16 +250,31 @@ impl Mailbox {
             return Err(Reject::Busy);
         }
         messages::validate(&text).map_err(|_| Reject::Invalid)?;
+        self.begin(
+            Some((target.connection.id(), target.id)),
+            RunId::new(),
+            text,
+            time,
+        );
+        Ok(())
+    }
+
+    fn begin(
+        &mut self,
+        owner: Option<(ConnectionId, NonZeroU64)>,
+        run: RunId,
+        text: String,
+        time: u64,
+    ) {
         let start = EntryId::new();
         self.turn = Some(Turn {
-            owner: (target.connection.id(), target.id),
-            run: RunId::new(),
+            owner,
+            run,
             start,
             work: CancellationToken::new(),
             cancelled: None,
         });
         self.record(Step::Start, start, EntryData::Start { text }, time);
-        Ok(())
     }
 
     pub(in crate::core) fn cancel(
@@ -247,12 +287,27 @@ impl Mailbox {
             ids.insert(target.id, Used::Preempted);
             return Ok(Cancellation::Preempted);
         }
-        let Some(turn) = self.turn.as_mut() else {
-            return Err(Reject::TooLate);
-        };
-        if turn.owner != (target.connection.id(), target.id)
+        let turn = self
+            .turn
+            .as_ref()
+            .filter(|t| t.owner == Some((target.connection.id(), target.id)))
+            .ok_or(Reject::TooLate)?;
+        self.cancel_run(turn.run, time)
+    }
+
+    // Exact trusted internal control, not a Client cancellation address.
+    pub(in crate::core) fn cancel_run(
+        &mut self,
+        run: RunId,
+        time: u64,
+    ) -> Result<Cancellation, Reject> {
+        if self.fenced() {
+            return Err(Reject::Fenced);
+        }
+        let turn = self.turn.as_mut().ok_or(Reject::TooLate)?;
+        if turn.run != run
             || turn.cancelled.is_some()
-            || matches!(self.lane, Lane::Pending(Step::Answer(_) | Step::End(_), _))
+            || matches!(self.lane, Lane::Pending(Step::Answer(_) | Step::End(..), _))
         {
             return Err(Reject::TooLate);
         }
@@ -275,7 +330,7 @@ impl Mailbox {
         attribution: Attribution,
         time: u64,
     ) -> Result<(), Reject> {
-        if matches!(self.lane, Lane::Stopped(_)) {
+        if self.fenced() {
             return Err(Reject::Fenced);
         }
         if !matches!(self.lane, Lane::Ready(_)) || !self.turn.as_ref().is_some_and(|t| t.run == run)
@@ -300,8 +355,10 @@ impl Mailbox {
         F: FnOnce(Box<Writer>) -> Fut + Send + 'static,
         Fut: Future<Output = (Box<Writer>, Result<Outcome, Failure>)>,
     {
-        let Lane::Ready(writer) = std::mem::replace(&mut self.lane, Lane::Stopped(None)) else {
-            unreachable!("mailbox serializes writes")
+        let writer = match std::mem::replace(&mut self.lane, Lane::Stopped(None)) {
+            Lane::Ready(writer) => writer,
+            Lane::Stopped(Some(writer)) if matches!(step, Step::Resolve) => writer,
+            _ => unreachable!("mailbox serializes writes"),
         };
         // Conformance: one isolated worker, including synchronous tree
         // validation. A live host must budget workers and pipe capacity.
@@ -314,7 +371,8 @@ impl Mailbox {
 
     fn record(&mut self, step: Step, id: EntryId, data: EntryData, time: u64) {
         let preview = matches!(step, Step::Check(_));
-        let handoff = matches!(step, Step::Start).then(|| self.handoff.clone());
+        let start = matches!(step, Step::Start);
+        let handoff = self.monitor_handoff(&step).then(|| self.handoff.clone());
         self.launch(step, move |mut writer| async move {
             let result = async {
                 let base = &writer.view.grant.summary;
@@ -340,6 +398,8 @@ impl Mailbox {
                     // A cold Windows pipe read can require a blocking
                     // task. Arm it before the receipt sits in the slot.
                     probe(&mut writer, &waker);
+                }
+                if start {
                     writer
                         .view
                         .recording
@@ -353,6 +413,12 @@ impl Mailbox {
         });
     }
 
+    fn monitor_handoff(&self, step: &Step) -> bool {
+        matches!(step, Step::Start)
+            || matches!(step, Step::End(Disposition::Completed, _))
+                && self.pending().next().is_some()
+    }
+
     fn end(&mut self, disposition: Disposition, time: u64) {
         let turn = self.turn.as_ref().expect("terminal run");
         turn.work.cancel();
@@ -360,11 +426,14 @@ impl Mailbox {
             run_id: turn.start,
             disposition,
         };
-        self.record(Step::End(disposition), EntryId::new(), data, time);
+        self.record(Step::End(disposition, time), EntryId::new(), data, time);
     }
 
     fn stop(&mut self, error: Failure) -> Failure {
         self.turn = None;
+        if self.reserved().is_none() {
+            self.queue.hold_all();
+        }
         if let Lane::Ready(writer) = std::mem::replace(&mut self.lane, Lane::Stopped(None)) {
             self.lane = Lane::Stopped(Some(writer));
         }
@@ -388,7 +457,9 @@ impl Mailbox {
         };
         // A confirmed input cannot be erased, but an already-observable
         // channel loss while its receipt was queued must not start work.
-        if matches!(self.lane, Lane::Pending(Step::Start, _)) && result.is_ok() {
+        if matches!(&self.lane, Lane::Pending(step, _) if self.monitor_handoff(step))
+            && result.is_ok()
+        {
             probe(&mut writer, Waker::noop());
         }
         let Lane::Pending(step, _) = std::mem::replace(&mut self.lane, Lane::Ready(writer)) else {
@@ -402,14 +473,25 @@ impl Mailbox {
         step: Step,
         result: Result<Outcome, Failure>,
     ) -> Result<Progress, Failure> {
+        if matches!(step, Step::Resolve) {
+            return self.settle(result);
+        }
         let turn = self.turn.as_ref().expect("pending run");
         let run = turn.run;
         match (step, result) {
             (Step::Start, Err(error @ Failure::Refused(_))) => {
                 self.turn = None;
+                self.queue.hold_all();
                 Err(error)
             }
+            (Step::Start, Err(error @ Failure::Store(_))) if matches!(&self.lane, Lane::Ready(w) if w.pending.is_none()) =>
+            {
+                // StoreClient ruled out dispatch, but the channel is lost.
+                self.queue.hold_all();
+                Err(self.stop(error))
+            }
             (Step::Start, Ok(Outcome::Recorded)) => {
+                let delivered = self.reserved().map(|_| self.queue.deliver());
                 let work = if matches!(&self.lane, Lane::Ready(writer) if writer.is_fenced()) {
                     self.stop(Failure::Fenced);
                     None
@@ -419,7 +501,17 @@ impl Mailbox {
                 } else {
                     Some(turn.work.child_token())
                 };
-                Ok(Progress::Accepted { run, work })
+                if let Some((message_id, config_revision, config)) = delivered {
+                    Ok(Progress::Delivered {
+                        message_id,
+                        run,
+                        config_revision,
+                        config: Box::new(config),
+                        work,
+                    })
+                } else {
+                    Ok(Progress::Accepted { run, work })
+                }
             }
             (Step::Check(_), Ok(Outcome::Checked(_)) | Err(Failure::Refused(_)))
                 if turn.cancelled.is_some() =>
@@ -445,7 +537,7 @@ impl Mailbox {
                 self.end(Disposition::Completed, time);
                 Ok(Progress::Closing)
             }
-            (Step::End(disposition), Ok(Outcome::Recorded)) => {
+            (Step::End(disposition, time), Ok(Outcome::Recorded)) => {
                 self.turn = None;
                 let answer = if disposition == Disposition::Completed {
                     let Lane::Ready(writer) = &self.lane else {
@@ -461,6 +553,14 @@ impl Mailbox {
                 } else {
                     None
                 };
+                if matches!(&self.lane, Lane::Ready(w) if w.is_fenced()) {
+                    self.stop(Failure::Fenced);
+                } else if disposition != Disposition::Completed {
+                    self.queue.hold_all();
+                } else if let Some((next, text)) = self.queue.next_start() {
+                    // No competing start or discard between selection and reservation.
+                    self.begin(None, next, text, time);
+                }
                 Ok(Progress::Ended {
                     run,
                     disposition,
@@ -475,7 +575,13 @@ impl Mailbox {
     // Retire this incarnation. A fenced writer must be reconciled
     // explicitly, never made runnable by a late or recovered receipt.
     pub(in crate::core) fn take_writer(&mut self) -> Result<Box<Writer>, Reject> {
-        if self.turn.is_some() {
+        // Explicit reconciliation has no live turn. All held input may
+        // be discarded before its join is consumed; the worker still owns
+        // the only writer until the mailbox handles that completion.
+        if self.turn.is_some()
+            || self.pending().next().is_some()
+            || matches!(self.lane, Lane::Pending(..))
+        {
             return Err(Reject::Busy);
         }
         match std::mem::replace(&mut self.lane, Lane::Stopped(None)) {

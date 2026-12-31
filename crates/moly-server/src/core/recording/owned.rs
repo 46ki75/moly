@@ -429,6 +429,14 @@ impl Writer {
         Ok(())
     }
 
+    // An exclusive grant at the old base can settle queued input even
+    // if a later page fails. It cannot install a view or unfence writes.
+    fn ruled_out_publication(&self) -> bool {
+        !self.retired
+            && self.pending.is_some()
+            && self.observed.as_ref().is_some_and(|load| load.base_seen)
+    }
+
     /// Only reconcile after a loss. A failed or canceled attempt never
     /// installs a partial view or discards evidence of possible publication.
     pub(in crate::core) async fn reconcile(

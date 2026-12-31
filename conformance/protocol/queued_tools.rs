@@ -47,7 +47,7 @@ impl AsyncWrite for Gate {
     }
 }
 
-fn config() -> Result<ConfigSnapshot, ProtocolError> {
+pub(super) fn config() -> Result<ConfigSnapshot, ProtocolError> {
     decode(json!({"revision":1, "config":{
         "provider":{"command":{"executable":""},"options":{}},
         "workspace":"relative", "secret_ref":"gate"

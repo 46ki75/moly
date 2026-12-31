@@ -15,6 +15,9 @@ use moly_protocol::{
 };
 use std::num::NonZeroU64;
 
+#[path = "queued_start_linux.rs"]
+mod queued_start;
+
 type Test = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 fn target<'a>(activation: &'a Activation, connection: &'a Connection, n: usize) -> Submission<'a> {

@@ -9,11 +9,20 @@ use moly_protocol::{
 };
 use moly_store_client::{Config, Error};
 use serde_json::json;
-use std::{num::NonZeroU64, time::Duration};
-use tokio::{net::TcpListener, time::timeout};
+use std::{
+    num::NonZeroU64,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Wake, Waker},
+    time::Duration,
+};
+use tokio::{net::TcpListener, sync::Notify, time::timeout};
 
 type Test<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const LIMIT: Duration = Duration::from_secs(15);
+
+#[path = "queued_start.rs"]
+mod queued_start;
 
 async fn open(scenario: &str, argument: String) -> Test<Mailbox> {
     let session = SessionId::new();
@@ -213,34 +222,27 @@ pub(in crate::core::recording::owned) async fn accept_without_work_on_last_tick(
     .await??
 }
 
-#[tokio::test]
-async fn ownership_loss_while_a_receipt_is_queued_preserves_input_without_work() -> Test {
-    use std::{
-        pin::Pin,
-        sync::Arc,
-        task::{Context, Wake, Waker},
-    };
-    use tokio::sync::Notify;
-
-    struct Signal(Notify);
-    impl Wake for Signal {
-        fn wake(self: Arc<Self>) {
-            self.0.notify_one();
-        }
+struct Signal(Notify);
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
     }
-    let (mut mailbox, listener) = gated("stdout_loss").await?;
-    let (conn, _rx) = Connection::new();
-    let turn = Submission {
-        activation: &mailbox.activation(),
-        connection: &conn,
-        id: NonZeroU64::MIN,
-    };
+}
+
+fn observe(mailbox: &mut Mailbox) -> Arc<Signal> {
     // Observe the actual worker arming its idle monitor. Never poll
     // the Store ourselves: that would mask a cold Windows pipe read.
     let loss = Arc::new(Signal(Notify::new()));
     mailbox.handoff = Waker::from(loss.clone());
-    mailbox.start(turn, "fixture".into(), 10)?;
-    let before_receipt = timeout(LIMIT, child::ready(&listener)).await??;
+    loss
+}
+
+async fn close_before_next(
+    mailbox: &mut Mailbox,
+    listener: &TcpListener,
+    loss: Arc<Signal>,
+) -> Test<tokio::io::BufReader<tokio::net::TcpStream>> {
+    let before_receipt = timeout(LIMIT, child::ready(listener)).await??;
     let Lane::Pending(_, job) = &mut mailbox.lane else {
         return Err("no worker".into());
     };
@@ -255,11 +257,26 @@ async fn ownership_loss_while_a_receipt_is_queued_preserves_input_without_work()
     timeout(LIMIT, done.0.notified()).await?;
     assert!(job.is_finished());
 
-    // Close stdout with the confirmed input still queued. Keep the child
+    // Close stdout with the confirmed receipt still queued. Keep the child
     // alive so process exit cannot mask a missing pipe-loss check.
-    drop(timeout(LIMIT, child::ready(&listener)).await??);
-    let _after_close = timeout(LIMIT, child::ready(&listener)).await??;
+    drop(timeout(LIMIT, child::ready(listener)).await??);
+    let after_close = timeout(LIMIT, child::ready(listener)).await??;
     timeout(LIMIT, loss.0.notified()).await?;
+    Ok(after_close)
+}
+
+#[tokio::test]
+async fn ownership_loss_while_a_receipt_is_queued_preserves_input_without_work() -> Test {
+    let (mut mailbox, listener) = gated("stdout_loss").await?;
+    let (conn, _rx) = Connection::new();
+    let turn = Submission {
+        activation: &mailbox.activation(),
+        connection: &conn,
+        id: NonZeroU64::MIN,
+    };
+    let loss = observe(&mut mailbox);
+    mailbox.start(turn, "fixture".into(), 10)?;
+    let _after_close = close_before_next(&mut mailbox, &listener, loss).await?;
     let mut mailbox = accept_without_work_on_last_tick(mailbox).await?;
     assert_eq!(mailbox.cancel(turn, 50), Err(Reject::Fenced));
     let writer = mailbox.take_writer()?;
