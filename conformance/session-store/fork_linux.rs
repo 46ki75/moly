@@ -4,7 +4,7 @@ use crate::tests::Test;
 use moly_protocol::history::v2::ConversationHistory;
 use serde_json::json;
 
-fn records(last: u64) -> Vec<String> {
+pub(super) fn records(last: u64) -> Vec<String> {
     let raw = include_str!("../history/runs.jsonl");
     let history = ConversationHistory::from_jsonl(raw).expect("fixture");
     let mut entries: Vec<_> = history

@@ -254,6 +254,12 @@ receipts. Attachment and permission changes are synthetic, not authentication
 tests. [Linux cases](session-store/mailbox_linux.rs) check the
 private mailbox against real JSONL processes, including early cancellation,
 identity exhaustion, activation changes, scheduling and restored context.
+[Execution-head changes](session-store/selection.rs) cover a gated
+receipt, dropped waits, exhausted capacity, ownership loss and explicit
+settlement. [Linux selection cases](session-store/selection_linux.rs)
+reopen the same JSONL tree after switching branches without input. They
+also check delayed submissions, queued and held input, and the parent of
+the next synthetic start.
 [Queued starts](session-store/queued_start.rs) exercise reservation, lost
 receipts, explicit reconciliation and observed ownership loss. The
 [Linux queue cases](session-store/queued_start_linux.rs) check priority,

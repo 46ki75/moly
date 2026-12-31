@@ -18,6 +18,8 @@ use std::num::NonZeroU64;
 
 #[path = "queued_start_linux.rs"]
 mod queued_start;
+#[path = "selection_linux.rs"]
+mod selection;
 #[path = "tool_replies.rs"]
 mod tool_replies;
 

@@ -271,6 +271,22 @@ case but keep the writer fenced. Even a recovered delivery cannot signal
 work or revive the mailbox. Pending or held input blocks ordinary
 writer extraction and remains volatile.
 
+The test-only mailbox also serializes explicit
+[execution-head changes](session-store.md#what-survives). The host supplies
+an authorized request for a different head at an exact activation and
+revision. Require an idle mailbox with no pending or held input. In the
+worker, check for the virtual root or a run end, then commit the selection
+without appending entries. While waiting, refuse competing changes and
+starts. A local preflight refusal leaves the old selection in place.
+
+On confirmation the fixture retires the activation, not the session.
+Otherwise a delayed start addressed before the switch could land on a
+different branch. Even switching back must not revive that address. A
+fresh mailbox requires a settled writer and new attachment decisions.
+On an uncertain write, reconcile the exact operation: another owner
+could have selected the same head or superseded the change. This models
+neither public branch controls nor Client notification and reattachment.
+
 The [tool-turn proof](../crates/moly-server/src/core/recording/owned/mailbox/tools.rs)
 uses the first confirmed direct input in a fresh conversation. A trusted
 fixture supplies the registry and configuration, not stored history. Each

@@ -60,15 +60,22 @@ def bad_page(view, scenario, entries):
     sys.stdin.buffer.read(1)
 
 
-def head_only(marker, attempt, session, claim):
+def head_only(marker, attempt, session, claim, scenario):
     rpc, params = receive("store.commit")
     operation = marker.read_text() if attempt else params["operation_id"]
     assert params == dict(session_id=session, claim=claim, operation_id=operation,
                           base_revision="2", revision="3", head=None, entries=[])
-    if not attempt:
+    gated = scenario in ("head_gate", "head_eof")
+    if gated:
+        block()
+    elif not attempt:
         marker.write_text(operation)
         return
     reply(rpc, session_id=session, operation_id=operation, revision="3", durable_through="3")
+    if scenario == "head_eof":
+        block()
+        os.close(1)
+        return block()
     release(session, claim)
 
 
@@ -129,6 +136,10 @@ def main():
     if scenario.startswith("page_"):
         entries.append(original)
         revision, head = "3", uid(2)
+    elif scenario in ("head_gate", "head_eof", "head_full"):
+        entries.append(original)
+        revision, head = "2", uid(2)
+        grant = 0 if scenario == "head_full" else 1
     elif scenario in ("other_owner", "head_backfill", "head_later"):
         entries.append(original)
         revision, head = "2", uid(2)
@@ -249,8 +260,11 @@ def main():
         reply(rpc, session_id=session, operation_id=params["operation_id"],
               revision="7", durable_through="7")
         return release(session, claim)
-    if scenario in ("head_backfill", "head_later") or (scenario == "other_owner" and not attempt):
-        return head_only(marker, attempt, session, claim)
+    if scenario == "head_full":
+        return release(session, claim)
+    if scenario in ("head_gate", "head_eof", "head_backfill", "head_later") or (
+            scenario == "other_owner" and not attempt):
+        return head_only(marker, attempt, session, claim, scenario)
     if attempt and not retry and scenario not in ("before", "refused", "idle", "cancel_before",
                                                    "future_head", "other_owner"):
         # A retry against contradictory evidence must not look successful.

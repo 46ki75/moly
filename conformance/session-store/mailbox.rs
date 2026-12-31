@@ -25,6 +25,8 @@ const LIMIT: Duration = Duration::from_secs(15);
 mod accepted;
 #[path = "queued_start.rs"]
 mod queued_start;
+#[path = "selection.rs"]
+mod selection;
 #[path = "tool_gates.rs"]
 mod tool_gates;
 

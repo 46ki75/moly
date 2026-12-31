@@ -38,7 +38,7 @@ async fn start(
     Ok(run)
 }
 
-async fn complete(m: &mut Mailbox, run: RunId, time: u64) -> Test {
+pub(super) async fn complete(m: &mut Mailbox, run: RunId, time: u64) -> Test {
     m.answer(run, "done".into(), None, source(), time)?;
     assert!(matches!(m.next().await?, Progress::Frozen));
     assert!(matches!(m.next().await?, Progress::Closing));
