@@ -22,6 +22,8 @@ mod messages;
 // Not a v3 entry point. Compile against the real Core under conformance
 // until saved-session activation can supply trusted, reconciled snapshots.
 #[cfg(test)]
+mod naming;
+#[cfg(test)]
 mod reconstruction;
 #[cfg(test)]
 mod recording;

@@ -32,6 +32,10 @@ Keep this directory outside implementation archives.
   binary (`cargo test --locked -p moly-server --bin moly-server core::projection::`).
   They check candidate messages and session-wide blockers, not Provider
   replay, disk durability or runtime restoration.
+  [Title cases](history/naming.rs) in the same binary (`core::naming::`)
+  check first acceptance across branches, ambiguous order, existing names,
+  manual rename precedence and bounded local suggestions. They use synthetic
+  acceptance and rename evidence, not live events or stored title updates.
   Build workspace binaries first (see below), then run
   `cargo test --locked -p moly-server --bin moly-server recording` for
   [live-step previews](history/recording_live.rs), [recovery](history/recording_recovery.rs),

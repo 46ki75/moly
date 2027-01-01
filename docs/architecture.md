@@ -36,6 +36,27 @@ separate historical assistant attribution; it is neither a ModelRequest nor
 proof of replay compatibility. It can exceed one MPP frame. No current
 authority, Provider binding, credentials or queue state are derived from it.
 
+The [title preview](../crates/moly-server/src/core/naming.rs) is also
+conformance-only. It checks the whole v2 tree but does not need an idle
+session or a selected branch. For an unnamed, nonforked conversation,
+the host supplies one consistent, authorized observation with synthetic
+acceptance bounds for every start. A queued turn counts at acceptance;
+steering cannot be first because delivery requires an accepted start.
+Even if all starts were accepted, [receipt consumption can differ from
+write order](https://github.com/46ki75/moly/issues/68#issuecomment-8268453542).
+Suggest a title only if one confirmed start's latest possible acceptance
+strictly precedes every other start's earliest possible acceptance.
+Missing information about acceptance or renaming is not proof of absence.
+
+The fixture uses only the first line, trims whitespace and controls,
+replaces internal ones with spaces and limits the result to 80 Unicode
+scalars including any truncation mark. A blank line gets a placeholder.
+These are preview choices, not storage limits or terminal escaping.
+A manual rename takes precedence over an initial name or a suggestion.
+A preview cannot authorize a later write. Publication would have to
+respect intervening renames. Current Stores supply neither the necessary
+evidence nor editable [title metadata](session-store.md#titles-and-retention).
+
 The experimental [Moly Session Store Protocol (MSSP) v1 and v2](session-store-protocol.md)
 defines a separate boundary. `moly-protocol::store` checks individual payloads
 (up to 4 MiB excluding LF) and correlates replies, not transport, channel
