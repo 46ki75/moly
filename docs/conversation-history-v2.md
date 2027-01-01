@@ -126,10 +126,15 @@ Preserve all raw history. For later context use only selected ancestry:
 completed runs contribute all messages; failed, cancelled and interrupted runs
 contribute only accepted users (`start` and delivered `steer`), never provisional
 assistant or tool messages. The [Agent Server projection tests](../conformance/history/projection.rs)
-exercise this rule without activating a session. Even a complete candidate
-requires independent checks for a trusted binding, replay compatibility,
-fresh authority and capacity before inference. The projection is not a live
-operation; there is no runtime saving or restoration here.
+exercise this rule with synthetic inputs, without activating a session.
+The format does not record whether the mailbox consumed a write receipt.
+A crash can leave a `start` or `steer` in history before acceptance. Even
+after explicit closure, a structural projection of that branch cannot
+establish the input's eligibility for later context.
+
+A candidate still requires independent checks for a trusted binding, replay
+compatibility, fresh authority and capacity before inference. The projection
+is not a live operation; there is no runtime saving or restoration here.
 
 Treat snapshots as untrusted and sensitive. Keep credentials, bearer handles
 and leases out of history. Never log payloads; report typed, redacted errors.

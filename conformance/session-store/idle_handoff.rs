@@ -81,6 +81,7 @@ async fn unsuccessful_end_holds_input_and_fences_a_lost_writer() -> Test {
         let Progress::Accepted {
             run,
             work: Some(work),
+            ..
         } = next(&mut m).await?
         else {
             return Err("missing start".into());

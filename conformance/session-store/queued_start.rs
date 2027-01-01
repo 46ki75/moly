@@ -44,6 +44,7 @@ async fn queue_admission_requires_the_exact_activation_even_with_the_current_run
     let Progress::Accepted {
         run,
         work: Some(work),
+        ..
     } = next(&mut m).await?
     else {
         return Err("expected direct input".into());
@@ -106,7 +107,10 @@ async fn prepare(m: &mut Mailbox) -> Test<(MessageId, MessageId)> {
         id: NonZeroU64::MIN,
     };
     m.start(key, "fixture".into(), 10)?;
-    let Progress::Accepted { run, work: Some(_) } = next(m).await? else {
+    let Progress::Accepted {
+        run, work: Some(_), ..
+    } = next(m).await?
+    else {
         return Err("first turn not accepted".into());
     };
     let first = add(m, &conn, "queued")?;
@@ -204,7 +208,8 @@ async fn only_a_confirmed_end_reserves_and_only_a_confirmed_start_delivers() -> 
     unresolved(&mut m, id);
     let input = timeout(LIMIT, child::cancel(m.next(), &listener)).await??;
     // Synthetic internal control. Neither a Client address nor a published run.
-    let reserved = m.turn.as_ref().ok_or("missing queued start")?.run;
+    let turn = m.turn.as_ref().ok_or("missing queued start")?;
+    let (reserved, start) = (turn.run, turn.start);
     assert_ne!(previous, reserved);
     assert_eq!(m.cancel_run(previous, 39), Err(Reject::TooLate));
     assert_eq!(m.cancel_run(reserved, 40)?, Cancellation::Stopping);
@@ -213,8 +218,9 @@ async fn only_a_confirmed_end_reserves_and_only_a_confirmed_start_delivers() -> 
     drop(input);
     let snapshot = config()?;
     assert!(matches!(next(&mut m).await?, Progress::Delivered {
-        message_id, run, work: None, config, config_revision
-    } if message_id == id && run == reserved && config_revision == snapshot.revision
+        message_id, entry_id, run, work: None, config, config_revision
+    } if message_id == id && entry_id == start && run == reserved
+        && config_revision == snapshot.revision
         && Some(config.as_ref()) == snapshot.config.as_ref()));
     assert_eq!(m.reserved(), None);
     assert_eq!(m.discard(id).expect_err("delivered").code, "not_pending");
@@ -332,9 +338,10 @@ async fn observed_loss_blocks_the_next_reservation_or_work_but_not_confirmed_del
             assert!(m.pending().any(|p| p.message_id == id && p.held));
             m.discard(id)?;
         } else {
+            let start = m.turn.as_ref().ok_or("missing queued start")?.start;
             assert!(matches!(next(&mut m).await?, Progress::Delivered {
-                message_id, work: None, ..
-            } if message_id == id));
+                message_id, entry_id, work: None, ..
+            } if message_id == id && entry_id == start));
             assert_eq!(m.discard(id).expect_err("confirmed").code, "not_pending");
         }
         assert_eq!(m.reserved(), None);

@@ -3,7 +3,9 @@ use super::super::queued_start::stopped;
 use super::*;
 use crate::core::reconstruction::project;
 use crate::core::recording::owned::mailbox::Defer;
-use moly_protocol::{MessageId, MessageMode, MessageSend, MessageState, model::ModelMessage};
+use moly_protocol::{
+    MessageId, MessageMode, MessageSend, MessageState, history::EntryId, model::ModelMessage,
+};
 
 struct SteerGate {
     m: Mailbox,
@@ -99,9 +101,10 @@ impl SteerGate {
         Ok(gate)
     }
 
-    async fn steered(&mut self) -> Test<Option<ModelCallId>> {
+    async fn steered(&mut self) -> Test<(EntryId, Option<ModelCallId>)> {
         let Progress::Steered {
             message_id,
+            entry_id,
             run,
             call,
         } = next(&mut self.m).await?
@@ -111,25 +114,26 @@ impl SteerGate {
         assert_eq!((message_id, run), (self.id, self.run));
         self.delivered();
         assert!(self.m.working_messages(self.first).is_none());
-        Ok(call)
+        Ok((entry_id, call))
     }
 
-    async fn finish(mut self, published: bool) -> Test {
+    async fn finish(mut self, steer: Option<EntryId>) -> Test {
         cancelled(&mut self.m, &self.listener, self.run).await?;
-        if !published {
+        if steer.is_none() {
             self.pending(true);
             self.m.discard(self.id)?;
         }
         let mut w = self.m.take_writer()?;
         assert!(w.inspect_recovery()?.is_none());
         assert_eq!(w.view.grant.guaranteed_commits, 1);
-        assert_eq!(w.view.entries.len(), if published { 7 } else { 6 });
+        assert_eq!(w.view.entries.len(), if steer.is_some() { 7 } else { 6 });
         let view = project(&w.view.recording.history).expect("settled");
         let [ModelMessage::User { text }, rest @ ..] = view.messages.as_slice() else {
             return Err("missing initial input".into());
         };
         assert!(text == "fixture");
-        if published {
+        if let Some(entry_id) = steer {
+            assert_eq!(entry_id, w.view.recording.history.entries[5].id);
             assert!(matches!(rest, [ModelMessage::User { text }] if text == "queued"));
         } else {
             assert!(rest.is_empty());
@@ -162,8 +166,9 @@ async fn cancellation_during_steer_write_or_queued_receipt_keeps_input_without_w
             still_waiting(&mut t.m).await;
         }
         drop(gate);
-        assert!(t.steered().await?.is_none());
-        t.finish(true).await?;
+        let (entry_id, call) = t.steered().await?;
+        assert!(call.is_none());
+        t.finish(Some(entry_id)).await?;
     }
     Ok(())
 }
@@ -230,13 +235,15 @@ async fn loss_at_steer_handoff_delivers_once_without_continuation_or_end() -> Te
     t.saving().await?;
     let _after_close = close_before_next(&mut t.m, &t.listener, loss).await?;
     t.unresolved();
-    assert!(t.steered().await?.is_none());
+    let (entry_id, call) = t.steered().await?;
+    assert!(call.is_none());
     stopped(&mut t.m).await;
     assert_eq!(t.m.cancel_run(t.run, 40), Err(Reject::Fenced));
     let w = t.m.take_writer()?;
     assert!(w.is_fenced() && w.pending.is_none());
     let h = &w.view.recording.history;
     assert_eq!(h.entries.len(), 6);
+    assert_eq!(entry_id, h.entries[5].id);
     let evidence = h.inspect()?;
     assert_eq!(evidence.open_run, Some(h.entries[0].id));
     assert!(evidence.unacknowledged.is_none());
@@ -304,9 +311,10 @@ async fn uncertain_steer_stays_reserved_until_explicit_settlement_without_resumi
 async fn seven_commits_defer_the_steer_but_eight_allow_a_steered_continuation() -> Test {
     for (scenario, published) in [("known", false), ("steer", true)] {
         let mut t = checking_steer(scenario, None).await?;
-        let call = if published {
+        let (steer, call) = if published {
             drop(t.writing().await?);
-            t.steered().await?.ok_or("missing steered continuation")?
+            let (entry_id, call) = t.steered().await?;
+            (Some(entry_id), call.ok_or("missing steered continuation")?)
         } else {
             let Progress::Deferred {
                 message_id,
@@ -319,7 +327,7 @@ async fn seven_commits_defer_the_steer_but_eight_allow_a_steered_continuation() 
             assert_eq!(message_id, t.id);
             assert!(t.m.reserved().is_none());
             t.pending(false);
-            call
+            (None, call)
         };
         assert_ne!(call, t.first);
         assert!(t.m.working_messages(t.first).is_none());
@@ -340,7 +348,7 @@ async fn seven_commits_defer_the_steer_but_eight_allow_a_steered_continuation() 
             assert!(rest.is_empty());
         }
         assert_eq!(t.m.cancel_run(t.run, 40)?, Cancellation::Stopping);
-        t.finish(published).await?;
+        t.finish(steer).await?;
     }
     Ok(())
 }

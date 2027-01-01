@@ -69,9 +69,13 @@ async fn independent_copy_preserves_exact_selected_runs_and_only_their_acknowled
         let selected = head.map(id);
         let source = Fixture::seed_at(&records, selected).await?;
         let mut writer = source.open().await?;
-        let messages = project(&writer.view.recording.history)
-            .expect("settled source")
-            .messages;
+        let original = project(&writer.view.recording.history).expect("settled source");
+        let inputs: Vec<_> = original
+            .users
+            .iter()
+            .map(|s| (s.position, s.entry.id))
+            .collect();
+        let messages = original.messages;
         let evidence = writer.fork_evidence()?;
         assert_eq!(evidence.origin.session_id, source.session_id);
         assert_eq!(evidence.origin.entry_id, selected);
@@ -107,7 +111,17 @@ async fn independent_copy_preserves_exact_selected_runs_and_only_their_acknowled
         assert_eq!(origin.entry_id, selected);
         assert_eq!(history.selection.head, selected);
         assert!(reopened.view.entries == expected);
-        assert!(project(history).expect("settled copy").messages == messages);
+        let candidate = project(history).expect("settled copy");
+        assert!(candidate.messages == messages);
+        // The copy retains entry IDs, but they now refer to a different session.
+        assert_eq!(candidate.session_id, fork_id);
+        assert!(
+            candidate
+                .users
+                .iter()
+                .map(|s| (s.position, s.entry.id))
+                .eq(inputs)
+        );
         // Forking a fork refers to this copy, not the original grandparent.
         let next = reopened.fork_evidence()?;
         assert_eq!(next.origin.session_id, fork_id);

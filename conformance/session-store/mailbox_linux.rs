@@ -59,6 +59,7 @@ async fn cancellation_rights_and_run_addresses_do_not_survive_reactivation() -> 
     let Progress::Accepted {
         run,
         work: Some(work),
+        ..
     } = m.next().await?
     else {
         return Err("expected run".into());
@@ -139,6 +140,7 @@ async fn detaching_cannot_recycle_ids_or_make_a_denied_cancellation_effective() 
     let Progress::Accepted {
         run,
         work: Some(work),
+        ..
     } = m.next().await?
     else {
         return Err("expected run".into());
@@ -204,6 +206,7 @@ async fn fences_are_single_use_and_scoped_even_at_the_identity_limit() -> Test {
     let Progress::Accepted {
         run,
         work: Some(work),
+        ..
     } = m.next().await?
     else {
         return Err("foreign cancellation".into());
@@ -271,6 +274,7 @@ async fn disconnect_does_not_cancel_and_only_durable_completion_promotes_the_ans
     let Progress::Accepted {
         run,
         work: Some(work),
+        ..
     } = m.next().await?
     else {
         return Err("not accepted".into());
@@ -332,6 +336,7 @@ async fn cancellation_before_accepting_the_checked_answer_discards_only_the_cand
         let Progress::Accepted {
             run,
             work: Some(work),
+            ..
         } = m.next().await?
         else {
             return Err("not accepted".into());

@@ -69,6 +69,7 @@ async fn idle_close_never_discards_a_turn_reservation_or_held_input() -> Test {
     let Progress::Accepted {
         run,
         work: Some(work),
+        ..
     } = m.next().await?
     else {
         return Err("expected direct start".into());

@@ -77,9 +77,9 @@ enum Change {
     Preview {
         message_id: MessageId,
         call: ModelCallId,
-        checked: Result<Proposal, Defer>,
+        checked: Result<(EntryId, Proposal), Defer>,
     },
-    Steered(ModelCallId),
+    Steered(EntryId, ModelCallId),
 }
 
 fn invalid(_: ProtocolError) -> Failure {
@@ -385,8 +385,9 @@ impl Mailbox {
             let checked = match run.active.check_continuation(request, &ModelProvider) {
                 Ok(()) => {
                     let data = EntryData::Steer { text };
-                    match Self::entry(writer, EntryId::new(), data, time) {
-                        Ok(command) => Ok(command),
+                    let entry_id = EntryId::new();
+                    match Self::entry(writer, entry_id, data, time) {
+                        Ok(command) => Ok((entry_id, command)),
                         Err(Failure::Refused(Refusal::Capacity)) => Err(Defer::RecordingCapacity),
                         Err(error) => return Err(error),
                     }
@@ -411,14 +412,14 @@ impl Mailbox {
         run: Box<Run>,
         call: ModelCallId,
         message_id: MessageId,
-        checked: Result<Proposal, Defer>,
+        checked: Result<(EntryId, Proposal), Defer>,
     ) -> Progress {
         let id = run.active.id;
         let progress = match checked {
-            Ok(command) if self.queue.reserve_steer(id, message_id) => {
+            Ok((entry_id, command)) if self.queue.reserve_steer(id, message_id) => {
                 self.tool_job(time, run, async move |_, writer| {
                     writer.publish(command).await?;
-                    Ok(Change::Steered(call))
+                    Ok(Change::Steered(entry_id, call))
                 });
                 return Progress::SavingSteer(message_id);
             }
@@ -466,7 +467,7 @@ impl Mailbox {
             _ => return Err(self.stop(Failure::Inconsistent)),
         };
         match change {
-            Change::Steered(call) => {
+            Change::Steered(entry_id, call) => {
                 // Never install the send-time configuration in this run.
                 let (input, _, _) = self.queue.deliver();
                 let id = run.active.id;
@@ -478,6 +479,7 @@ impl Mailbox {
                     call
                 });
                 Ok(Progress::Steered {
+                    entry_id,
                     message_id: input.message_id,
                     run: id,
                     call,

@@ -87,14 +87,18 @@ pub(in crate::core) enum Defer {
 
 // Internal observations, not wire events. Only Ended may publish an
 // answer, promote context or allow another turn. Work is revocable.
+// Immediate input transitions identify the exact record within this
+// mailbox's bound session. Settlement is a separate observation.
 pub(in crate::core) enum Progress {
     Released,
     Selected,
     Accepted {
+        entry_id: EntryId,
         run: RunId,
         work: Option<CancellationToken>,
     },
     Delivered {
+        entry_id: EntryId,
         message_id: MessageId,
         run: RunId,
         config_revision: u64,
@@ -118,6 +122,7 @@ pub(in crate::core) enum Progress {
         reason: Defer,
     },
     Steered {
+        entry_id: EntryId,
         message_id: MessageId,
         run: RunId,
         call: Option<ModelCallId>,
@@ -729,10 +734,12 @@ impl Mailbox {
                 Err(error)
             }
             (Step::Start, Ok(Outcome::Recorded)) => {
+                let entry_id = turn.start;
                 let delivered = self.reserved().map(|_| self.queue.deliver());
                 let work = self.after_input().map(|turn| turn.work.child_token());
                 if let Some((input, config_revision, config)) = delivered {
                     Ok(Progress::Delivered {
+                        entry_id,
                         message_id: input.message_id,
                         run,
                         config_revision,
@@ -740,7 +747,11 @@ impl Mailbox {
                         work,
                     })
                 } else {
-                    Ok(Progress::Accepted { run, work })
+                    Ok(Progress::Accepted {
+                        entry_id,
+                        run,
+                        work,
+                    })
                 }
             }
             (Step::Check(_), Ok(Outcome::Checked(_)) | Err(Failure::Refused(_)))

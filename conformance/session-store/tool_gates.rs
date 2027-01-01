@@ -35,6 +35,7 @@ async fn an_already_lost_store_cannot_issue_the_first_tool_enabled_model_step() 
     let Progress::Accepted {
         run,
         work: Some(work),
+        ..
     } = next(&mut m).await?
     else {
         return Err("accept".into());
@@ -111,6 +112,7 @@ async fn proposed(
     let Progress::Accepted {
         run,
         work: Some(work),
+        ..
     } = next(&mut m).await?
     else {
         return Err("expected initial model work".into());

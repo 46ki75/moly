@@ -47,7 +47,10 @@ async fn selection_preserves_the_tree_and_retires_delayed_addresses_even_after_a
         );
     }
     m.start(target(&m.activation(), &c, 1), "new branch".into(), 0)?;
-    let Progress::Accepted { run, work: Some(_) } = m.next().await? else {
+    let Progress::Accepted {
+        run, work: Some(_), ..
+    } = m.next().await?
+    else {
         return Err("missing start".into());
     };
     m.cancel_run(run, 1)?;
@@ -115,6 +118,7 @@ async fn selection_never_redirects_a_turn_or_its_held_input() -> Test {
     let Progress::Accepted {
         run,
         work: Some(work),
+        ..
     } = m.next().await?
     else {
         return Err("missing run".into());

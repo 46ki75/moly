@@ -36,12 +36,16 @@ pub(super) fn assert_projection(history: &ConversationHistory, sequences: &[u64]
     assert_eq!(candidate.revision, history.selection.revision);
     assert_eq!(candidate.head, history.selection.head);
     assert_eq!(candidate.messages.len(), sequences.len());
+    let mut users = candidate.users.iter();
     let mut sources = candidate.assistants.iter();
     let mut calls = calls.iter();
     for (position, &sequence) in sequences.iter().enumerate() {
         let raw = entry(history, sequence);
         let expected = match &raw.data {
             EntryData::Start { text } | EntryData::Steer { text } => {
+                let source = users.next().expect("user source");
+                assert_eq!(source.position, position);
+                assert!(std::ptr::eq(source.entry, raw), "wrong user source");
                 json!({"kind":"user", "text":text})
             }
             EntryData::Assistant {
@@ -69,7 +73,7 @@ pub(super) fn assert_projection(history: &ConversationHistory, sequences: &[u64]
             "entry {sequence}"
         );
     }
-    assert!(sources.next().is_none() && calls.next().is_none());
+    assert!(users.next().is_none() && sources.next().is_none() && calls.next().is_none());
 }
 
 #[test]
@@ -83,6 +87,27 @@ fn only_selected_runs_contribute_and_only_completed_runs_promote_model_output() 
     assert_projection(&history, &[1, 2, 5, 7, 8, 9, 11], calls);
     history.selection.head = Some(entry(&history, 26).id);
     assert_projection(&history, &[1, 2, 5, 7, 8, 9, 21], calls);
+}
+
+#[test]
+fn identical_user_messages_can_come_from_different_entries_and_branches() {
+    let mut history = fixture(26, Some(15));
+    for e in &mut history.entries {
+        if let EntryData::Start { text } | EntryData::Steer { text } = &mut e.data {
+            *text = "same".into();
+            e.timestamp_ms = 0;
+        }
+    }
+    history.entries.reverse();
+    let mut sibling = history.clone();
+    sibling.selection.head = Some(entry(&sibling, 26).id);
+    let calls = &["call-a", "call-b"];
+    assert_projection(&history, &[1, 2, 5, 7, 8, 9, 11], calls);
+    assert_projection(&sibling, &[1, 2, 5, 7, 8, 9, 21], calls);
+    let a = project(&history).expect("failed branch");
+    let b = project(&sibling).expect("interrupted branch");
+    assert!(a.messages == b.messages);
+    assert_ne!(a.users[2].entry.id, b.users[2].entry.id);
 }
 
 #[test]
