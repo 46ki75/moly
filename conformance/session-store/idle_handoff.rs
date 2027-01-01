@@ -1,6 +1,6 @@
 //! A confirmed operation and continued Store ownership are separate facts.
 use super::*;
-use crate::core::recording::owned::probe;
+use crate::core::recording::owned::peer::handoff::lose_idle;
 
 fn fenced_writer(m: &mut Mailbox, count: usize) -> Test {
     let w = m.take_writer()?;
@@ -13,21 +13,82 @@ fn fenced_writer(m: &mut Mailbox, count: usize) -> Test {
     Ok(())
 }
 
-#[tokio::test]
-async fn extraction_rechecks_a_ready_writer_before_another_activation() -> Test {
-    let (mut m, _) = closed_channel().await?;
-    fenced_writer(&mut m, 0)?;
-
+async fn completed_before_loss() -> Test<(Mailbox, TcpListener)> {
     let (mut m, listener) = gated("queue_end_eof").await?;
     let (a, b) = first(&mut m).await?;
     m.discard(a)?;
     m.discard(b)?;
     drop(timeout(LIMIT, child::cancel(m.next(), &listener)).await??);
     assert!(matches!(next(&mut m).await?, Progress::Ended { .. }));
+    Ok((m, listener))
+}
+
+#[tokio::test]
+async fn activation_rechecks_loss_after_healthy_extraction() -> Test {
+    let (mut m, listener) = completed_before_loss().await?;
+    let mut w = m.take_writer()?;
+    let binding = w.binding.clone();
+    let view = w.view.identity.clone();
+    let claim = w.view.grant.claim;
+    let _closed = timeout(LIMIT, lose_idle(&mut w, &listener)).await??;
+    // The peer closed stdout but is still alive. Only the constructor
+    // can poll the writer after the readiness notification.
+    let Err(refused) = Mailbox::new(*w) else {
+        return Err("activated a writer after stdout loss".into());
+    };
+    assert!(matches!(refused.reason, Failure::Fenced));
+    let w = refused.writer;
+    assert!(w.is_fenced() && !w.retired && w.pending.is_none());
+    assert!(Arc::ptr_eq(&binding, &w.binding) && Arc::ptr_eq(&view, &w.view.identity));
+    assert!(w.view.grant.claim == claim && w.claims.contains(&claim));
+    assert_eq!(w.view.grant.summary.revision.0, 3);
+    assert_eq!(w.view.entries.len(), 3);
+    assert!(matches!(w.fork_evidence(), Err(Failure::Fenced)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn activation_refusal_fences_a_lost_channel_even_with_unfinished_work() -> Test {
+    use crate::core::recording::{live::id, owned::peer};
+
+    let dir = tempfile::tempdir()?;
+    let binding = peer::config("idle", &dir.path().join("idle")).await?;
+    let mut w = Writer::open(binding, None, SessionId(id(100).0)).await?;
+    let claim = w.view.grant.claim;
+    // Retire the inner channel without polling the outer writer.
+    let client = w.client.as_mut().ok_or("missing channel")?;
+    assert_eq!(
+        timeout(LIMIT, client.wait_for_loss()).await?,
+        Error::Unavailable
+    );
+    assert!(!w.is_fenced());
+    let Err(refused) = Mailbox::new(w) else {
+        return Err("activated an unfinished run".into());
+    };
+    assert!(matches!(refused.reason, Failure::Refused(Refusal::Invalid)));
+    let mut w = refused.writer;
+    assert!(w.is_fenced(), "returned a lost claim after history refusal");
+    assert!(matches!(w.inspect_recovery(), Err(Failure::Fenced)));
+    assert_eq!(w.reconcile(None).await?, Reconciled::Reloaded);
+    assert!(w.view.grant.claim != claim);
+    assert_eq!(
+        w.inspect_recovery()?.ok_or("missing open run")?.open_run,
+        Some(id(1))
+    );
+    w.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn extraction_rechecks_a_ready_writer_before_another_activation() -> Test {
+    let (mut m, _) = closed_channel().await?;
+    fenced_writer(&mut m, 0)?;
+
+    let (mut m, listener) = completed_before_loss().await?;
     let Lane::Ready(w) = &mut m.lane else {
         return Err("lost healthy writer".into());
     };
-    let _closed = lose_idle(w, &listener).await?;
+    let _closed = timeout(LIMIT, lose_idle(w, &listener)).await??;
     fenced_writer(&mut m, 3)
 }
 
@@ -193,22 +254,7 @@ async fn extraction_rechecks_loss_while_input_is_held_after_settlement() -> Test
     let Lane::Stopped(Some(w)) = &mut m.lane else {
         return Err("missing stopped writer".into());
     };
-    let _closed = lose_idle(w, &listener).await?;
+    let _closed = timeout(LIMIT, lose_idle(w, &listener)).await??;
     m.discard(id)?;
     fenced_writer(&mut m, 3)
-}
-
-// Make loss observable after the receipt. Do not advance the mailbox
-// or poll the writer again before extraction. Keep the child alive.
-async fn lose_idle(
-    w: &mut Writer,
-    listener: &TcpListener,
-) -> Test<tokio::io::BufReader<tokio::net::TcpStream>> {
-    let loss = Signal::new();
-    probe(w, &Waker::from(loss.clone()));
-    assert!(!w.is_fenced());
-    drop(timeout(LIMIT, child::ready(listener)).await??);
-    let closed = timeout(LIMIT, child::ready(listener)).await??;
-    timeout(LIMIT, loss.0.notified()).await?;
-    Ok(closed)
 }

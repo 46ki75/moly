@@ -407,13 +407,36 @@ async fn extraction_rechecks_loss_after_the_creation_wait_completes() -> Test {
 
     // Hold the process alive after closing stdout. Do not wait again:
     // taking the result must independently check the retained claim.
-    drop(timeout(LIMIT, child::ready(&listener)).await??);
-    let _closed = timeout(LIMIT, child::ready(&listener)).await??;
-    timeout(LIMIT, signal.0.notified()).await?;
+    let _closed = timeout(LIMIT, handoff::close_armed(&listener, signal)).await??;
     assert!(matches!(
         creation.take_result(),
         Err(Created(Failure::Fenced))
     ));
+    assert!(matches!(creation.take_result(), Err(Taken)));
+    matches_request(&creation, &marker)
+}
+
+#[tokio::test]
+async fn activation_rechecks_loss_after_fresh_creation() -> Test {
+    use super::super::mailbox::Mailbox;
+
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let marker = dir.path().join("marker");
+    let mut creation = begin("handoff", &marker, listener.local_addr()?.port()).await?;
+    drop(timeout(LIMIT, child::cancel(creation.wait(), &listener)).await??);
+    timeout(LIMIT, creation.wait()).await?;
+    let mut writer = creation.take_result()?;
+    let _closed = timeout(LIMIT, handoff::lose_idle(&mut writer, &listener)).await??;
+    let Err(refused) = Mailbox::new(*writer) else {
+        return Err("activated a lost fresh writer".into());
+    };
+    let w = refused.writer;
+    assert!(w.is_fenced() && !w.retired && w.pending.is_none());
+    assert!(w.view.entries.is_empty() && w.view.grant.summary.revision.0 == 0);
+    assert!(
+        matches!(&creation.command, Command::Create { header, .. } if *header == w.view.grant.header)
+    );
     assert!(matches!(creation.take_result(), Err(Taken)));
     matches_request(&creation, &marker)
 }

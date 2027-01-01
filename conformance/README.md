@@ -236,9 +236,10 @@ then `cargo test --locked -p moly-server --bin moly-server core::recording::owne
 Store](session-store/creation.py) to separate receipt, acquisition and
 validated empty read. They cover cancellation during a wait and after
 a join buffers its result, intervening changes, failed workers and
-channel loss before and after settlement. Synthetic Server configurations
-and workspace keys test stale preparation and reconfiguration between
-admission and creation. Linux tests also check exclusive ownership after
+channel loss before settlement, at extraction and before activation.
+Synthetic Server configurations and workspace keys test stale preparation
+and reconfiguration between admission and creation.
+Linux tests also check exclusive ownership after
 dropping a completed wait, exact scoped discovery before and after release,
 and an empty tree after reopening. These tests do not resolve Git worktrees
 or display a CLI notice.
@@ -283,7 +284,9 @@ and sender at admission. They also exercise reservation, lost receipts,
 explicit reconciliation and observed ownership loss.
 [Idle writer handoffs](session-store/idle_handoff.rs) close the scripted
 Store's stdout while keeping the child alive. They separate confirmed ends
-and delivery outcomes from ownership at receipt consumption and extraction.
+and delivery outcomes from ownership at receipt consumption, extraction
+and subsequent mailbox creation. A separate case checks that refusing
+an unfinished run also returns a fenced writer if its channel was lost.
 The [Linux queue cases](session-store/queued_start_linux.rs) check priority,
 expiry, held limits and projected input order after reopening. They also
 reject delayed sends after a head change or return to the original branch
