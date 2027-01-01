@@ -149,6 +149,19 @@ def pinned(root, version):
             owner.call("acquire", fs.SESSION)
 
 
+def full_page(root, version):
+    # A full page and its lookahead must not require a descriptor per journal.
+    with fs.store(root, history_version=version) as owner:
+        for n in range(65, 0, -1):
+            owner.write("create", fs.creation(identity(n), version))
+    with reader(root, version) as peer, fs.descriptor_limit(peer, 4):
+        page = peer.call("discovery.list", LIST)
+        views = [dict(**identity(n), head=None, count=0, revision="0", integrity=INTACT)
+                 for n in range(1, 65)]
+        items = [dict(kind="verified", view=v, availability="available") for v in views]
+        assert page == dict(EMPTY, items=items, next_after=identity(64)["session_id"])
+
+
 def boundaries(root, version):
     # Either record needs a page to itself. Preserve the original whitespace,
     # not the much smaller decoded history object.
@@ -229,7 +242,7 @@ if __name__ == "__main__":
     if not __debug__ or len(sys.argv) != 3:
         raise SystemExit("Expected assertions, a Store executable and a test directory")
     signal.signal(signal.SIGALRM, fs.deadline)
-    for case in (handshake, pinned, damage, boundaries):
+    for case in (handshake, pinned, full_page, damage, boundaries):
         for args in ([()] if case is handshake else [(1,), (2,)]):
             try:
                 with tempfile.TemporaryDirectory(dir=sys.argv[2]) as directory:

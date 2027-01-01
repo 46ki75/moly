@@ -241,18 +241,122 @@ fn an_unexpected_read_failure_invalidates_even_a_partially_built_page() -> Resul
         seed(&mut writer, n, Some("A"))?;
     }
     let mut reader = Catalog::open(root.path(), "a", HistoryVersion::V2)?;
-    reader.inspect_file = |file, namespace, session, history| {
+    reader.before_read = Box::new(|session| {
         if session == id(2) {
             return Err(Code::Unavailable);
         }
         assert!(session == id(1), "continued past a read failure");
-        journal::inspect(file, namespace, session, history)
-    };
+        Ok(())
+    });
     for scope in [&Scope::All, &workspace("A"), &workspace("B")] {
         let first = reader.page(scope, None, 1)?;
         assert!(first.next_after == Some(id(1)));
         assert!(matches!(
             reader.page(scope, None, 3),
+            Err(Code::Unavailable)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn premature_eof_is_not_an_intact_warned_or_damaged_session() -> Result<(), Code> {
+    for scope in [None, Some(Scope::All), Some(workspace("B"))] {
+        for cut in [0, 1, 2] {
+            let root = root();
+            let path = root.path();
+            let mut writer = Files::bind(path, "a", HistoryVersion::V2)?;
+            for n in 1..=2 {
+                seed(&mut writer, n, Some("A"))?;
+            }
+            let claim = acquire(&mut writer, id(2))?;
+            let boundary = suffix(&path.join("a"), 2, b"") as u64;
+            writer.execute(&update(id(2), claim))?;
+            let mut reader = Catalog::open(path, "a", HistoryVersion::V2)?;
+            let length = [boundary, boundary + 1, 0][cut];
+            reader.before_read = shorten(path, id(2), length);
+            let result = match &scope {
+                None => reader.inspect(id(2)).map(drop),
+                Some(scope) => reader.page(scope, None, 2).map(drop),
+            };
+            assert_eq!(result, Err(Code::Unavailable));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn inspection_validates_outside_the_transaction_at_the_captured_length() -> Result<(), Code> {
+    let root = root();
+    let mut writer = Files::bind(root.path(), "a", HistoryVersion::V1)?;
+    writer.execute(&create(id(1)))?;
+    let mut reader = Catalog::open(root.path(), "a", HistoryVersion::V1)?;
+    let writer = RefCell::new(writer);
+    reader.before_read = Box::new(move |session| {
+        let mut writer = writer.borrow_mut();
+        let claim = acquire(&mut writer, session)?;
+        writer.execute(&update(session, claim))?;
+        Ok(())
+    });
+    let first = reader.inspect(id(1))?;
+    assert!(first.view.revision == Revision(0) && first.availability == Availability::Available);
+    let later = Catalog::open(root.path(), "a", HistoryVersion::V1)?.inspect(id(1))?;
+    assert!(later.view.revision == Revision(1) && later.availability == Availability::InUse);
+    Ok(())
+}
+
+#[test]
+fn a_page_captures_all_lengths_and_probes_before_validating_unlocked() -> Result<(), Code> {
+    let root = root();
+    let mut writer = Files::bind(root.path(), "a", HistoryVersion::V2)?;
+    for n in [1, 3, 5] {
+        seed(&mut writer, n, Some("A"))?;
+    }
+    let mut reader = Catalog::open(root.path(), "a", HistoryVersion::V2)?;
+    let writer = RefCell::new(writer);
+    reader.before_read = Box::new(move |session| {
+        if session == id(1) {
+            let mut writer = writer.borrow_mut();
+            seed(&mut writer, 2, Some("A"))?;
+            for n in [1, 3] {
+                let claim = acquire(&mut writer, id(n))?;
+                writer.execute(&update(id(n), claim))?;
+            }
+        }
+        Ok(())
+    });
+    let page = reader.page(&workspace("A"), None, 2)?;
+    assert!(page.rows == [available(1), available(3)] && !page.unverified_scope);
+    assert!(page.next_after == Some(id(3)));
+    let other = Catalog::open(root.path(), "a", HistoryVersion::V2)?;
+    let later = other.page(&Scope::All, None, 64)?;
+    let changed = |n| empty(n, 1, Availability::InUse, Integrity::Intact);
+    assert!(later.rows == [changed(1), available(2), changed(3), available(5)]);
+    Ok(())
+}
+
+#[test]
+fn a_missing_or_displaced_journal_fails_the_whole_captured_page() -> Result<(), Code> {
+    for replace in [false, true] {
+        let root = root();
+        let mut writer = Files::bind(root.path(), "a", HistoryVersion::V2)?;
+        for n in 1..=2 {
+            seed(&mut writer, n, Some("A"))?;
+        }
+        let mut reader = Catalog::open(root.path(), "a", HistoryVersion::V2)?;
+        let journal = root.path().join("a").join(format!("{}.jsonl", id(2)));
+        let original = root.path().join("original");
+        reader.before_read = Box::new(move |session| {
+            assert!(session == id(1));
+            // Simulate accidental displacement before the second reopen.
+            disk::rename(&journal, &original).expect("move journal");
+            if replace {
+                disk::copy(&original, &journal).expect("identical bytes on a different inode");
+            }
+            Ok(())
+        });
+        assert!(matches!(
+            reader.page(&Scope::All, None, 2),
             Err(Code::Unavailable)
         ));
     }

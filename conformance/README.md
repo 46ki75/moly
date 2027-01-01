@@ -155,15 +155,18 @@ and invalid histories with correct checksums. Private
 check read-only access to a verified prefix with a loss warning, including
 a torn tool result. [Catalog cases](../crates/moly-store/src/files/tests/discovery.rs)
 exercise mixed healthy and damaged pages, scoped gaps, work limits and
-namespace failures. Neither MSSP v1 nor v2 exposes these paths.
+namespace failures. They interleave real appends between capture and
+validation and simulate journal displacement. Truncating disposable files
+after size observation simulates early EOF during discovery and ordinary
+write retries; it is not a supported Store operation.
 
 An [independent Python host](session-store/discovery.py) drives the separate
 [Linux discovery channel](../docs/session-store-protocol.md#linux-discovery-channel)
 against synthetic journals. It checks no-create binding, method isolation,
-scope gaps, damage, warning pins, availability, maximum-sized records and
-snapshot reads across concurrent commits and failed inspections. These are
-not tests of power loss, hostile replacement, storage hardware or live
-Agent Server saving.
+scope gaps, damage, warning pins, availability, maximum-sized records,
+a full page with only four free descriptors and snapshot reads across
+concurrent commits and failed inspections. These are not tests of power
+loss, hostile replacement, storage hardware or live Agent Server saving.
 
 The [Agent inspection transfer cases](protocol/inspection.rs) exercise
 [bounded chunks](schemas/saved-inspection-v1.json), exact position echoes,

@@ -20,7 +20,7 @@ use rustix::{
 use std::{
     collections::{BTreeSet, HashMap},
     fs::{File, Metadata, TryLockError},
-    io::{self, BufReader, Write},
+    io::{self, BufReader, Read, Write},
     os::unix::fs::MetadataExt,
     path::Path,
 };
@@ -235,6 +235,28 @@ fn candidates(
     Ok(ids)
 }
 
+// Limit reads below the buffer so even read-ahead cannot cross the
+// observed boundary. Take alone also returns EOF for a shorter stream,
+// which could leave a valid but stale chain and authorize a second append.
+struct Prefix<'a>(io::Take<&'a File>);
+
+impl Read for Prefix<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        if n == 0 && !buf.is_empty() && self.0.limit() != 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(n)
+    }
+}
+
+fn prefix(file: &File, bytes: u64) -> BufReader<Prefix<'_>> {
+    BufReader::new(Prefix(file.take(bytes)))
+}
+
+#[cfg(test)]
+type BeforeRead = Box<dyn Fn(SessionId) -> Result<(), Code>>;
+
 struct Owner {
     claim: Claim,
     lock: File,
@@ -246,6 +268,8 @@ pub(super) struct Files {
     namespace: String,
     owners: HashMap<Uuid, Owner>,
     sync: fn(&File) -> io::Result<()>,
+    #[cfg(test)]
+    before_read: BeforeRead,
     directory_limit: usize,
 }
 
@@ -264,6 +288,8 @@ impl Files {
             namespace: namespace.into(),
             owners: HashMap::new(),
             sync: File::sync_all,
+            #[cfg(test)]
+            before_read: Box::new(|_| Ok(())),
             directory_limit: DIRECTORY_LIMIT,
         })
     }
@@ -285,7 +311,7 @@ impl Files {
     fn create(&self, id: SessionId, op: OperationId, header: &str) -> Result<Reply, Code> {
         let name = format!("{id}.jsonl");
         if let Some(file) = open(&self.dir, &name, true)? {
-            let saved = journal::load(BufReader::new(&file), &self.namespace, id, self.history)?;
+            let saved = self.load_file(&file, id)?;
             saved.tree.retry_create(op, header)?;
             // The operation already reached the journal. A failed
             // re-sync cannot establish its durability or nonpublication.
@@ -318,9 +344,16 @@ impl Files {
         Ok(receipt(id, op, Revision(0), Durability::ProcessCrash))
     }
 
+    fn load_file(&self, file: &File, id: SessionId) -> Result<Journal, Code> {
+        let bytes = metadata(file, false)?.len();
+        #[cfg(test)]
+        (self.before_read)(id)?;
+        journal::load(prefix(file, bytes), &self.namespace, id, self.history)
+    }
+
     fn load(&self, id: SessionId, write: bool) -> Result<(File, Journal), Code> {
         let file = open(&self.dir, &format!("{id}.jsonl"), write)?.ok_or(Code::NotFound)?;
-        let saved = journal::load(BufReader::new(&file), &self.namespace, id, self.history)?;
+        let saved = self.load_file(&file, id)?;
         Ok((file, saved))
     }
 

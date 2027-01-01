@@ -9,15 +9,19 @@ use moly_protocol::{
     },
 };
 
-type InspectFile = fn(BufReader<File>, &str, SessionId, HistoryVersion) -> Result<Inspection, Code>;
-
 pub(super) struct Catalog {
     dir: File,
     namespace: String,
     pub(super) history: HistoryVersion,
     pub(super) directory_limit: usize,
     pub(super) page_bytes: u64,
-    pub(super) inspect_file: InspectFile,
+    #[cfg(test)]
+    pub(super) before_read: BeforeRead,
+}
+
+struct Captured {
+    journal: Metadata,
+    availability: Availability,
 }
 
 pub(super) struct Checked {
@@ -65,29 +69,50 @@ impl Catalog {
             history,
             directory_limit: DIRECTORY_LIMIT,
             page_bytes: PAGE_BYTES as u64,
-            inspect_file: journal::inspect,
+            #[cfg(test)]
+            before_read: Box::new(|_| Ok(())),
         })
     }
 
     // Caller holds the namespace transaction. No claim, sync, creation or append state.
-    fn read(&self, id: SessionId, remaining: &mut u64) -> Result<Checked, Fault> {
+    fn capture(&self, id: SessionId) -> Result<Captured, Fault> {
         let file = open(&self.dir, &format!("{id}.jsonl"), false)
             .map_err(Fault::access)?
             .ok_or(Fault::Page(Code::NotFound))?;
         let lock = open(&self.dir, &format!("{id}.lock"), false)
             .map_err(Fault::access)?
             .ok_or(Fault::Item(Code::Unavailable))?;
-        // Charge the whole file, not just verified lines. A rejected journal
-        // can cost as much to scan as a valid one.
-        let bytes = metadata(&file, false).map_err(Fault::access)?.len();
-        *remaining = remaining.saturating_sub(bytes);
-        let inspection =
-            (self.inspect_file)(BufReader::new(file), &self.namespace, id, self.history).map_err(
-                |code| match code {
-                    Code::Corrupt | Code::Unsupported | Code::LimitExceeded => Fault::Item(code),
-                    _ => Fault::Page(code),
-                },
-            )?;
+        Ok(Captured {
+            journal: metadata(&file, false).map_err(Fault::access)?,
+            // Drop the probe with the sidecar before leaving the transaction.
+            availability: probe(&lock),
+        })
+    }
+
+    fn read(&self, id: SessionId, captured: Captured) -> Result<Checked, Fault> {
+        // Reopen one journal at a time, not one descriptor per candidate.
+        // Cooperative appends preserve the captured bytes. A disappeared
+        // or displaced journal invalidates the observation.
+        let file = open(&self.dir, &format!("{id}.jsonl"), false)
+            .map_err(Fault::Page)?
+            .ok_or(Fault::Page(Code::Unavailable))?;
+        let current = metadata(&file, false).map_err(Fault::Page)?;
+        let saved = captured.journal;
+        if (current.dev(), current.ino()) != (saved.dev(), saved.ino()) {
+            return Err(Fault::Page(Code::Unavailable));
+        }
+        #[cfg(test)]
+        (self.before_read)(id).map_err(Fault::Page)?;
+        let inspection = journal::inspect(
+            prefix(&file, saved.len()),
+            &self.namespace,
+            id,
+            self.history,
+        )
+        .map_err(|code| match code {
+            Code::Corrupt | Code::Unsupported | Code::LimitExceeded => Fault::Item(code),
+            _ => Fault::Page(code),
+        })?;
         let (data, integrity) = match inspection {
             Inspection::Intact(data) => (data, Integrity::Intact),
             Inspection::LaterWritesMayBeLost(data) => {
@@ -103,20 +128,22 @@ impl Catalog {
                 count: data.entries.len() as u32,
                 integrity,
             },
-            // Same nonblocking shared probe as a writer. Drop this read-only
-            // descriptor (and any probe lock) before releasing the transaction.
-            availability: probe(&lock),
+            availability: captured.availability,
             header: data.header,
             entries: data.entries,
         })
     }
 
     pub(super) fn inspect(&self, id: SessionId) -> Result<Checked, Code> {
-        let _gate = transaction(&self.dir)?;
-        let mut remaining = self.page_bytes;
-        self.read(id, &mut remaining).map_err(|error| match error {
-            Fault::Item(code) | Fault::Page(code) => code,
-        })
+        let captured = {
+            let _gate = transaction(&self.dir)?;
+            self.capture(id)
+        };
+        captured
+            .and_then(|pin| self.read(id, pin))
+            .map_err(|error| match error {
+                Fault::Item(code) | Fault::Page(code) => code,
+            })
     }
 
     pub(super) fn page(
@@ -131,7 +158,7 @@ impl Catalog {
         {
             return Err(Code::InvalidParams);
         }
-        let _gate = transaction(&self.dir)?;
+        let gate = transaction(&self.dir)?;
         let ids = candidates(&self.dir, self.directory_limit, after, limit)?;
         let found = ids.len();
         let mut page = Page {
@@ -140,13 +167,28 @@ impl Catalog {
             next_after: None,
         };
         let mut remaining = self.page_bytes;
-        for (index, id) in ids
-            .into_iter()
-            .take(limit as usize)
-            .map(SessionId)
-            .enumerate()
-        {
-            match self.read(id, &mut remaining) {
+        let mut captured = Vec::new();
+        for id in ids.into_iter().take(limit as usize).map(SessionId) {
+            let row = self.capture(id);
+            match &row {
+                // Charge even rejected and filtered journals at their full
+                // captured length, not just the verified prefix.
+                Ok(pin) => remaining = remaining.saturating_sub(pin.journal.len()),
+                Err(Fault::Item(_)) => (),
+                // A name disappearing under the transaction lock invalidates
+                // enumeration. Do not report a missing namespace.
+                Err(Fault::Page(Code::NotFound)) => return Err(Code::Unavailable),
+                Err(Fault::Page(code)) => return Err(*code),
+            }
+            captured.push((id, row));
+            page.next_after = (captured.len() < found).then_some(id);
+            if remaining == 0 {
+                break;
+            }
+        }
+        drop(gate);
+        for (id, row) in captured {
+            match row.and_then(|pin| self.read(id, pin)) {
                 Ok(checked) => page.push_verified(scope, checked)?,
                 Err(Fault::Item(code)) => match scope {
                     Scope::All => page.rows.push(Item::Problem {
@@ -155,14 +197,7 @@ impl Catalog {
                     }),
                     Scope::Workspace { .. } => page.unverified_scope = true,
                 },
-                // A name disappearing under the transaction lock invalidates
-                // enumeration. Do not report a missing namespace.
-                Err(Fault::Page(Code::NotFound)) => return Err(Code::Unavailable),
                 Err(Fault::Page(code)) => return Err(code),
-            }
-            page.next_after = (index + 1 < found).then_some(id);
-            if remaining == 0 {
-                break;
             }
         }
         Ok(page)

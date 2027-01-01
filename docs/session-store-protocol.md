@@ -85,6 +85,13 @@ namespace. A busy transaction returns `unavailable`; a busy lifetime claim
 returns `in_use` on acquisition. Discovery and revision-pinned reads are
 allowed while someone else owns a session.
 
+For each journal load, use the file length observed under the directory
+lock. A read that returns EOF **before** that length fails the request
+with `unavailable`, even at a valid record boundary. It cannot establish a
+shorter history or a torn final line. The ordinary `--jsonl` process keeps
+the directory lock through validation, retry decisions and any publication
+and synchronization.
+
 The private format is not a portable snapshot or a requirement on other
 backends. Each LF-terminated line contains a typed record and the lowercase
 hex SHA-256 of the previous raw digest (initially 32 zero bytes) followed
@@ -449,13 +456,19 @@ The other modes reject discovery methods. Only an
 [opted-in Agent Server](../README.md#standalone-saved-discovery) may launch
 this reader for a Client.
 
-The reader checks the namespace under the ordinary transaction lock on
-each list or inspection. Listing charges candidate and journal size budgets
-even for filtered and damaged journals. Unsafe files, missing sidecars and
-foreign history formats are local problems; a malformed journal filename
-or unexpected I/O error fails the page. A nonblocking shared lock probe
-on the read-only sidecar reports advisory availability. Release any probe
-lock before leaving the transaction. Neither lock lasts between calls.
+For each list page or inspection, the reader captures journal identities,
+lengths and advisory availability under one namespace transaction lock.
+It releases each nonblocking shared sidecar probe before leaving the
+transaction. Listing counts every examined candidate and charges the full
+length of each journal admitted for validation, even if damaged or filtered.
+
+After releasing the namespace lock, the reader reopens journals one at a
+time and validates only the captured bytes. Cooperative appends preserve
+those bytes; later writes are outside this observation. An unsafe file or
+missing sidecar at capture, or a foreign history format, is a local problem.
+A malformed journal filename, failed reopen, device or inode mismatch, or
+unexpected I/O error fails the entire page. Availability can change even
+without an append. Separate pages do not share a snapshot.
 
 Inspection validates once. After returning the header, retain at most one
 view and its verified entries in memory, subject to the 64 MiB history
