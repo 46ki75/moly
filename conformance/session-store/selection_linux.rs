@@ -122,7 +122,7 @@ async fn selection_never_redirects_a_turn_or_its_held_input() -> Test {
     assert_eq!(m.select_head(&a, &c, 1, None), Err(Reject::Busy));
     assert!(!work.is_cancelled());
     let follow = |text| queued_start::input(&f, MessageMode::FollowUp, text, None);
-    let queued_id = m.enqueue(follow("next"), config()?)?;
+    let queued_id = m.enqueue(&a, &c, follow("next"), config()?)?;
     queued_start::complete(&mut m, run, 1).await?;
     assert_eq!(m.select_head(&a, &c, 3, None), Err(Reject::Busy));
     assert_eq!(m.reserved(), Some(queued_id));
@@ -137,7 +137,7 @@ async fn selection_never_redirects_a_turn_or_its_held_input() -> Test {
     };
     assert_eq!(message_id, queued_id);
     assert_eq!(m.select_head(&a, &c, 4, None), Err(Reject::Busy));
-    let pending = m.enqueue(follow("held"), config()?)?;
+    let pending = m.enqueue(&a, &c, follow("held"), config()?)?;
     m.cancel_run(run, 2)?;
     assert_eq!(m.select_head(&a, &c, 4, None), Err(Reject::Busy));
     assert!(matches!(

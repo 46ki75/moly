@@ -3,7 +3,8 @@ use super::super::super::{Writer, mailbox::tools::Dispatch, recovery::Decision};
 use super::*;
 use crate::core::{Output, Registry, queued_tools::config};
 use moly_protocol::{
-    ExecutorId, MessageMode, MessageSend, ModelCallId, ProtocolError, ToolResult, ToolRunId,
+    ConfigSnapshot, ExecutorId, MessageId, MessageMode, MessageSend, ModelCallId, ProtocolError,
+    ToolResult, ToolRunId,
     model::{HostToolCall, ModelStep},
 };
 use serde_json::json;
@@ -16,6 +17,8 @@ mod steering;
 struct Trial {
     f: Fixture,
     m: Mailbox,
+    activation: Activation,
+    sender: Connection,
     run: RunId,
     call: ModelCallId,
     work: CancellationToken,
@@ -31,7 +34,8 @@ async fn trial() -> Test<Trial> {
     let mut m = Mailbox::new(f.open().await?)?;
     let (executor, output) = Connection::new();
     let (c, _out) = Connection::new();
-    m.start(target(&m.activation(), &c, 1), "x".into(), 1)?;
+    let activation = m.activation();
+    m.start(target(&activation, &c, 1), "x".into(), 1)?;
     let Progress::Accepted {
         run,
         work: Some(work),
@@ -58,7 +62,7 @@ async fn trial() -> Test<Trial> {
         true,
     )?;
     registry.register(
-        c,
+        c.clone(),
         json!({"session_id":f.session_id,"tools":[{
             "name":"unbounded","description":"fixture","input_schema":{},"max_output_bytes":1
         }]}),
@@ -74,6 +78,8 @@ async fn trial() -> Test<Trial> {
     Ok(Trial {
         f,
         m,
+        activation,
+        sender: c,
         run,
         call,
         work,
@@ -112,6 +118,12 @@ fn answer() -> ModelStep {
 }
 
 impl Trial {
+    fn send(&mut self, request: MessageSend, snapshot: ConfigSnapshot) -> Test<MessageId> {
+        Ok(self
+            .m
+            .enqueue(&self.activation, &self.sender, request, snapshot)?)
+    }
+
     fn propose(&mut self, names: &[&str]) -> Result<(), Reject> {
         self.m
             .model_done(self.run, self.call, batch(names), source(), 2)
@@ -686,9 +698,9 @@ async fn unresolved_dispatch_holds_a_follow_up_until_discard_not_replay() -> Tes
         message: "next".into(),
         expected_run_id: None,
     };
-    let steer = t.m.enqueue(request.clone(), config()?)?;
+    let steer = t.send(request.clone(), config()?)?;
     request.mode = MessageMode::FollowUp;
-    let id = t.m.enqueue(request, config()?)?;
+    let id = t.send(request, config()?)?;
     let _d = t.dispatch(&["echo"]).await?;
     t.m.cancel_run(t.run, 4)?;
     t.ended(Disposition::Cancelled).await?;

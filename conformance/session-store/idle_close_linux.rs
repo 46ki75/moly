@@ -76,7 +76,7 @@ async fn idle_close_never_discards_a_turn_reservation_or_held_input() -> Test {
     assert_eq!(m.close_idle(&a, &c, 1), Err(Reject::Busy));
     assert!(!work.is_cancelled());
     let follow = |text| queued_start::input(&f, MessageMode::FollowUp, text, None);
-    let next = m.enqueue(follow("next"), config()?)?;
+    let next = m.enqueue(&a, &c, follow("next"), config()?)?;
     queued_start::complete(&mut m, run, 2).await?;
     assert_eq!(m.close_idle(&a, &c, 3), Err(Reject::Busy));
     assert_eq!(m.reserved(), Some(next));
@@ -91,7 +91,7 @@ async fn idle_close_never_discards_a_turn_reservation_or_held_input() -> Test {
     };
     assert_eq!(message_id, next);
     assert_eq!(m.close_idle(&a, &c, 4), Err(Reject::Busy));
-    let held = m.enqueue(follow("held"), config()?)?;
+    let held = m.enqueue(&a, &c, follow("held"), config()?)?;
     m.cancel_run(run, 3)?;
     assert_eq!(m.close_idle(&a, &c, 4), Err(Reject::Busy));
     assert!(matches!(

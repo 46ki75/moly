@@ -54,10 +54,8 @@ impl Trial {
 async fn only_a_confirmed_steer_enters_the_run_after_the_full_batch() -> Test {
     let mut t = trial().await?;
     // The deliberately unusable send-time binding cannot replace this run's configuration.
-    let first =
-        t.m.enqueue(input(&t.f, Steer, "first", Some(t.run)), config()?)?;
-    let second =
-        t.m.enqueue(input(&t.f, Steer, "second", Some(t.run)), config()?)?;
+    let first = t.send(input(&t.f, Steer, "first", Some(t.run)), config()?)?;
+    let second = t.send(input(&t.f, Steer, "second", Some(t.run)), config()?)?;
     let d = t.dispatch(&["echo", "large"]).await?;
     t.reply(d, json!(1)).await?;
     assert!(matches!(t.m.next().await?, Progress::ToolRecorded));
@@ -97,8 +95,8 @@ async fn discarded_or_cancelled_steer_previews_cannot_accept_another_item() -> T
     for cancel in [true, false] {
         let mut t = trial().await?;
         let d = t.dispatch(&["echo"]).await?;
-        let first = t.m.enqueue(input(&t.f, Steer, "one", None), config()?)?;
-        let second = t.m.enqueue(input(&t.f, Steer, "two", None), config()?)?;
+        let first = t.send(input(&t.f, Steer, "one", None), config()?)?;
+        let second = t.send(input(&t.f, Steer, "two", None), config()?)?;
         t.reply(d, json!(true)).await?;
         t.preview(first).await?;
         queued(&t.m).await?;
@@ -144,9 +142,8 @@ async fn a_nonfitting_head_defers_without_failing_the_checked_continuation() -> 
     let d = t.dispatch(&["large"]).await?;
     let mut alternate = config()?;
     alternate.config.as_mut().ok_or("send config")?.secret_ref = None;
-    let head =
-        t.m.enqueue(input(&t.f, Steer, &"\0".repeat(65_536), None), alternate)?;
-    let smaller = t.m.enqueue(input(&t.f, Steer, "small", None), config()?)?;
+    let head = t.send(input(&t.f, Steer, &"\0".repeat(65_536), None), alternate)?;
+    let smaller = t.send(input(&t.f, Steer, "small", None), config()?)?;
     t.reply(d, json!("x".repeat(349_998))).await?;
     t.preview(head).await?;
     let Progress::Deferred {
@@ -177,11 +174,9 @@ async fn a_nonfitting_head_defers_without_failing_the_checked_continuation() -> 
 #[tokio::test]
 async fn completed_batches_take_one_steer_each_but_never_a_follow_up() -> Test {
     let mut t = trial().await?;
-    let follow =
-        t.m.enqueue(input(&t.f, FollowUp, "later", None), config()?)?;
-    let first = t.m.enqueue(input(&t.f, Steer, "one", None), config()?)?;
-    let second =
-        t.m.enqueue(input(&t.f, Steer, "two", Some(t.run)), config()?)?;
+    let follow = t.send(input(&t.f, FollowUp, "later", None), config()?)?;
+    let first = t.send(input(&t.f, Steer, "one", None), config()?)?;
+    let second = t.send(input(&t.f, Steer, "two", Some(t.run)), config()?)?;
     for (id, text) in [(first, "one"), (second, "two")] {
         let d = t.dispatch(&["echo"]).await?;
         t.reply(d, json!(1)).await?;
@@ -197,8 +192,7 @@ async fn completed_batches_take_one_steer_each_but_never_a_follow_up() -> Test {
     };
     let working = t.m.working_messages(call).ok_or("working")?.to_vec();
     assert_eq!(working.len(), 9);
-    let target =
-        t.m.enqueue(input(&t.f, Steer, "too late", Some(t.run)), config()?)?;
+    let target = t.send(input(&t.f, Steer, "too late", Some(t.run)), config()?)?;
     t.m.model_done(t.run, call, answer(), source(), 6)?;
     assert!(matches!(t.m.next().await?, Progress::Frozen));
     assert!(matches!(t.m.next().await?, Progress::Closing));
@@ -239,8 +233,7 @@ async fn steering_neither_consumes_nor_grants_a_model_step() -> Test {
     let limit = crate::core::MAX_MODEL_STEPS;
     for n in 1..limit {
         let d = t.dispatch(&["echo"]).await?;
-        let id =
-            t.m.enqueue(input(&t.f, Steer, &n.to_string(), None), config()?)?;
+        let id = t.send(input(&t.f, Steer, &n.to_string(), None), config()?)?;
         t.reply(d, json!(n)).await?;
         t.preview(id).await?;
         t.receive_steer(id).await?;

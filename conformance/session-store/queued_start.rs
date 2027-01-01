@@ -6,7 +6,7 @@ use moly_protocol::{MessageId, MessageMode, MessageSend, MessageState};
 #[path = "idle_handoff.rs"]
 mod idle_handoff;
 
-fn add(m: &mut Mailbox, text: &str) -> Test<MessageId> {
+fn add(m: &mut Mailbox, sender: &Connection, text: &str) -> Test<MessageId> {
     let Lane::Ready(writer) = &m.lane else {
         return Err("no running turn".into());
     };
@@ -16,7 +16,86 @@ fn add(m: &mut Mailbox, text: &str) -> Test<MessageId> {
         message: text.into(),
         expected_run_id: None,
     };
-    Ok(m.enqueue(request, config()?)?)
+    Ok(m.enqueue(&m.activation(), sender, request, config()?)?)
+}
+
+#[tokio::test]
+async fn queue_admission_requires_the_exact_activation_even_with_the_current_run() -> Test {
+    let (mut m, listener) = gated("cancel").await?;
+    let (sender, _rx) = Connection::new();
+    let old = m.activation();
+    // Same session, writer, claim, revision and connection. Only the
+    // activation changes. A different *live* address is invalid too.
+    let (foreign, _gate) = gated("cancel").await?;
+    let (closed, _out) = Connection::new();
+    m = Mailbox::new(*m.take_writer()?)?;
+    let current = m.activation();
+    // The adapter can signal closure before the host removes access.
+    allow(&mut m, &closed)?;
+    let delayed = closed.clone();
+    closed.close();
+    let key = Submission {
+        activation: &current,
+        connection: &sender,
+        id: NonZeroU64::MIN,
+    };
+    m.start(key, "fixture".into(), 10)?;
+    drop(timeout(LIMIT, child::cancel(m.next(), &listener)).await??);
+    let Progress::Accepted {
+        run,
+        work: Some(work),
+    } = next(&mut m).await?
+    else {
+        return Err("expected direct input".into());
+    };
+    let Lane::Ready(w) = &m.lane else {
+        return Err("expected writer".into());
+    };
+    let session_id = w.view.grant.summary.session_id;
+    let request = |mode, expected_run_id| MessageSend {
+        session_id,
+        mode,
+        message: "queued".into(),
+        expected_run_id,
+    };
+    for (mode, expected_run_id) in [
+        (MessageMode::FollowUp, None),
+        (MessageMode::Steer, None),
+        (MessageMode::Steer, Some(run)),
+    ] {
+        let request = request(mode, expected_run_id);
+        for (activation, connection) in [
+            (&current, &delayed),
+            (&old, &sender),
+            (&foreign.activation(), &sender),
+        ] {
+            assert!(matches!(
+                m.enqueue(activation, connection, request.clone(), config()?),
+                Err(e) if e.code == "stale_target"
+            ));
+        }
+        assert!(m.pending().next().is_none());
+        let id = m.enqueue(&current, &sender, request, config()?)?;
+        m.discard(id)?;
+    }
+    assert_eq!(
+        m.cancel_accepted(&current, &sender, run, 19),
+        Err(Reject::Stale)
+    );
+    assert!(!work.is_cancelled() && m.reserved().is_none());
+    let late = request(MessageMode::FollowUp, None);
+    m.cancel_run(run, 20)?;
+    assert!(matches!(
+        m.enqueue(&current, &sender, late.clone(), config()?),
+        Err(e) if e.code == "not_active"
+    ));
+    cancelled(&mut m, &listener, run).await?;
+    m.take_writer()?.release().await?;
+    assert!(matches!(
+        m.enqueue(&current, &sender, late, config()?),
+        Err(e) if e.code == "stale_target"
+    ));
+    Ok(())
 }
 
 async fn prepare(m: &mut Mailbox) -> Test<(MessageId, MessageId)> {
@@ -30,8 +109,8 @@ async fn prepare(m: &mut Mailbox) -> Test<(MessageId, MessageId)> {
     let Progress::Accepted { run, work: Some(_) } = next(m).await? else {
         return Err("first turn not accepted".into());
     };
-    let first = add(m, "queued")?;
-    let other = add(m, "other")?;
+    let first = add(m, &conn, "queued")?;
+    let other = add(m, &conn, "other")?;
     conn.close();
     m.disconnect(&conn);
     answer(m, run)?;

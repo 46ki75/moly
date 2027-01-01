@@ -1,5 +1,5 @@
-//! Queue decisions only. The caller supplies authorized, activation-scoped
-//! commands; there is no Client permission or public reservation protocol.
+//! Queue decisions only. The host authorizes sends separately from cancellation
+//! and supplies the original address. There is no public reservation protocol.
 use super::*;
 use crate::core::error;
 use moly_protocol::{ConfigSnapshot, MessageSend, PendingMessage, ProtocolError};
@@ -8,9 +8,14 @@ impl Mailbox {
     // This proof only exercises sends during a confirmed running turn.
     pub(in crate::core) fn enqueue(
         &mut self,
+        activation: &Activation,
+        connection: &Connection,
         request: MessageSend,
         snapshot: ConfigSnapshot,
     ) -> Result<MessageId, ProtocolError> {
+        // Check at admission only. Disconnect never retracts queued input.
+        self.check_live(activation, connection)
+            .map_err(|_| error("stale_target", "stale saved-session target"))?;
         let (Lane::Ready(writer), Some(turn)) = (&self.lane, &self.turn) else {
             return Err(error("not_active", "confirmed running turn required"));
         };

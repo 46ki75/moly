@@ -30,7 +30,8 @@ async fn checking_steer(scenario: &str, marker: Option<&Path>) -> Test<SteerGate
         message: "queued".into(),
         expected_run_id: Some(run),
     };
-    let id = m.enqueue(request, config()?)?;
+    let (sender, _rx) = Connection::new();
+    let id = m.enqueue(&m.activation(), &sender, request, config()?)?;
     let lease = dispatch.lease.clone();
     let returned = dispatch.returned(Ok(ToolResult {
         lease,

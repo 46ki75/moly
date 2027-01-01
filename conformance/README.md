@@ -266,13 +266,16 @@ release receipts and simulated cleanup failure after confirmation.
 [Linux close cases](session-store/idle_close_linux.rs)
 exercise a successor claim before the mailbox consumes the old receipt
 and verify that closing neither changes history nor discards queued input.
-[Queued starts](session-store/queued_start.rs) exercise reservation, lost
-receipts, explicit reconciliation and observed ownership loss.
+[Queued starts](session-store/queued_start.rs) check the original activation
+and sender at admission. They also exercise reservation, lost receipts,
+explicit reconciliation and observed ownership loss.
 [Idle writer handoffs](session-store/idle_handoff.rs) close the scripted
 Store's stdout while keeping the child alive. They separate confirmed ends
 and delivery outcomes from ownership at receipt consumption and extraction.
 The [Linux queue cases](session-store/queued_start_linux.rs) check priority,
-expiry, held limits and projected input order after reopening.
+expiry, held limits and projected input order after reopening. They also
+reject delayed sends after a head change or return to the original branch
+while preserving input queued before disconnect.
 [Tool receipt gates](session-store/tool_gates.rs) use a [scripted
 Store](session-store/tool_gates.py) for held dispatch, result,
 [steering](session-store/steering_gates.rs) and end
