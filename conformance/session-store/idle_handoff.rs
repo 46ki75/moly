@@ -24,6 +24,33 @@ async fn completed_before_loss(scenario: &str) -> Test<(Mailbox, TcpListener)> {
 }
 
 #[tokio::test]
+async fn collecting_buffered_input_rechecks_ownership_without_losing_acceptance() -> Test {
+    let (mut m, listener) = gated("stdout_loss").await?;
+    let (c, _rx) = Connection::new();
+    let key = Submission {
+        activation: &m.activation(),
+        connection: &c,
+        id: NonZeroU64::MIN,
+    };
+    m.start(key, "fixture".into(), 10)?;
+    drop(timeout(LIMIT, child::ready(&listener)).await??);
+    abandon_after_ready(m.next()).await?;
+    let turn = m.turn.as_ref().ok_or("missing turn")?;
+    let (run, start) = (turn.run, turn.start);
+    assert_eq!(answer(&mut m, run), Err(Reject::Busy));
+    let Lane::Ready(w) = &mut m.lane else {
+        return Err("lost writer".into());
+    };
+    let _closed = timeout(LIMIT, lose_idle(w, &listener)).await??;
+    assert!(matches!(buffered(&mut m).await?, Progress::Accepted {
+        run: accepted, entry_id, work: None,
+    } if accepted == run && entry_id == start));
+    assert_eq!(m.start(key, "late".into(), 11), Err(Reject::Fenced));
+    assert!(matches!(m.accepted_inputs(), [input] if input.entry_id == start));
+    fenced_writer(&mut m, 1)
+}
+
+#[tokio::test]
 async fn activation_rechecks_loss_after_healthy_extraction() -> Test {
     let (mut m, listener) = completed_before_loss("queue_end_eof").await?;
     let mut w = m.take_writer()?;
@@ -94,7 +121,8 @@ async fn extraction_rechecks_a_ready_writer_before_another_activation() -> Test 
 
 async fn refused_after_loss(m: &mut Mailbox, expected: Refusal) -> Test {
     let a = m.activation();
-    let Err(Failure::Refused(reason)) = timeout(LIMIT, m.next()).await? else {
+    fenced_before_collection(m).await?;
+    let Err(Failure::Refused(reason)) = buffered(m).await else {
         return Err("lost local refusal".into());
     };
     assert_eq!(reason, expected);
@@ -117,6 +145,25 @@ async fn refused_after_loss(m: &mut Mailbox, expected: Refusal) -> Test {
     );
     timeout(LIMIT, a.retired()).await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn a_buffered_refusal_preserves_its_reason_but_not_a_lost_claim() -> Test {
+    let (mut m, listener) = completed_before_loss("queue_full_eof").await?;
+    let (c, _rx) = Connection::new();
+    let a = m.activation();
+    m.select_head(&a, &c, 3, None)?;
+    abandon_after_ready(m.next()).await?;
+    let Lane::Ready(w) = &mut m.lane else {
+        return Err("retired on refusal".into());
+    };
+    let _closed = timeout(LIMIT, lose_idle(w, &listener)).await??;
+    assert!(matches!(
+        buffered(&mut m).await,
+        Err(Failure::Refused(Refusal::Capacity))
+    ));
+    assert_eq!(m.close_idle(&a, &c, 3), Err(Reject::Fenced));
+    fenced_writer(&mut m, 3)
 }
 
 #[tokio::test]
@@ -196,8 +243,9 @@ async fn completed_end_fences_loss_even_if_the_queue_empties() -> Test {
             m.discard(a)?;
             m.discard(b)?;
         }
+        fenced_before_collection(&mut m).await?;
         assert!(matches!(
-            next(&mut m).await?,
+            buffered(&mut m).await?,
             Progress::Ended {
                 disposition: Disposition::Completed,
                 answer: Some(_),
@@ -250,8 +298,9 @@ async fn unsuccessful_end_holds_input_and_fences_a_lost_writer() -> Test {
         }
         assert!(work.is_cancelled());
         let _closed = close_before_next(&mut m, &listener, loss).await?;
+        fenced_before_collection(&mut m).await?;
         assert!(matches!(
-            next(&mut m).await?,
+            buffered(&mut m).await?,
             Progress::Ended { run: ended, disposition, answer: None } if ended == run && disposition == expected
         ));
         stopped(&mut m).await;
@@ -284,7 +333,7 @@ async fn resolving(
     m.discard(other)?;
     let run = m.turn.as_ref().ok_or("missing queued turn")?.run;
     assert!(matches!(
-        timeout(LIMIT, m.next()).await?,
+        timeout(LIMIT, m.next()).await?.take(),
         Err(Failure::Store(Error::Uncertain))
     ));
     assert!(marker.is_file(), "missing lost-write marker");
@@ -301,6 +350,7 @@ async fn reconciliation_preserves_the_outcome_but_not_a_lost_claim() -> Test {
         m.reconcile(None)?;
         let _closed = close_before_next(&mut m, &listener, loss).await?;
         unresolved(&mut m, id);
+        fenced_before_collection(&mut m).await?;
         let Progress::Settled {
             outcome,
             delivery: Some((message, state)),
@@ -326,6 +376,26 @@ async fn reconciliation_preserves_the_outcome_but_not_a_lost_claim() -> Test {
         }
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn collecting_a_buffered_settlement_fences_a_lost_reacquisition() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (mut m, listener, id, run) = resolving(&dir, true).await?;
+    m.reconcile(None)?;
+    drop(timeout(LIMIT, child::ready(&listener)).await??);
+    abandon_after_ready(m.next()).await?;
+    assert!(matches!(m.take_writer(), Err(Reject::Busy)));
+    let Lane::Stopped(Some(w)) = &mut m.lane else {
+        return Err("missing reacquisition".into());
+    };
+    let _closed = timeout(LIMIT, lose_idle(w, &listener)).await??;
+    assert!(matches!(buffered(&mut m).await?, Progress::Settled {
+        outcome: Reconciled::Published,
+        delivery: Some((message, MessageState::Delivered { run_id })),
+    } if message == id && run_id == run));
+    assert!(matches!(&m.lane, Lane::Stopped(Some(w)) if w.is_fenced()));
+    fenced_writer(&mut m, 4)
 }
 
 #[tokio::test]

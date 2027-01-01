@@ -32,11 +32,17 @@ async fn an_already_lost_store_cannot_issue_the_first_tool_enabled_model_step() 
         id: NonZeroU64::MIN,
     };
     m.start(key, "fixture".into(), 10)?;
+    abandon_after_ready(m.next()).await?;
+    let run = m.turn.as_ref().ok_or("missing accepted turn")?.run;
+    assert_eq!(
+        m.enable_tools(run, Registry::default(), offline()?),
+        Err(Reject::Busy)
+    );
     let Progress::Accepted {
         run,
         work: Some(work),
         ..
-    } = next(&mut m).await?
+    } = buffered(&mut m).await?
     else {
         return Err("accept".into());
     };
@@ -181,9 +187,10 @@ async fn accepted_reply_survives_cancellation_but_only_a_receipt_can_continue() 
     enum At {
         Validation,
         Write,
+        Buffered,
         Continued,
     }
-    for at in [At::Validation, At::Write, At::Continued] {
+    for at in [At::Validation, At::Write, At::Buffered, At::Continued] {
         let (mut m, listener, run, call) = valid_reply("known", None).await?;
         if matches!(at, At::Validation) {
             // No next() since tool_done: even a finished join is still unconsumed.
@@ -202,6 +209,14 @@ async fn accepted_reply_survives_cancellation_but_only_a_receipt_can_continue() 
         }
         still_waiting(&mut m).await;
         drop(result);
+        if matches!(at, At::Buffered) {
+            abandon_after_ready(m.next()).await?;
+            let Some(Ok(Progress::Continue(id))) = m.report.as_ref() else {
+                return Err("missing continuation".into());
+            };
+            assert!(m.working_messages(*id).is_none());
+            assert_eq!(m.cancel_run(run, 40)?, Cancellation::Stopping);
+        }
         if matches!(at, At::Continued) {
             let Progress::Continue(id) = next(&mut m).await? else {
                 return Err("expected continuation".into());
@@ -278,7 +293,7 @@ async fn uncertain_result_requires_explicit_settlement_without_resuming_the_turn
         still_waiting(&mut m).await;
         drop(result);
         assert!(matches!(
-            timeout(LIMIT, m.next()).await?,
+            timeout(LIMIT, m.next()).await?.take(),
             Err(Failure::Store(Error::Uncertain))
         ));
         let Lane::Stopped(Some(w)) = &m.lane else {
@@ -290,7 +305,7 @@ async fn uncertain_result_requires_explicit_settlement_without_resuming_the_turn
             if base_revision.0 == 4 && revision.0 == 5)
         );
         assert!(matches!(
-            timeout(LIMIT, m.next()).await?,
+            timeout(LIMIT, m.next()).await?.take(),
             Err(Failure::Fenced)
         ));
         m.reconcile(None)?;
@@ -299,7 +314,7 @@ async fn uncertain_result_requires_explicit_settlement_without_resuming_the_turn
             outcome, delivery: None,
         } if outcome == expected));
         assert!(matches!(
-            timeout(LIMIT, m.next()).await?,
+            timeout(LIMIT, m.next()).await?.take(),
             Err(Failure::Fenced)
         ));
         let mut w = m.take_writer()?;
@@ -319,13 +334,46 @@ async fn uncertain_result_requires_explicit_settlement_without_resuming_the_turn
 }
 
 #[tokio::test]
+async fn neither_a_buffered_dispatch_nor_continuation_can_outlive_store_loss() -> Test {
+    for dispatch in [true, false] {
+        let (executor, _out) = Connection::new();
+        let (mut m, listener, run, _) = if dispatch {
+            let (mut m, listener, run, call) = proposed("dispatch_loss", None, &executor).await?;
+            assert!(matches!(next(&mut m).await?, Progress::Admitted));
+            (m, listener, run, call)
+        } else {
+            let (mut m, listener, run, call) = valid_reply("result_loss", None).await?;
+            assert!(matches!(next(&mut m).await?, Progress::SavingResult));
+            (m, listener, run, call)
+        };
+        drop(timeout(LIMIT, child::ready(&listener)).await??);
+        abandon_after_ready(m.next()).await?;
+        let Lane::Ready(w) = &mut m.lane else {
+            return Err("missing writer".into());
+        };
+        let _closed = timeout(
+            LIMIT,
+            super::super::super::peer::handoff::lose_idle(w, &listener),
+        )
+        .await??;
+        assert!(matches!(buffered(&mut m).await, Err(Failure::Fenced)));
+        assert_eq!(m.cancel_run(run, 40), Err(Reject::Fenced));
+        let w = m.take_writer()?;
+        assert!(w.is_fenced() && w.pending.is_none());
+        assert_eq!(w.view.entries.len(), if dispatch { 4 } else { 5 });
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn loss_at_result_handoff_never_authorizes_continuation() -> Test {
     let (mut m, listener, run, _) = valid_reply("result_loss", None).await?;
     let loss = observe(&mut m);
     assert!(matches!(next(&mut m).await?, Progress::SavingResult));
     let _after_close = close_before_next(&mut m, &listener, loss).await?;
+    fenced_before_collection(&mut m).await?;
     assert!(matches!(
-        timeout(LIMIT, m.next()).await?,
+        timeout(LIMIT, m.next()).await?.take(),
         Err(Failure::Fenced)
     ));
     assert_eq!(m.cancel_run(run, 40), Err(Reject::Fenced));
@@ -344,8 +392,9 @@ async fn store_loss_at_intent_handoff_preserves_the_dispatch_without_authorizing
     let loss = observe(&mut m);
     assert!(matches!(next(&mut m).await?, Progress::Admitted));
     let _after_close = close_before_next(&mut m, &listener, loss).await?;
+    fenced_before_collection(&mut m).await?;
     assert!(matches!(
-        timeout(LIMIT, m.next()).await?,
+        timeout(LIMIT, m.next()).await?.take(),
         Err(Failure::Fenced)
     ));
     assert_eq!(m.cancel_run(run, 40), Err(Reject::Fenced));

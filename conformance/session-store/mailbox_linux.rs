@@ -60,7 +60,7 @@ async fn cancellation_rights_and_run_addresses_do_not_survive_reactivation() -> 
         run,
         work: Some(work),
         ..
-    } = m.next().await?
+    } = m.next().await.take()?
     else {
         return Err("expected run".into());
     };
@@ -101,7 +101,7 @@ async fn cancellation_rights_and_run_addresses_do_not_survive_reactivation() -> 
         Cancellation::Stopping
     );
     assert!(work.is_cancelled());
-    assert!(matches!(m.next().await?, Progress::Ended {
+    assert!(matches!(m.next().await.take()?, Progress::Ended {
         run: ended, disposition: Disposition::Cancelled, answer: None,
     } if ended == run));
     assert_eq!(
@@ -141,7 +141,7 @@ async fn detaching_cannot_recycle_ids_or_make_a_denied_cancellation_effective() 
         run,
         work: Some(work),
         ..
-    } = m.next().await?
+    } = m.next().await.take()?
     else {
         return Err("expected run".into());
     };
@@ -159,7 +159,7 @@ async fn detaching_cannot_recycle_ids_or_make_a_denied_cancellation_effective() 
     assert!(!work.is_cancelled());
     assert_eq!(m.cancel_accepted(&a, &c, run, 7)?, Cancellation::Stopping);
     assert!(work.is_cancelled());
-    assert!(matches!(m.next().await?, Progress::Ended {
+    assert!(matches!(m.next().await.take()?, Progress::Ended {
         run: ended, disposition: Disposition::Cancelled, answer: None,
     } if ended == run));
     m.take_writer()?.release().await?;
@@ -208,7 +208,7 @@ async fn fences_are_single_use_and_scoped_even_at_the_identity_limit() -> Test {
         run,
         work: Some(work),
         ..
-    } = m.next().await?
+    } = m.next().await.take()?
     else {
         return Err("foreign cancellation".into());
     };
@@ -220,7 +220,7 @@ async fn fences_are_single_use_and_scoped_even_at_the_identity_limit() -> Test {
         m.answer(run, "late".into(), None, source(), 6),
         Err(Reject::Stale)
     );
-    assert!(matches!(m.next().await?, Progress::Ended {
+    assert!(matches!(m.next().await.take()?, Progress::Ended {
         run: r, disposition: Disposition::Cancelled, answer: None,
     } if r == run));
     assert_eq!(m.start(busy, "x".into(), 7), Err(Reject::Reused));
@@ -237,11 +237,11 @@ async fn fences_are_single_use_and_scoped_even_at_the_identity_limit() -> Test {
     assert_eq!(next.cancel(one, 9), Err(Reject::Stale));
     assert_eq!(next.cancel(fresh, 10)?, Cancellation::Stopping);
     assert!(matches!(
-        next.next().await?,
+        next.next().await.take()?,
         Progress::Accepted { work: None, .. }
     ));
     assert!(matches!(
-        next.next().await?,
+        next.next().await.take()?,
         Progress::Ended {
             disposition: Disposition::Cancelled,
             answer: None,
@@ -285,7 +285,7 @@ async fn disconnect_does_not_cancel_and_only_durable_completion_promotes_the_ans
         run,
         work: Some(work),
         ..
-    } = m.next().await?
+    } = m.next().await.take()?
     else {
         return Err("not accepted".into());
     };
@@ -303,11 +303,11 @@ async fn disconnect_does_not_cancel_and_only_durable_completion_promotes_the_ans
         m.answer(run, String::new(), None, source(), 4),
         Err(Reject::Stale)
     );
-    assert!(matches!(m.next().await?, Progress::Frozen));
+    assert!(matches!(m.next().await.take()?, Progress::Frozen));
     assert!(matches!(m.take_writer(), Err(Reject::Busy)));
-    assert!(matches!(m.next().await?, Progress::Closing));
+    assert!(matches!(m.next().await.take()?, Progress::Closing));
     assert!(matches!(m.take_writer(), Err(Reject::Busy)));
-    assert!(matches!(m.next().await?, Progress::Ended {
+    assert!(matches!(m.next().await.take()?, Progress::Ended {
         run: r, disposition: Disposition::Completed, answer: Some(s),
     } if r == run && s == "answer"));
     let mut w = m.take_writer()?;
@@ -347,7 +347,7 @@ async fn cancellation_before_accepting_the_checked_answer_discards_only_the_cand
             run,
             work: Some(work),
             ..
-        } = m.next().await?
+        } = m.next().await.take()?
         else {
             return Err("not accepted".into());
         };
@@ -382,14 +382,14 @@ async fn cancellation_before_accepting_the_checked_answer_discards_only_the_cand
             assert_eq!(m.cancel(key, 4)?, Cancellation::Stopping);
             assert_eq!(m.cancel(key, 5), Err(Reject::TooLate));
             assert!(work.is_cancelled());
-            assert!(matches!(m.next().await?, Progress::Closing));
+            assert!(matches!(m.next().await.take()?, Progress::Closing));
             Disposition::Cancelled
         } else {
-            assert!(matches!(m.next().await?, Progress::InvalidAnswer));
+            assert!(matches!(m.next().await.take()?, Progress::InvalidAnswer));
             Disposition::Failed
         };
         assert_eq!(m.cancel(key, 5), Err(Reject::TooLate));
-        assert!(matches!(m.next().await?, Progress::Ended {
+        assert!(matches!(m.next().await.take()?, Progress::Ended {
             answer: None, disposition, ..
         } if disposition == expected));
     }
@@ -431,7 +431,7 @@ async fn a_join_on_the_last_cooperative_tick_cannot_lose_the_writer() -> Test {
     m.cancel(key, 2)?;
     let mut m = accept_without_work_on_last_tick(m).await?;
     assert!(matches!(
-        m.next().await?,
+        m.next().await.take()?,
         Progress::Ended {
             disposition: Disposition::Cancelled,
             ..
@@ -522,7 +522,7 @@ async fn refusal_debits_no_grant_and_does_not_unconsume_the_id() -> Test {
     m.start(key, "x".into(), 1)?;
     m.cancel(key, 2)?;
     assert!(matches!(
-        m.next().await,
+        m.next().await.take(),
         Err(Failure::Refused(Refusal::Capacity))
     ));
     assert_eq!(m.start(key, "x".into(), 3), Err(Reject::Reused));

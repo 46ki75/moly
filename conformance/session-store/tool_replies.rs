@@ -42,7 +42,7 @@ async fn trial() -> Test<Trial> {
         entry_id: start,
         run,
         work: Some(work),
-    } = m.next().await?
+    } = m.next().await.take()?
     else {
         return Err("accept".into());
     };
@@ -135,9 +135,9 @@ impl Trial {
 
     async fn dispatch(&mut self, names: &[&str]) -> Test<Dispatch> {
         self.propose(names)?;
-        assert!(matches!(self.m.next().await?, Progress::Proposed));
-        assert!(matches!(self.m.next().await?, Progress::Admitted));
-        let Progress::Dispatched(d) = self.m.next().await? else {
+        assert!(matches!(self.m.next().await.take()?, Progress::Proposed));
+        assert!(matches!(self.m.next().await.take()?, Progress::Admitted));
+        let Progress::Dispatched(d) = self.m.next().await.take()? else {
             return Err("dispatch".into());
         };
         assert!(
@@ -158,7 +158,7 @@ impl Trial {
             disposition,
             run,
             answer,
-        } = self.m.next().await?
+        } = self.m.next().await.take()?
         else {
             return Err("end".into());
         };
@@ -214,6 +214,71 @@ impl Trial {
 }
 
 #[tokio::test]
+async fn buffered_tool_reports_retain_the_only_assignment_and_continuation() -> Test {
+    use super::super::abandon_after_ready;
+    use crate::core::recording::owned::mailbox::tests::buffered;
+    let mut t = trial().await?;
+    t.propose(&["echo"])?;
+    assert!(matches!(t.m.next().await.take()?, Progress::Proposed));
+    assert!(matches!(t.m.next().await.take()?, Progress::Admitted));
+    abandon_after_ready(t.m.next()).await?;
+    abandon_after_ready(t.m.next()).await?;
+    let Progress::Dispatched(d) = buffered(&mut t.m).await? else {
+        return Err("assignment".into());
+    };
+    assert_eq!(d.lease.executor_id, t.echo_id);
+    let lease = d.lease.clone();
+    t.m.tool_done(
+        d.returned(Ok(ToolResult {
+            lease,
+            output: json!(null),
+        })),
+        3,
+    )?;
+    assert!(matches!(t.m.next().await.take()?, Progress::SavingResult));
+    abandon_after_ready(t.m.next()).await?;
+    assert_eq!(t.propose(&["echo"]), Err(Reject::Busy));
+    let Progress::Continue(call) = buffered(&mut t.m).await? else {
+        return Err("continuation".into());
+    };
+    assert_ne!(call, t.call);
+    assert!(t.m.working_messages(call).is_some());
+    t.m.model_done(t.run, call, answer(), source(), 4)?;
+    assert!(matches!(t.m.next().await.take()?, Progress::Frozen));
+    assert!(matches!(t.m.next().await.take()?, Progress::Closing));
+    t.ended(Disposition::Completed).await?;
+    let mut w = t.reopen().await?;
+    assert_eq!(w.view.entries.len(), 7);
+    assert!(w.inspect_recovery()?.is_none());
+    w.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_buffered_assignment_checks_cancellation_and_the_original_route() -> Test {
+    use super::super::abandon_after_ready;
+    use crate::core::recording::owned::mailbox::tests::buffered;
+    for cancel in [true, false] {
+        let mut t = trial().await?;
+        t.propose(&["echo"])?;
+        assert!(matches!(t.m.next().await.take()?, Progress::Proposed));
+        assert!(matches!(t.m.next().await.take()?, Progress::Admitted));
+        abandon_after_ready(t.m.next()).await?;
+        let disposition = if cancel {
+            assert_eq!(t.m.cancel_run(t.run, 4)?, Cancellation::Stopping);
+            Disposition::Cancelled
+        } else {
+            t.executor.close();
+            Disposition::Failed
+        };
+        assert!(matches!(buffered(&mut t.m).await?, Progress::Closing));
+        t.ended(disposition).await?;
+        t.blocked().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancellation_during_validation_keeps_a_reply_returned_before_disconnect() -> Test {
     let mut t = trial().await?;
     let d = t.dispatch(&["echo", "echo"]).await?;
@@ -228,8 +293,8 @@ async fn cancellation_during_validation_keeps_a_reply_returned_before_disconnect
     queued(&t.m).await?;
     assert_eq!(t.m.cancel_run(t.run, 4)?, Cancellation::Stopping);
     assert!(t.work.is_cancelled());
-    assert!(matches!(t.m.next().await?, Progress::SavingResult));
-    assert!(matches!(t.m.next().await?, Progress::Closing));
+    assert!(matches!(t.m.next().await.take()?, Progress::SavingResult));
+    assert!(matches!(t.m.next().await.take()?, Progress::Closing));
     t.ended(Disposition::Cancelled).await?;
     let mut fresh = t.reopen().await?;
     let h = &fresh.view.recording.history;
@@ -325,7 +390,7 @@ async fn no_result_for_a_lost_route_stale_lease_or_unrecordable_reply() -> Test 
             if cancel {
                 t.m.cancel_run(t.run, 4)?;
             }
-            assert!(matches!(t.m.next().await?, Progress::Closing));
+            assert!(matches!(t.m.next().await.take()?, Progress::Closing));
             t.ended(if cancel {
                 Disposition::Cancelled
             } else {
@@ -349,9 +414,9 @@ async fn a_returned_result_cannot_authorize_the_next_call_after_disconnect() -> 
     }));
     t.executor.close();
     t.m.tool_done(result, 3)?;
-    assert!(matches!(t.m.next().await?, Progress::SavingResult));
-    assert!(matches!(t.m.next().await?, Progress::ToolRecorded));
-    assert!(matches!(t.m.next().await?, Progress::Closing));
+    assert!(matches!(t.m.next().await.take()?, Progress::SavingResult));
+    assert!(matches!(t.m.next().await.take()?, Progress::ToolRecorded));
+    assert!(matches!(t.m.next().await.take()?, Progress::Closing));
     t.ended(Disposition::Failed).await?;
     let mut w = t.reopen().await?;
     assert_eq!(w.view.entries.len(), 6);
@@ -370,10 +435,10 @@ async fn cancellation_or_disconnect_between_receipts_cannot_start_another_effect
             let mut t = trial().await?;
             t.propose(&["echo"])?;
             if captured >= 2 {
-                assert!(matches!(t.m.next().await?, Progress::Proposed));
+                assert!(matches!(t.m.next().await.take()?, Progress::Proposed));
             }
             if captured >= 3 {
-                assert!(matches!(t.m.next().await?, Progress::Admitted));
+                assert!(matches!(t.m.next().await.take()?, Progress::Admitted));
             }
             queued(&t.m).await?;
             if cancel {
@@ -381,13 +446,13 @@ async fn cancellation_or_disconnect_between_receipts_cannot_start_another_effect
             } else {
                 t.executor.close();
                 if captured == 1 {
-                    assert!(matches!(t.m.next().await?, Progress::Proposed));
+                    assert!(matches!(t.m.next().await.take()?, Progress::Proposed));
                 }
                 if captured == 2 {
-                    assert!(matches!(t.m.next().await?, Progress::Admitted));
+                    assert!(matches!(t.m.next().await.take()?, Progress::Admitted));
                 }
             }
-            assert!(matches!(t.m.next().await?, Progress::Closing));
+            assert!(matches!(t.m.next().await.take()?, Progress::Closing));
             t.ended(if cancel {
                 Disposition::Cancelled
             } else {
@@ -411,8 +476,8 @@ async fn cancellation_or_disconnect_between_receipts_cannot_start_another_effect
 async fn unbounded_sibling_blocks_admission_before_even_the_first_intent() -> Test {
     let mut t = trial().await?;
     t.propose(&["echo", "unbounded"])?;
-    assert!(matches!(t.m.next().await?, Progress::Proposed));
-    assert!(matches!(t.m.next().await?, Progress::Closing));
+    assert!(matches!(t.m.next().await.take()?, Progress::Proposed));
+    assert!(matches!(t.m.next().await.take()?, Progress::Closing));
     t.ended(Disposition::Failed).await?;
     let mut w = t.reopen().await?;
     assert_eq!(w.view.entries.len(), 3);
@@ -452,17 +517,17 @@ async fn every_batch_and_reused_call_id_gets_fresh_correlation() -> Test {
                 json!({"error":"opaque"})
             };
             t.m.tool_done(d.returned(Ok(ToolResult { lease, output })), 3)?;
-            assert!(matches!(t.m.next().await?, Progress::SavingResult));
+            assert!(matches!(t.m.next().await.take()?, Progress::SavingResult));
             if i == 1 {
                 break;
             }
-            assert!(matches!(t.m.next().await?, Progress::ToolRecorded));
-            let Progress::Dispatched(next) = t.m.next().await? else {
+            assert!(matches!(t.m.next().await.take()?, Progress::ToolRecorded));
+            let Progress::Dispatched(next) = t.m.next().await.take()? else {
                 return Err("second call".into());
             };
             d = next;
         }
-        let Progress::Continue(next) = t.m.next().await? else {
+        let Progress::Continue(next) = t.m.next().await.take()? else {
             return Err("next model".into());
         };
         assert!(calls.insert(next));
@@ -480,9 +545,9 @@ async fn every_batch_and_reused_call_id_gets_fresh_correlation() -> Test {
         t.call = next;
     }
     t.m.model_done(t.run, t.call, answer(), source(), 4)?;
-    assert!(matches!(t.m.next().await?, Progress::Frozen));
+    assert!(matches!(t.m.next().await.take()?, Progress::Frozen));
     assert_eq!(t.m.cancel_run(t.run, 5), Err(Reject::TooLate));
-    assert!(matches!(t.m.next().await?, Progress::Closing));
+    assert!(matches!(t.m.next().await.take()?, Progress::Closing));
     t.ended(Disposition::Completed).await?;
     let mut w = t.reopen().await?;
     let h = &w.view.recording.history;
@@ -534,9 +599,9 @@ async fn a_later_disconnect_preserves_one_return_without_revoking_another_execut
     t.executor.close();
     t.m.disconnect(&t.executor);
     t.m.tool_done(returned, 3)?;
-    assert!(matches!(t.m.next().await?, Progress::SavingResult));
-    assert!(matches!(t.m.next().await?, Progress::ToolRecorded));
-    let Progress::Dispatched(second) = t.m.next().await? else {
+    assert!(matches!(t.m.next().await.take()?, Progress::SavingResult));
+    assert!(matches!(t.m.next().await.take()?, Progress::ToolRecorded));
+    let Progress::Dispatched(second) = t.m.next().await.take()? else {
         return Err("second Executor".into());
     };
     let lease = second.lease.clone();
@@ -550,8 +615,8 @@ async fn a_later_disconnect_preserves_one_return_without_revoking_another_execut
         output: output.clone(),
     }));
     t.m.tool_done(next, 4)?;
-    assert!(matches!(t.m.next().await?, Progress::SavingResult));
-    let Progress::Continue(call) = t.m.next().await? else {
+    assert!(matches!(t.m.next().await.take()?, Progress::SavingResult));
+    let Progress::Continue(call) = t.m.next().await.take()? else {
         return Err("confirmed batch".into());
     };
     let working = t.m.working_messages(call).ok_or("context")?.to_vec();
@@ -560,8 +625,8 @@ async fn a_later_disconnect_preserves_one_return_without_revoking_another_execut
         ModelMessage::ToolResult { call_id: b, output: y }
     ] if a == "0" && *x == json!(1) && b == "1" && y == &output));
     t.m.model_done(t.run, call, answer(), source(), 5)?;
-    assert!(matches!(t.m.next().await?, Progress::Frozen));
-    assert!(matches!(t.m.next().await?, Progress::Closing));
+    assert!(matches!(t.m.next().await.take()?, Progress::Frozen));
+    assert!(matches!(t.m.next().await.take()?, Progress::Closing));
     t.ended(Disposition::Completed).await?;
     let mut w = t.reopen().await?;
     let h = &w.view.recording.history;
@@ -599,8 +664,8 @@ async fn a_foreign_return_cannot_consume_the_current_assignment() -> Test {
         })),
         3,
     )?;
-    assert!(matches!(b.m.next().await?, Progress::SavingResult));
-    assert!(matches!(b.m.next().await?, Progress::Continue(_)));
+    assert!(matches!(b.m.next().await.take()?, Progress::SavingResult));
+    assert!(matches!(b.m.next().await.take()?, Progress::Continue(_)));
     b.m.cancel_run(b.run, 4)?;
     b.ended(Disposition::Cancelled).await?;
     let mut w = b.reopen().await?;
@@ -625,19 +690,19 @@ async fn admission_counts_prior_results_against_the_next_continuation_frame() ->
             json!(0)
         };
         t.m.tool_done(d.returned(Ok(ToolResult { lease, output })), 3)?;
-        assert!(matches!(t.m.next().await?, Progress::SavingResult));
-        let Progress::Continue(next) = t.m.next().await? else {
+        assert!(matches!(t.m.next().await.take()?, Progress::SavingResult));
+        let Progress::Continue(next) = t.m.next().await.take()? else {
             return Err("continuation".into());
         };
         t.call = next;
         t.propose(&["large"])?;
-        assert!(matches!(t.m.next().await?, Progress::Proposed));
+        assert!(matches!(t.m.next().await.take()?, Progress::Proposed));
         if full {
-            assert!(matches!(t.m.next().await?, Progress::Closing));
+            assert!(matches!(t.m.next().await.take()?, Progress::Closing));
             t.ended(Disposition::Failed).await?;
         } else {
-            assert!(matches!(t.m.next().await?, Progress::Admitted));
-            let Progress::Dispatched(d) = t.m.next().await? else {
+            assert!(matches!(t.m.next().await.take()?, Progress::Admitted));
+            let Progress::Dispatched(d) = t.m.next().await.take()? else {
                 return Err("second dispatch".into());
             };
             let lease = d.lease.clone();
@@ -649,8 +714,8 @@ async fn admission_counts_prior_results_against_the_next_continuation_frame() ->
                 4,
             )?;
             t.m.cancel_run(t.run, 5)?;
-            assert!(matches!(t.m.next().await?, Progress::SavingResult));
-            assert!(matches!(t.m.next().await?, Progress::Closing));
+            assert!(matches!(t.m.next().await.take()?, Progress::SavingResult));
+            assert!(matches!(t.m.next().await.take()?, Progress::Closing));
             t.ended(Disposition::Cancelled).await?;
         }
         let mut w = t.reopen().await?;
@@ -675,15 +740,15 @@ async fn the_last_model_step_can_propose_but_never_dispatch_another_batch() -> T
             })),
             3,
         )?;
-        assert!(matches!(t.m.next().await?, Progress::SavingResult));
-        let Progress::Continue(next) = t.m.next().await? else {
+        assert!(matches!(t.m.next().await.take()?, Progress::SavingResult));
+        let Progress::Continue(next) = t.m.next().await.take()? else {
             return Err("continuation".into());
         };
         t.call = next;
     }
     t.propose(&["echo"])?;
-    assert!(matches!(t.m.next().await?, Progress::Proposed));
-    assert!(matches!(t.m.next().await?, Progress::Closing));
+    assert!(matches!(t.m.next().await.take()?, Progress::Proposed));
+    assert!(matches!(t.m.next().await.take()?, Progress::Closing));
     t.ended(Disposition::Failed).await?;
     let mut w = t.reopen().await?;
     assert_eq!(w.view.entries.len(), 3 + 4 * (limit - 1));

@@ -12,18 +12,21 @@ impl Trial {
         let lease = d.lease.clone();
         self.m
             .tool_done(d.returned(Ok(ToolResult { lease, output })), 3)?;
-        assert!(matches!(self.m.next().await?, Progress::SavingResult));
+        assert!(matches!(
+            self.m.next().await.take()?,
+            Progress::SavingResult
+        ));
         Ok(())
     }
 
     async fn preview(&mut self, id: MessageId) -> Test {
-        assert!(matches!(self.m.next().await?, Progress::CheckingSteer(head) if head == id));
+        assert!(matches!(self.m.next().await.take()?, Progress::CheckingSteer(head) if head == id));
         assert!(self.m.reserved().is_none());
         Ok(())
     }
 
     async fn receive_steer(&mut self, id: MessageId) -> Test<EntryId> {
-        assert!(matches!(self.m.next().await?, Progress::SavingSteer(head) if head == id));
+        assert!(matches!(self.m.next().await.take()?, Progress::SavingSteer(head) if head == id));
         assert_eq!(self.m.reserved(), Some(id));
         assert_eq!(
             self.m.discard(id).expect_err("reserved").code,
@@ -34,7 +37,7 @@ impl Trial {
             entry_id,
             run,
             call: Some(call),
-        } = self.m.next().await?
+        } = self.m.next().await.take()?
         else {
             return Err("steer".into());
         };
@@ -66,8 +69,8 @@ async fn repeated_text_links_each_live_input_to_its_own_reopened_source() -> Tes
         ids.push(t.receive_steer(id).await?);
     }
     t.m.model_done(t.run, t.call, answer(), source(), 6)?;
-    assert!(matches!(t.m.next().await?, Progress::Frozen));
-    assert!(matches!(t.m.next().await?, Progress::Closing));
+    assert!(matches!(t.m.next().await.take()?, Progress::Frozen));
+    assert!(matches!(t.m.next().await.take()?, Progress::Closing));
     t.ended(Disposition::Completed).await?;
     let Progress::Delivered {
         run,
@@ -75,7 +78,7 @@ async fn repeated_text_links_each_live_input_to_its_own_reopened_source() -> Tes
         entry_id,
         work: Some(_),
         ..
-    } = t.m.next().await?
+    } = t.m.next().await.take()?
     else {
         return Err("expected follow-up".into());
     };
@@ -83,7 +86,7 @@ async fn repeated_text_links_each_live_input_to_its_own_reopened_source() -> Tes
     ids.push(entry_id);
     t.m.cancel_run(run, 7)?;
     assert!(
-        matches!(t.m.next().await?, Progress::Ended { run: id, disposition: Disposition::Cancelled, .. } if id == run)
+        matches!(t.m.next().await.take()?, Progress::Ended { run: id, disposition: Disposition::Cancelled, .. } if id == run)
     );
 
     let mut w = t.reopen().await?;
@@ -126,9 +129,9 @@ async fn only_a_confirmed_steer_enters_the_run_after_the_full_batch() -> Test {
     let second = t.send(input(&t.f, Steer, "second", Some(t.run)), config()?)?;
     let d = t.dispatch(&["echo", "large"]).await?;
     t.reply(d, json!(1)).await?;
-    assert!(matches!(t.m.next().await?, Progress::ToolRecorded));
+    assert!(matches!(t.m.next().await.take()?, Progress::ToolRecorded));
     assert!(t.m.reserved().is_none());
-    let Progress::Dispatched(d) = t.m.next().await? else {
+    let Progress::Dispatched(d) = t.m.next().await.take()? else {
         return Err("second dispatch".into());
     };
     t.reply(d, json!(2)).await?;
@@ -171,10 +174,10 @@ async fn discarded_or_cancelled_steer_previews_cannot_accept_another_item() -> T
         assert!(t.m.reserved().is_none());
         if cancel {
             t.m.cancel_run(t.run, 4)?;
-            assert!(matches!(t.m.next().await?, Progress::Closing));
+            assert!(matches!(t.m.next().await.take()?, Progress::Closing));
         } else {
             t.m.discard(first)?;
-            let Progress::Continue(next) = t.m.next().await? else {
+            let Progress::Continue(next) = t.m.next().await.take()? else {
                 return Err("lost continuation".into());
             };
             assert!(matches!(
@@ -216,9 +219,9 @@ async fn a_nonfitting_head_defers_without_failing_the_checked_continuation() -> 
     t.preview(head).await?;
     let Progress::Deferred {
         message_id,
-        call,
+        call: Some(call),
         reason: Defer::Continuation,
-    } = t.m.next().await?
+    } = t.m.next().await.take()?
     else {
         return Err("no bare continuation".into());
     };
@@ -255,15 +258,15 @@ async fn completed_batches_take_one_steer_each_but_never_a_follow_up() -> Test {
     }
     let d = t.dispatch(&["echo"]).await?;
     t.reply(d, json!(2)).await?;
-    let Progress::Continue(call) = t.m.next().await? else {
+    let Progress::Continue(call) = t.m.next().await.take()? else {
         return Err("expected bare continuation".into());
     };
     let working = t.m.working_messages(call).ok_or("working")?.to_vec();
     assert_eq!(working.len(), 9);
     let target = t.send(input(&t.f, Steer, "too late", Some(t.run)), config()?)?;
     t.m.model_done(t.run, call, answer(), source(), 6)?;
-    assert!(matches!(t.m.next().await?, Progress::Frozen));
-    assert!(matches!(t.m.next().await?, Progress::Closing));
+    assert!(matches!(t.m.next().await.take()?, Progress::Frozen));
+    assert!(matches!(t.m.next().await.take()?, Progress::Closing));
     assert!(t.m.reserved().is_none());
     t.ended(Disposition::Completed).await?;
     assert_eq!(t.m.reserved(), Some(follow));
@@ -273,7 +276,7 @@ async fn completed_batches_take_one_steer_each_but_never_a_follow_up() -> Test {
         message_id,
         work: Some(_),
         ..
-    } = t.m.next().await?
+    } = t.m.next().await.take()?
     else {
         return Err("missing follow-up".into());
     };
@@ -282,7 +285,7 @@ async fn completed_batches_take_one_steer_each_but_never_a_follow_up() -> Test {
     t.m.discard(target)?;
     t.m.cancel_run(run, 7)?;
     assert!(
-        matches!(t.m.next().await?, Progress::Ended { run: id, disposition: Disposition::Cancelled, .. } if id == run)
+        matches!(t.m.next().await.take()?, Progress::Ended { run: id, disposition: Disposition::Cancelled, .. } if id == run)
     );
     let mut w = t.reopen().await?;
     let view = project(&w.view.recording.history).expect("settled");
@@ -307,8 +310,8 @@ async fn steering_neither_consumes_nor_grants_a_model_step() -> Test {
         t.receive_steer(id).await?;
     }
     t.propose(&["echo"])?;
-    assert!(matches!(t.m.next().await?, Progress::Proposed));
-    assert!(matches!(t.m.next().await?, Progress::Closing));
+    assert!(matches!(t.m.next().await.take()?, Progress::Proposed));
+    assert!(matches!(t.m.next().await.take()?, Progress::Closing));
     t.ended(Disposition::Failed).await?;
     let mut w = t.reopen().await?;
     let h = &w.view.recording.history;

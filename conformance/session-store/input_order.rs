@@ -1,6 +1,6 @@
 //! Mailbox acceptance, not worker completion or report delivery.
 use super::*;
-use crate::core::{Server, recording::owned::peer::handoff::abandon_after_ready};
+use crate::core::Server;
 use std::cmp::Ordering::{Equal, Greater, Less};
 
 async fn ready(server: &Server) -> Test<(Mailbox, TcpListener, RunId)> {
@@ -41,8 +41,8 @@ async fn a_buffered_report_cannot_erase_or_reorder_acceptance() -> Test {
     let (mut b, lb, rb) = ready(&server.clone()).await?;
     let (mut c, lc, rc) = ready(&other).await?;
 
-    // A's worker finished first. Consume B first, then lose its entire
-    // report in an enclosing join. Neither cancellation nor waiter loss
+    // A's worker finished first. Consume B first, then abandon the
+    // enclosing join. Neither cancellation nor waiter loss
     // changes which input the mailbox accepted.
     abandon_after_ready(b.next()).await?;
     assert!(matches!(
@@ -55,6 +55,9 @@ async fn a_buffered_report_cannot_erase_or_reorder_acceptance() -> Test {
     ));
     assert!(matches!(b.accepted_inputs(), [_]));
     finish(&mut a, la, ra).await?;
+    assert!(matches!(buffered(&mut b).await?, Progress::Accepted {
+        run, entry_id, work: None,
+    } if run == rb && entry_id == b.accepted_inputs()[0].entry_id));
     finish(&mut b, lb, rb).await?;
     finish(&mut c, lc, rc).await?;
     let ([last], [first], [foreign]) = (

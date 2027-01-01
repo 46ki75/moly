@@ -55,7 +55,8 @@ async fn idle_close_fences_before_receipt_and_outlives_the_requester() -> Test {
     queued(&m).await?;
     fenced(&mut m, &a, &peer);
     assert!(matches!(m.take_writer(), Err(Reject::Busy)));
-    assert!(matches!(next(&mut m).await?, Progress::Released));
+    abandon_after_ready(m.next()).await?;
+    assert!(matches!(buffered(&mut m).await?, Progress::Released));
     queued_start::stopped(&mut m).await;
     fenced(&mut m, &a, &peer);
     let mut w = m.take_writer()?;
@@ -79,7 +80,7 @@ async fn idle_close_refuses_to_infer_release_or_revive_a_retired_writer() -> Tes
         let a = m.activation();
         m.close_idle(&a, &c, 0)?;
         drop(timeout(LIMIT, child::cancel(m.next(), &listener)).await??);
-        let Err(Failure::Store(error)) = timeout(LIMIT, m.next()).await? else {
+        let Err(Failure::Store(error)) = timeout(LIMIT, m.next()).await?.take() else {
             return Err("expected unconfirmed release".into());
         };
         let expected = if scenario == "release_stale" {
@@ -106,7 +107,7 @@ async fn idle_close_distinguishes_nondispatch_from_a_lost_receipt() -> Test {
     let a = m.activation();
     m.close_idle(&a, &c, 0)?;
     assert!(matches!(
-        timeout(LIMIT, m.next()).await?,
+        timeout(LIMIT, m.next()).await?.take(),
         Err(Failure::Store(Error::Closed))
     ));
     queued_start::stopped(&mut m).await;
@@ -127,8 +128,9 @@ async fn idle_close_preserves_confirmation_when_cleanup_fails() -> Test {
         Err(Error::Timeout)
     })?;
     drop(timeout(LIMIT, child::cancel(m.next(), &listener)).await??);
+    abandon_after_ready(m.next()).await?;
     assert!(matches!(
-        timeout(LIMIT, m.next()).await?,
+        buffered(&mut m).await,
         Err(Failure::ReleaseCleanup(Error::Timeout))
     ));
     queued_start::stopped(&mut m).await;
@@ -159,7 +161,7 @@ async fn idle_close_lost_worker_cannot_confirm_release() -> Test {
     );
     drop(gate);
     assert!(matches!(
-        timeout(LIMIT, m.next()).await?,
+        timeout(LIMIT, m.next()).await?.take(),
         Err(Failure::WorkerLost)
     ));
     fenced(&mut m, &a, &c);

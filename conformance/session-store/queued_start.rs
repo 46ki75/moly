@@ -148,7 +148,7 @@ pub(super) async fn stopped(m: &mut Mailbox) {
     // A mistakenly revived mailbox could wait for idle loss forever.
     tokio::select! {
         biased;
-        result = m.next() => assert!(matches!(result, Err(Failure::Fenced))),
+        result = m.next() => assert!(matches!(result.take(), Err(Failure::Fenced))),
         () = std::future::ready(()) => panic!("expected an immediate fence"),
     }
 }
@@ -169,7 +169,7 @@ async fn a_closed_channel_before_dispatch_holds_instead_of_stranding_the_reserva
     m.begin(None, run, text, 1);
     unresolved(&mut m, first);
     assert!(matches!(
-        timeout(LIMIT, m.next()).await?,
+        timeout(LIMIT, m.next()).await?.take(),
         Err(Failure::Store(Error::Closed))
     ));
     stopped(&mut m).await;
@@ -237,6 +237,40 @@ async fn only_a_confirmed_end_reserves_and_only_a_confirmed_start_delivers() -> 
     Ok(())
 }
 
+#[tokio::test]
+async fn a_buffered_end_precedes_the_queued_receipt_and_its_revocable_work() -> Test {
+    let (mut m, listener) = gated("queue").await?;
+    let (id, other) = first(&mut m).await?;
+    m.discard(other)?;
+    drop(timeout(LIMIT, child::ready(&listener)).await??);
+    abandon_after_ready(m.next()).await?;
+    unresolved(&mut m, id);
+    let run = m.turn.as_ref().ok_or("reservation")?.run;
+    drop(timeout(LIMIT, child::ready(&listener)).await??);
+    queued(&m).await?;
+    assert!(matches!(buffered(&mut m).await?, Progress::Ended {
+        run: previous, disposition: Disposition::Completed, answer: Some(text)
+    } if run != previous && text == "result"));
+    unresolved(&mut m, id);
+    abandon_after_ready(m.next()).await?;
+    assert_eq!(m.accepted_inputs().len(), 2);
+    assert!(m.reserved().is_none() && m.pending().next().is_none());
+    let (peer, _out) = Connection::new();
+    allow(&mut m, &peer)?;
+    assert_eq!(
+        m.cancel_accepted(&m.activation(), &peer, run, 40)?,
+        Cancellation::Stopping
+    );
+    let snapshot = config()?;
+    assert!(matches!(buffered(&mut m).await?, Progress::Delivered {
+        run: accepted, message_id, entry_id, work: None, config_revision, config
+    } if accepted == run && message_id == id && entry_id == m.accepted_inputs()[1].entry_id
+        && config_revision == snapshot.revision && Some(config.as_ref()) == snapshot.config.as_ref()));
+    cancelled(&mut m, &listener, run).await?;
+    m.take_writer()?.release().await?;
+    Ok(())
+}
+
 #[test]
 fn an_unresolved_item_stays_charged_and_cannot_be_replaced_by_a_steer() -> Test {
     // Isolate queue accounting from the mailbox's admission window.
@@ -298,7 +332,7 @@ async fn a_lost_start_worker_is_not_a_confirmed_nonpublication() -> Test {
     );
     drop(gate);
     assert!(matches!(
-        timeout(LIMIT, m.next()).await?,
+        timeout(LIMIT, m.next()).await?.take(),
         Err(Failure::WorkerLost)
     ));
     m.discard(other)?;
@@ -342,7 +376,8 @@ async fn observed_loss_blocks_the_next_reservation_or_work_but_not_confirmed_del
             m.discard(id)?;
         } else {
             let start = m.turn.as_ref().ok_or("missing queued start")?.start;
-            assert!(matches!(next(&mut m).await?, Progress::Delivered {
+            fenced_before_collection(&mut m).await?;
+            assert!(matches!(buffered(&mut m).await?, Progress::Delivered {
                 message_id, entry_id, work: None, ..
             } if message_id == id && entry_id == start));
             assert_eq!(m.discard(id).expect_err("confirmed").code, "not_pending");
@@ -367,7 +402,7 @@ async fn insufficient_recording_capacity_holds_without_a_phantom_run_or_bypass()
     assert!(matches!(next(&mut m).await?, Progress::Ended { .. }));
     unresolved(&mut m, id);
     assert!(matches!(
-        timeout(LIMIT, m.next()).await?,
+        timeout(LIMIT, m.next()).await?.take(),
         Err(Failure::Refused(Refusal::Capacity))
     ));
     assert!(m.turn.is_none() && m.reserved().is_none());
@@ -394,7 +429,7 @@ async fn held_text_does_not_have_to_be_discarded_to_reconcile_a_terminal_write()
         let mut m = open(scenario, path.to_str().ok_or("marker")?.into()).await?;
         let (id, other) = first(&mut m).await?;
         assert!(matches!(
-            timeout(LIMIT, m.next()).await?,
+            timeout(LIMIT, m.next()).await?.take(),
             Err(Failure::Store(Error::Uncertain))
         ));
         assert!(m.pending().all(|p| p.held));
@@ -439,13 +474,13 @@ async fn a_base_pin_proves_nonpublication_even_if_the_pending_read_fails() -> Te
     let (id, other) = first(&mut m).await?;
     assert!(matches!(next(&mut m).await?, Progress::Ended { .. }));
     assert!(matches!(
-        timeout(LIMIT, m.next()).await?,
+        timeout(LIMIT, m.next()).await?.take(),
         Err(Failure::Store(Error::Uncertain))
     ));
     unresolved(&mut m, id);
     m.reconcile(None)?;
     assert!(matches!(
-        timeout(LIMIT, m.next()).await?,
+        timeout(LIMIT, m.next()).await?.take(),
         Err(Failure::Store(Error::Unavailable))
     ));
     assert!(marker.with_extension("retry").exists());
@@ -483,8 +518,10 @@ async fn a_lost_queued_receipt_requires_the_stopped_writers_exact_outcome() -> T
         let (id, other) = first(&mut m).await?;
         assert!(matches!(next(&mut m).await?, Progress::Ended { .. }));
         let run = m.turn.as_ref().ok_or("missing queued start")?.run;
+        abandon_after_ready(m.next()).await?;
+        assert_eq!(m.reconcile(None), Err(Reject::Busy));
         assert!(matches!(
-            timeout(LIMIT, m.next()).await?,
+            buffered(&mut m).await,
             Err(Failure::Store(Error::Uncertain))
         ));
         unresolved(&mut m, id);
@@ -498,7 +535,7 @@ async fn a_lost_queued_receipt_requires_the_stopped_writers_exact_outcome() -> T
             // Lose the first exact-retry receipt as well. The same message
             // must remain reserved through a second reacquisition.
             assert!(matches!(
-                timeout(LIMIT, m.next()).await?,
+                timeout(LIMIT, m.next()).await?.take(),
                 Err(Failure::Store(Error::Uncertain))
             ));
             unresolved(&mut m, id);
@@ -509,8 +546,9 @@ async fn a_lost_queued_receipt_requires_the_stopped_writers_exact_outcome() -> T
         } else {
             MessageState::Held
         };
+        abandon_after_ready(m.next()).await?;
         assert!(
-            matches!(next(&mut m).await?, Progress::Settled {delivery: Some((message_id, state)), ..}
+            matches!(buffered(&mut m).await?, Progress::Settled {delivery: Some((message_id, state)), ..}
             if message_id == id && state == expected)
         );
         assert_eq!(m.reserved(), None);

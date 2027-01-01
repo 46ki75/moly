@@ -69,6 +69,7 @@ impl SteerGate {
     }
 
     fn unresolved(&mut self) {
+        assert_eq!(self.m.accepted_inputs().len(), 1);
         self.pending(false);
         assert_eq!(self.m.reserved(), Some(self.id));
         assert_eq!(
@@ -102,7 +103,6 @@ impl SteerGate {
     }
 
     async fn steered(&mut self) -> Test<(EntryId, Option<ModelCallId>)> {
-        assert_eq!(self.m.accepted_inputs().len(), 1);
         let Progress::Steered {
             message_id,
             entry_id,
@@ -177,6 +177,38 @@ async fn cancellation_during_steer_write_or_queued_receipt_keeps_input_without_w
 }
 
 #[tokio::test]
+async fn a_buffered_deferral_remains_pending_without_authorizing_cancelled_work() -> Test {
+    let mut t = checking_steer("known", None).await?;
+    abandon_after_ready(t.m.next()).await?;
+    assert_eq!(t.m.cancel_run(t.run, 40)?, Cancellation::Stopping);
+    assert!(matches!(buffered(&mut t.m).await?, Progress::Deferred {
+        message_id, call: None, reason: Defer::RecordingCapacity,
+    } if message_id == t.id));
+    t.pending(false);
+    t.finish(None).await
+}
+
+#[tokio::test]
+async fn cancellation_revokes_a_buffered_steer_call_but_not_its_delivery() -> Test {
+    let mut t = checking_steer("steer", None).await?;
+    drop(t.writing().await?);
+    abandon_after_ready(t.m.next()).await?;
+    t.delivered();
+    assert_eq!(t.m.cancel_run(t.run, 40)?, Cancellation::Stopping);
+    let Progress::Steered {
+        message_id,
+        entry_id,
+        run,
+        call: None,
+    } = buffered(&mut t.m).await?
+    else {
+        return Err("expected delivery without work".into());
+    };
+    assert_eq!((message_id, run), (t.id, t.run));
+    t.finish(Some(entry_id)).await
+}
+
+#[tokio::test]
 async fn loss_during_preview_neither_reserves_nor_signals_a_bare_continuation() -> Test {
     // The peer holds stdout open after the result. Close only after the
     // fitting or capacity-limited preview has armed its own handoff.
@@ -187,7 +219,7 @@ async fn loss_during_preview_neither_reserves_nor_signals_a_bare_continuation() 
         let _after_close = timeout(LIMIT, child::ready(&t.listener)).await??;
         timeout(LIMIT, t.preview_loss.0.notified()).await?;
         assert!(matches!(
-            timeout(LIMIT, t.m.next()).await?,
+            timeout(LIMIT, t.m.next()).await?.take(),
             Err(Failure::Fenced)
         ));
         assert!(t.m.reserved().is_none());
@@ -219,7 +251,7 @@ async fn a_retired_channel_before_steer_dispatch_holds_the_input() -> Test {
     assert!(matches!(t.m.advance(step, result)?, Progress::SavingSteer(id) if id == t.id));
     t.unresolved();
     assert!(matches!(
-        timeout(LIMIT, t.m.next()).await?,
+        timeout(LIMIT, t.m.next()).await?.take(),
         Err(Failure::Store(Error::Closed))
     ));
     stopped(&mut t.m).await;
@@ -238,6 +270,7 @@ async fn loss_at_steer_handoff_delivers_once_without_continuation_or_end() -> Te
     t.saving().await?;
     let _after_close = close_before_next(&mut t.m, &t.listener, loss).await?;
     t.unresolved();
+    fenced_before_collection(&mut t.m).await?;
     let (entry_id, call) = t.steered().await?;
     assert!(call.is_none());
     stopped(&mut t.m).await;
@@ -264,7 +297,7 @@ async fn uncertain_steer_stays_reserved_until_explicit_settlement_without_resumi
         let mut t = checking_steer(scenario, Some(&marker)).await?;
         drop(t.writing().await?);
         assert!(matches!(
-            timeout(LIMIT, t.m.next()).await?,
+            timeout(LIMIT, t.m.next()).await?.take(),
             Err(Failure::Store(Error::Uncertain))
         ));
         let Lane::Stopped(Some(w)) = &t.m.lane else {
@@ -322,7 +355,7 @@ async fn seven_commits_defer_the_steer_but_eight_allow_a_steered_continuation() 
         } else {
             let Progress::Deferred {
                 message_id,
-                call,
+                call: Some(call),
                 reason: Defer::RecordingCapacity,
             } = next(&mut t.m).await?
             else {

@@ -32,7 +32,8 @@ pub(super) struct Run {
 pub(in crate::core) struct Dispatch {
     run: RunId,
     attempt: Attempt,
-    route: Route,
+    pub(super) route: Route,
+    pub(super) time: u64,
     pub(in crate::core) lease: ToolLease,
 }
 
@@ -95,7 +96,7 @@ impl Run {
             .filter(|r| !r.is_closed())
     }
 
-    fn assign(&mut self, attempt: Attempt) -> Option<Dispatch> {
+    fn assign(&mut self, attempt: Attempt, time: u64) -> Option<Dispatch> {
         let route = self.route()?.clone();
         let call = self.active.pending_tools.pop_front()?;
         let authority = self.active.authorities[&call.name];
@@ -114,6 +115,7 @@ impl Run {
             run: self.active.id,
             attempt,
             route,
+            time,
             lease,
         })
     }
@@ -162,9 +164,7 @@ impl Mailbox {
         mut registry: Registry,
         config: ResolvedConfig,
     ) -> Result<ModelCallId, Reject> {
-        if self.fenced() {
-            return Err(Reject::Fenced);
-        }
+        self.check_work()?;
         if self.pending().any(|p| p.mode == MessageMode::Steer) {
             return Err(Reject::Busy);
         }
@@ -236,9 +236,7 @@ impl Mailbox {
     }
 
     fn current_tools(&mut self, run: RunId) -> Result<&mut Option<Box<Run>>, Reject> {
-        if self.fenced() {
-            return Err(Reject::Fenced);
-        }
+        self.check_work()?;
         let (Lane::Ready(_), Some(turn)) = (&self.lane, &mut self.turn) else {
             return Err(Reject::Stale);
         };
@@ -251,6 +249,7 @@ impl Mailbox {
     // Inspect the working context for one current synthetic inference.
     // This is not a projection, a publication or a Client-visible snapshot.
     pub(in crate::core) fn working_messages(&self, call: ModelCallId) -> Option<&[ModelMessage]> {
+        self.check_work().ok()?;
         let run = self.turn.as_ref()?.tools.as_ref()?;
         (matches!(self.lane, Lane::Ready(_))
             && matches!(run.awaiting, Awaiting::Model(id) if id == call))
@@ -431,7 +430,7 @@ impl Mailbox {
             {
                 Progress::Deferred {
                     message_id,
-                    call,
+                    call: Some(call),
                     reason,
                 }
             }
@@ -521,7 +520,7 @@ impl Mailbox {
                 Ok(Progress::Admitted)
             }
             Change::Intent(attempt) => {
-                let Some(dispatch) = run.assign(attempt) else {
+                let Some(dispatch) = run.assign(attempt, time) else {
                     self.end(Disposition::Failed, time);
                     return Ok(Progress::Closing);
                 };

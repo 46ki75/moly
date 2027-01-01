@@ -46,6 +46,9 @@ impl Mailbox {
         {
             return Err(Reject::Fenced);
         }
+        if self.report.is_some() {
+            return Err(Reject::Busy);
+        }
         self.launch(Step::Resolve, move |mut writer| async move {
             let result = writer.reconcile(credential).await.map(Outcome::Resolved);
             (writer, result)
