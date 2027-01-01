@@ -15,7 +15,15 @@ pub(super) struct Candidate<'a> {
     pub(super) head: Option<EntryId>,
     pub(super) revision: u64,
     pub(super) messages: Vec<ModelMessage>,
+    pub(super) users: Vec<UserSource<'a>>,
     pub(super) assistants: Vec<Source<'a>>,
+}
+
+/// Position in the normalized messages and exact entry in this snapshot.
+/// Neither presence in the tree nor inclusion here proves acceptance.
+pub(super) struct UserSource<'a> {
+    pub(super) position: usize,
+    pub(super) entry: &'a HistoryEntry,
 }
 
 pub(super) struct Source<'a> {
@@ -53,6 +61,7 @@ pub(super) fn project(history: &ConversationHistory) -> Result<Candidate<'_>, Bl
         head: history.selection.head,
         revision: history.selection.revision,
         messages: Vec::new(),
+        users: Vec::new(),
         assistants: Vec::new(),
     };
     for run in evidence
@@ -78,6 +87,10 @@ impl<'a> Candidate<'a> {
         for &entry in entries {
             let message = match &entry.data {
                 EntryData::Start { text } | EntryData::Steer { text } => {
+                    self.users.push(UserSource {
+                        position: self.messages.len(),
+                        entry,
+                    });
                     ModelMessage::User { text: text.clone() }
                 }
                 _ if disposition != Disposition::Completed => continue,

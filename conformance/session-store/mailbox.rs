@@ -136,11 +136,18 @@ async fn cancelling_a_reserved_start_publishes_input_but_never_authorizes_work()
     assert_eq!(mailbox.cancel(turn, 21), Err(Reject::Stale));
     still_waiting(&mut mailbox).await;
     drop(start);
-    let Progress::Accepted { run, work: None } = next(&mut mailbox).await? else {
+    let Progress::Accepted {
+        run,
+        entry_id,
+        work: None,
+    } = next(&mut mailbox).await?
+    else {
         return Err("expected accepted input without work".into());
     };
     cancelled(&mut mailbox, &listener, run).await?;
-    mailbox.take_writer()?.release().await?;
+    let mut writer = mailbox.take_writer()?;
+    assert_eq!(entry_id, writer.view.recording.history.entries[0].id);
+    writer.release().await?;
     Ok(())
 }
 
@@ -157,6 +164,7 @@ async fn freeze(mailbox: &mut Mailbox) -> Test<RunId> {
     let Progress::Accepted {
         run,
         work: Some(work),
+        ..
     } = next(mailbox).await?
     else {
         return Err("expected accepted input with work".into());
@@ -224,6 +232,7 @@ async fn idle_store_loss_revokes_work_and_rejects_a_late_completion() -> Test {
     let Progress::Accepted {
         run,
         work: Some(work),
+        ..
     } = next(&mut mailbox).await?
     else {
         return Err("no model signal".into());
@@ -266,6 +275,7 @@ pub(in crate::core::recording::owned) async fn accept_without_work_on_last_tick(
     timeout(
         LIMIT,
         tokio::spawn(async move {
+            let start = mailbox.turn.as_ref().ok_or("missing start")?.start;
             let accepted = poll_fn(|cx| {
                 // Leave exactly one tick for the join. Drop the wait on
                 // Pending, just as if another mailbox command won select!.
@@ -279,7 +289,7 @@ pub(in crate::core::recording::owned) async fn accept_without_work_on_last_tick(
                 pin!(mailbox.next()).poll(cx)
             })
             .await?;
-            assert!(matches!(accepted, Progress::Accepted { work: None, .. }));
+            assert!(matches!(accepted, Progress::Accepted { entry_id, work: None, .. } if entry_id == start));
             Ok(mailbox)
         }),
     )
@@ -339,6 +349,7 @@ async fn a_lost_worker_cannot_leave_a_live_run_or_authorize_replacement_work() -
     let Progress::Accepted {
         run,
         work: Some(work),
+        ..
     } = next(&mut mailbox).await?
     else {
         return Err("expected work".into());
@@ -383,7 +394,10 @@ async fn lost_replies_fence_the_exact_write_until_explicit_reconciliation() -> T
             RunId::new() // No run has been published.
         } else if scenario == "lose_cancel" {
             assert_eq!(mailbox.cancel(turn, 20)?, Cancellation::Stopping);
-            let Progress::Accepted { run, work: None } = next(&mut mailbox).await? else {
+            let Progress::Accepted {
+                run, work: None, ..
+            } = next(&mut mailbox).await?
+            else {
                 return Err("expected accepted input without work".into());
             };
             run

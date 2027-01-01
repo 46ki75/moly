@@ -30,11 +30,19 @@ implements runtime save/resume or direct-mode persistence.
 is compiled only for conformance until saved-session integration. It validates
 the entire v2 tree, requires a settled session and a between-run boundary or
 root, and derives a candidate from the selected path. Completed runs contribute
-all messages in order. Other closed runs contribute only accepted users,
-including delivered steering. The candidate keeps Provider metadata and
-separate historical assistant attribution; it is neither a ModelRequest nor
-proof of replay compatibility. It can exceed one MPP frame. No current
-authority, Provider binding, credentials or queue state are derived from it.
+all messages in order. Other closed runs contribute only the recorded
+`start` and `steer` messages. The candidate keeps Provider metadata and
+separate historical assistant attribution. Each user message has a position
+and a reference to its exact source entry in this snapshot, outside the
+message itself. Identical text can occur twice in one run or on different
+branches.
+
+This is a structural preview, not a ModelRequest. An input can survive
+[a crash before mailbox acceptance](https://github.com/46ki75/moly/issues/68#issuecomment-8270307744).
+Neither its source entry nor closing the run establishes acceptance or
+permission to send it to a model. The candidate can exceed one MPP frame
+and does not establish replay compatibility, current authority, Provider
+binding, credentials or queue state.
 
 The [title preview](../crates/moly-server/src/core/naming.rs) is also
 conformance-only. It checks the whole v2 tree but does not need an idle
@@ -258,6 +266,13 @@ Detachment or revocation removes permission, not submission history.
 The live run ID becomes addressable only when the mailbox consumes the
 start receipt, even for a queued start. This tests cancellation, not
 authentication, authorization to submit input or a public attach method.
+
+When the mailbox accepts a direct start, delivers a queued start or
+delivers a steer, it reports the corresponding history entry ID even if
+no work can follow. Each steer has its own entry ID. These IDs identify
+records within the bound session, not across Stores or copies. This
+in-memory observation is separate from later reconciliation; it is not a
+durable record of acceptance or proof that a Client was notified.
 
 The mailbox owns one writer, either idle or in one worker. The join handle
 ties a completion to the pending step; no second turn can replace it.

@@ -22,7 +22,7 @@ impl Trial {
         Ok(())
     }
 
-    async fn receive_steer(&mut self, id: MessageId) -> Test {
+    async fn receive_steer(&mut self, id: MessageId) -> Test<EntryId> {
         assert!(matches!(self.m.next().await?, Progress::SavingSteer(head) if head == id));
         assert_eq!(self.m.reserved(), Some(id));
         assert_eq!(
@@ -31,6 +31,7 @@ impl Trial {
         );
         let Progress::Steered {
             message_id,
+            entry_id,
             run,
             call: Some(call),
         } = self.m.next().await?
@@ -46,8 +47,63 @@ impl Trial {
             self.m.discard(id).expect_err("delivered").code,
             "not_pending"
         );
-        Ok(())
+        Ok(entry_id)
     }
+}
+
+#[tokio::test]
+async fn repeated_text_links_each_live_input_to_its_own_reopened_source() -> Test {
+    let mut t = trial().await?;
+    // The same text as the initial input. Send order differs from delivery
+    // order, and both steers share a live run ID.
+    let follow = t.send(input(&t.f, FollowUp, "x", None), config()?)?;
+    let mut ids = vec![t.start];
+    for target in [None, Some(t.run)] {
+        let id = t.send(input(&t.f, Steer, "x", target), config()?)?;
+        let d = t.dispatch(&["echo"]).await?;
+        t.reply(d, json!(1)).await?;
+        t.preview(id).await?;
+        ids.push(t.receive_steer(id).await?);
+    }
+    t.m.model_done(t.run, t.call, answer(), source(), 6)?;
+    assert!(matches!(t.m.next().await?, Progress::Frozen));
+    assert!(matches!(t.m.next().await?, Progress::Closing));
+    t.ended(Disposition::Completed).await?;
+    let Progress::Delivered {
+        run,
+        message_id,
+        entry_id,
+        work: Some(_),
+        ..
+    } = t.m.next().await?
+    else {
+        return Err("expected follow-up".into());
+    };
+    assert_eq!(message_id, follow);
+    ids.push(entry_id);
+    t.m.cancel_run(run, 7)?;
+    assert!(
+        matches!(t.m.next().await?, Progress::Ended { run: id, disposition: Disposition::Cancelled, .. } if id == run)
+    );
+
+    let mut w = t.reopen().await?;
+    let history = &w.view.recording.history;
+    let view = project(history).expect("settled");
+    assert_eq!(view.session_id, t.f.session_id);
+    assert_eq!(view.users.len(), ids.len());
+    for ((source, receipt), (position, index)) in
+        view.users
+            .iter()
+            .zip(ids)
+            .zip([(0, 0), (3, 5), (6, 10), (8, 13)])
+    {
+        assert_eq!(source.position, position);
+        assert!(matches!(&view.messages[position], ModelMessage::User { text } if text == "x"));
+        assert!(std::ptr::eq(source.entry, &history.entries[index]));
+        assert_eq!(source.entry.id, receipt);
+    }
+    w.release().await?;
+    Ok(())
 }
 
 #[tokio::test]

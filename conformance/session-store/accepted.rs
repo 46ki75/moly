@@ -38,6 +38,7 @@ async fn a_peer_can_stop_a_direct_run_only_after_mailbox_acceptance() -> Test {
     let Progress::Accepted {
         run,
         work: Some(work),
+        ..
     } = next(&mut m).await?
     else {
         return Err("expected accepted input with work".into());
@@ -128,6 +129,7 @@ async fn cancellation_checks_current_access_even_with_a_checked_answer_waiting()
     let Progress::Accepted {
         run,
         work: Some(work),
+        ..
     } = next(&mut m).await?
     else {
         return Err("expected accepted input with work".into());

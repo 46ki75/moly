@@ -30,8 +30,9 @@ Keep this directory outside implementation archives.
   bounded admission, attempt correlation, explicit closure and acknowledgment.
   [Projection cases](history/projection.rs) run in the Agent Server test
   binary (`cargo test --locked -p moly-server --bin moly-server core::projection::`).
-  They check candidate messages and session-wide blockers, not Provider
-  replay, disk durability or runtime restoration.
+  They check candidate messages, their exact user sources across branches
+  and session-wide blockers, not acceptance, Provider replay, disk durability
+  or runtime restoration.
   [Title cases](history/naming.rs) in the same binary (`core::naming::`)
   check first acceptance across branches, ambiguous order, existing names,
   manual rename precedence and bounded local suggestions. They use synthetic
@@ -289,6 +290,9 @@ Executor disconnect, stale or invalid replies and successive batches.
 [In-run steering](session-store/steering_linux.rs) checks the working
 continuation, discard and cancellation during preview, capacity, queue
 priority and projected users across completed, failed and cancelled runs.
+It also matches the entry IDs reported at a direct start, two steers and
+a queued start to their sources after reopening a Linux journal, with
+identical text for all four inputs.
 Submission IDs, model completions and route returns are synthetic. No
 Provider, Executor or tool callback runs in these mailbox tests.
 

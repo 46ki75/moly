@@ -30,6 +30,7 @@ async fn start(
     let Progress::Accepted {
         run,
         work: Some(work),
+        ..
     } = m.next().await?
     else {
         return Err("missing direct acceptance".into());
@@ -202,6 +203,7 @@ async fn priority_fifo_preserves_send_time_config_and_reopens_in_delivery_order(
             work: Some(work),
             config_revision,
             config,
+            ..
         } = m.next().await?
         else {
             return Err("missing queued delivery".into());

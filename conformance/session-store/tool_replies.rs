@@ -5,6 +5,7 @@ use crate::core::{Output, Registry, queued_tools::config};
 use moly_protocol::{
     ConfigSnapshot, ExecutorId, MessageId, MessageMode, MessageSend, ModelCallId, ProtocolError,
     ToolResult, ToolRunId,
+    history::EntryId,
     model::{HostToolCall, ModelStep},
 };
 use serde_json::json;
@@ -18,6 +19,7 @@ struct Trial {
     f: Fixture,
     m: Mailbox,
     activation: Activation,
+    start: EntryId,
     sender: Connection,
     run: RunId,
     call: ModelCallId,
@@ -37,6 +39,7 @@ async fn trial() -> Test<Trial> {
     let activation = m.activation();
     m.start(target(&activation, &c, 1), "x".into(), 1)?;
     let Progress::Accepted {
+        entry_id: start,
         run,
         work: Some(work),
     } = m.next().await?
@@ -79,6 +82,7 @@ async fn trial() -> Test<Trial> {
         f,
         m,
         activation,
+        start,
         sender: c,
         run,
         call,
