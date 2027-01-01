@@ -553,15 +553,20 @@ backends validate the full proposed snapshot in the negotiated format
 before publication, including v2 run order on unselected branches.
 
 The Linux scanner constructs an appendable journal only after a complete
-scan. The separate [`--jsonl-discovery` mode](session-store-protocol.md#linux-discovery-channel)
-opens an existing namespace without creating it. It holds the ordinary
-transaction lock per catalog page or inspection, reads private journals and
-briefly probes valid sidecars for advisory availability. A bounded unterminated last
-line after a verified creation yields a distinct possible-loss warning with
-the last verified byte offset, revision and head. Known-ID inspection also
-returns the original verified records. Neither path acquires a claim or
-returns append state. The reader retains the verified entries of one
-inspection for subsequent reads, not a live file or lock.
+scan. Both Linux modes reject EOF before the observed file length.
+Ordinary operations keep the namespace lock through validation and
+publication. The separate [`--jsonl-discovery` mode](session-store-protocol.md#linux-discovery-channel)
+opens an existing namespace without creating it. For one page or inspection,
+it captures journal identities, lengths and advisory availability under the
+lock, then releases it before reading. Cooperative writers can append during
+validation without changing the captured bytes.
+
+In discovery, a bounded unterminated last line after a verified creation
+yields a possible-loss warning with the last verified byte offset, revision
+and head. Known-ID inspection also returns the original verified records.
+Neither discovery path acquires a claim or returns append state. The
+reader retains the verified entries of one inspection for subsequent
+reads, not a live file or lock.
 
 The catalog shares the ordinary lexical scan (100,000 directory entries,
 one page plus one lookahead ID). It examines up to 64 candidates, stopping

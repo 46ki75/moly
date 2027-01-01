@@ -136,6 +136,13 @@ fn transaction_gate_excludes_readers_and_writers_but_does_not_hold_the_claim() -
     }
     drop(gate);
     assert!(store.load(id, false)?.1.tree.revision == Revision(0));
+
+    // Unlike discovery, ordinary operations keep the gate while reading.
+    let dir = File::open(folder.path().join("a")).expect("directory");
+    store.before_read = Box::new(move |_| {
+        assert!(matches!(dir.try_lock(), Err(TryLockError::WouldBlock)));
+        Ok(())
+    });
     store.execute(&append)?;
     Ok(())
 }
@@ -169,6 +176,48 @@ fn discovery_and_creation_share_name_capacity_and_page_work_is_bounded() -> Resu
             panic!("list")
         };
         assert!(sessions.len() == 1 && sessions[0].session_id == id && next_after == expected);
+    }
+    Ok(())
+}
+
+// Simulate a premature EOF after the reader has observed the file size.
+// This is a fault in a disposable fixture, not a supported writer action.
+fn shorten(path: &Path, id: SessionId, length: u64) -> BeforeRead {
+    let journal = path.join("a").join(format!("{id}.jsonl"));
+    Box::new(move |session| {
+        if session == id {
+            let file = disk::OpenOptions::new()
+                .write(true)
+                .open(&journal)
+                .expect("fixture");
+            assert!(file.metadata().expect("length").len() > length);
+            file.set_len(length).expect("inject early EOF");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn premature_eof_cannot_authorize_a_duplicate_append_or_create_receipt() -> Result<(), Code> {
+    for retry_create in [false, true] {
+        let folder = root();
+        let mut store = Files::bind(folder.path(), "a", HistoryVersion::V1)?;
+        let id = SessionId::new();
+        let creation = create(id);
+        store.execute(&creation)?;
+        let claim = acquire(&mut store, id)?;
+        let append = update(id, claim);
+        let journal = folder.path().join("a").join(format!("{id}.jsonl"));
+        let header = disk::read(&journal).expect("creation");
+        store.execute(&append)?;
+        store.before_read = shorten(folder.path(), id, header.len() as u64);
+        let retry = if retry_create { &creation } else { &append };
+        let result = store.execute(retry);
+        assert!(
+            disk::read(journal).expect("after retry") == header,
+            "appended twice"
+        );
+        assert!(matches!(result, Err(Code::Unavailable)));
     }
     Ok(())
 }

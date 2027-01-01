@@ -279,6 +279,7 @@ into independently visible fragments.
 | Observation on open | Action |
 |---|---|
 | Complete valid commits | Rebuild identities, operation results and explicit selection. Synchronize recovered data before any new durable acknowledgment. |
+| Read error or EOF before the observed file length | Fail the request. Never treat a short stream as a shorter history or a recoverable final write. |
 | Incomplete last line after a verified prefix | Report the byte offset immediately after the last verified LF, revision and selected head. Warn that later writes may have been lost. Allow read-only inspection. No automatic truncation, append or activation. |
 | Missing/partial header, malformed complete line, broken chain, graph or revision | Fail closed. Never skip a bad middle record or present an empty conversation. |
 | Unknown version or unsupported data | Report incompatibility. Never rewrite the only copy on load. |
