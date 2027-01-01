@@ -2,11 +2,11 @@
 use super::super::super::live::{entry, id};
 use super::super::{
     Failure, Refusal,
-    peer::{EXECUTION, child, configure, handoff},
+    peer::{EXECUTION, child, configure, handoff, handoff::abandon_after_ready},
 };
 use super::{
     Association,
-    CreateError::{Created, NotSent, Settled, Unconfirmed},
+    CreateError::{Created, NotSent, Pending, Taken, Unconfirmed},
     Creation, Phase,
 };
 use crate::core::Server;
@@ -152,7 +152,8 @@ async fn a_new_configuration_cannot_retarget_admitted_creation() -> Test {
     assert!(std::fs::read(&marker)?.is_empty());
     configure(&server, &format!("{EXECUTION}-changed"))?;
     drop(gate);
-    let mut writer = timeout(LIMIT, creation.finish()).await??;
+    timeout(LIMIT, creation.wait()).await?;
+    let mut writer = creation.take_result()?;
     matches_request(&creation, &marker)?;
     assert!(writer.view.recording.history.header.workspace.as_deref() == Some("tree-A"));
     writer.release().await?;
@@ -186,9 +187,8 @@ async fn creation_requires_a_persistent_binding_before_dispatch() -> Test {
         } else {
             Error::Incompatible
         };
-        assert!(
-            matches!(creation.finish().await, Err(NotSent(Failure::Store(e))) if e == expected)
-        );
+        creation.wait().await;
+        assert!(matches!(creation.take_result(), Err(NotSent(Failure::Store(e))) if e == expected));
         if scenario == "local" {
             assert!(!marker.exists());
         } else {
@@ -206,23 +206,77 @@ async fn dropped_waiters_never_cancel_creation_acquisition_or_empty_read() -> Te
     let mut creation = begin("gated", &marker, listener.local_addr()?.port()).await?;
     let original = serde_json::to_vec(&creation.command)?;
     for i in 0..3 {
-        let gate = timeout(LIMIT, child::cancel(creation.finish(), &listener)).await??;
+        let gate = timeout(LIMIT, child::cancel(creation.wait(), &listener)).await??;
         assert_eq!(matches!(creation.phase, Phase::Creating(_)), i == 0);
+        assert!(matches!(creation.take_result(), Err(Pending)));
         matches_request(&creation, &marker)?;
         assert!(serde_json::to_vec(&creation.command)? == original);
         tokio::select! {
             biased;
-            _ = creation.finish() => panic!("returned writer before receipt"),
+            _ = creation.wait() => panic!("settled before receipt"),
             () = std::future::ready(()) => {}
         }
         drop(gate);
     }
-    let mut writer = timeout(LIMIT, creation.finish()).await??;
+    timeout(LIMIT, creation.wait()).await?;
+    let mut writer = creation.take_result()?;
     assert!(std::sync::Arc::ptr_eq(&creation.binding, &writer.binding));
     assert!(writer.view.entries.is_empty());
     assert_eq!(writer.view.grant.guaranteed_commits, 3);
-    assert!(matches!(creation.finish().await, Err(Settled)));
+    assert!(matches!(creation.take_result(), Err(Taken)));
     writer.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_completed_wait_does_not_take_the_only_writer() -> Test {
+    let dir = tempfile::tempdir()?;
+    let marker = dir.path().join("marker");
+    let mut creation = begin("empty_budget", &marker, 0).await?;
+    abandon_after_ready(creation.wait()).await?;
+    matches_request(&creation, &marker)?;
+    creation.wait().await;
+    let mut writer = creation.take_result()?;
+    assert!(std::sync::Arc::ptr_eq(&creation.binding, &writer.binding));
+    assert_eq!(writer.view.grant.guaranteed_commits, 0);
+    creation.wait().await;
+    assert!(matches!(creation.take_result(), Err(Taken)));
+    writer.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_completed_wait_does_not_erase_the_creation_outcome() -> Test {
+    let dir = tempfile::tempdir()?;
+    for scenario in ["local", "collision", "contended"] {
+        let marker = dir.path().join(scenario);
+        let mut creation = begin(scenario, &marker, 0).await?;
+        let original = serde_json::to_vec(&creation.command)?;
+        abandon_after_ready(creation.wait()).await?;
+        creation.wait().await;
+        let outcome = creation.take_result();
+        assert!(matches!(creation.take_result(), Err(Taken)));
+        match scenario {
+            "local" => assert!(matches!(
+                outcome,
+                Err(NotSent(Failure::Store(Error::InvalidConfig)))
+            )),
+            "collision" => assert!(matches!(
+                outcome,
+                Err(Unconfirmed(Failure::Store(Error::Unconfirmed(
+                    Code::AlreadyExists
+                ))))
+            )),
+            _ => assert!(matches!(
+                outcome,
+                Err(Created(Failure::Store(Error::Rejected(Code::InUse))))
+            )),
+        }
+        assert!(serde_json::to_vec(&creation.command)? == original);
+        if scenario != "local" {
+            matches_request(&creation, &marker)?;
+        }
+    }
     Ok(())
 }
 
@@ -235,9 +289,10 @@ async fn unconfirmed_creation_keeps_the_exact_intent_without_retry() -> Test {
         let mut creation = begin(scenario, &marker, listener.local_addr()?.port()).await?;
         let original = serde_json::to_vec(&creation.command)?;
         if scenario == "lost" {
-            drop(timeout(LIMIT, child::cancel(creation.finish(), &listener)).await??);
+            drop(timeout(LIMIT, child::cancel(creation.wait(), &listener)).await??);
         }
-        let Err(error) = creation.finish().await else {
+        creation.wait().await;
+        let Err(error) = creation.take_result() else {
             return Err("unconfirmed writer".into());
         };
         assert!(!format!("{error:?} {error}").contains("synthetic-store"));
@@ -247,7 +302,7 @@ async fn unconfirmed_creation_keeps_the_exact_intent_without_retry() -> Test {
             Error::Uncertain
         };
         assert!(matches!(error, Unconfirmed(Failure::Store(e)) if e == expected));
-        assert!(matches!(creation.finish().await, Err(Settled)));
+        assert!(matches!(creation.take_result(), Err(Taken)));
         matches_request(&creation, &marker)?;
         assert!(serde_json::to_vec(&creation.command)? == original);
     }
@@ -267,7 +322,8 @@ async fn a_durable_receipt_cannot_resume_an_intervening_tree_or_replace_a_claim(
     ] {
         let marker = dir.path().join(scenario);
         let mut creation = begin(scenario, &marker, 0).await?;
-        let Err(Created(reason)) = creation.finish().await else {
+        creation.wait().await;
+        let Err(Created(reason)) = creation.take_result() else {
             return Err("expected confirmed creation without a fresh writer".into());
         };
         match scenario {
@@ -282,7 +338,7 @@ async fn a_durable_receipt_cannot_resume_an_intervening_tree_or_replace_a_claim(
             )),
             _ => assert!(matches!(reason, Failure::Advanced)),
         }
-        assert!(matches!(creation.finish().await, Err(Settled)));
+        assert!(matches!(creation.take_result(), Err(Taken)));
         matches_request(&creation, &marker)?;
     }
     Ok(())
@@ -292,7 +348,8 @@ async fn a_durable_receipt_cannot_resume_an_intervening_tree_or_replace_a_claim(
 async fn a_fresh_claim_with_no_budget_does_not_authorize_input() -> Test {
     let dir = tempfile::tempdir()?;
     let mut creation = begin("empty_budget", &dir.path().join("marker"), 0).await?;
-    let mut writer = creation.finish().await?;
+    creation.wait().await;
+    let mut writer = creation.take_result()?;
     assert_eq!(writer.view.grant.guaranteed_commits, 0);
     let start = entry(1, &json!({"kind":"start", "text":"synthetic"}));
     assert!(matches!(
@@ -315,17 +372,50 @@ async fn loss_while_the_validated_writer_is_queued_prevents_handoff() -> Test {
     .await?;
     let signal = handoff::Signal::new();
     creation.handoff = Waker::from(signal.clone());
-    let gate = timeout(LIMIT, child::cancel(creation.finish(), &listener)).await??;
+    let gate = timeout(LIMIT, child::cancel(creation.wait(), &listener)).await??;
     let Phase::Acquiring(job) = &mut creation.phase else {
         return Err("missing load".into());
     };
     let _closed = timeout(LIMIT, handoff::close_queued(job, &listener, gate, signal)).await??;
+    creation.wait().await;
     assert!(matches!(
-        creation.finish().await,
+        creation.phase,
+        Phase::Complete(Some(Err(Created(Failure::Fenced))))
+    ));
+    assert!(matches!(
+        creation.take_result(),
         Err(Created(Failure::Fenced))
     ));
-    assert!(matches!(creation.finish().await, Err(Settled)));
+    assert!(matches!(creation.take_result(), Err(Taken)));
     Ok(())
+}
+
+#[tokio::test]
+async fn extraction_rechecks_loss_after_the_creation_wait_completes() -> Test {
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let marker = dir.path().join("marker");
+    let mut creation = begin("handoff", &marker, listener.local_addr()?.port()).await?;
+    let gate = timeout(LIMIT, child::cancel(creation.wait(), &listener)).await??;
+    // The worker has already captured the no-op waker. Observe the
+    // reader armed by consumption of its result, not by the worker.
+    let signal = handoff::Signal::new();
+    creation.handoff = Waker::from(signal.clone());
+    drop(gate);
+    abandon_after_ready(creation.wait()).await?;
+    assert!(matches!(&creation.phase, Phase::Complete(Some(Ok(w))) if !w.is_fenced()));
+
+    // Hold the process alive after closing stdout. Do not wait again:
+    // taking the result must independently check the retained claim.
+    drop(timeout(LIMIT, child::ready(&listener)).await??);
+    let _closed = timeout(LIMIT, child::ready(&listener)).await??;
+    timeout(LIMIT, signal.0.notified()).await?;
+    assert!(matches!(
+        creation.take_result(),
+        Err(Created(Failure::Fenced))
+    ));
+    assert!(matches!(creation.take_result(), Err(Taken)));
+    matches_request(&creation, &marker)
 }
 
 #[tokio::test]
@@ -339,20 +429,23 @@ async fn worker_loss_preserves_the_last_known_creation_boundary() -> Test {
     }
     let dir = tempfile::tempdir()?;
     let mut creation = begin("local", &dir.path().join("marker"), 0).await?;
-    assert!(matches!(creation.finish().await, Err(NotSent(_))));
+    creation.wait().await;
+    assert!(matches!(creation.take_result(), Err(NotSent(_))));
     let original = serde_json::to_vec(&creation.command)?;
     creation.phase = Phase::Creating(lost());
+    abandon_after_ready(creation.wait()).await?;
     assert!(matches!(
-        creation.finish().await,
+        creation.take_result(),
         Err(Unconfirmed(Failure::WorkerLost))
     ));
-    assert!(matches!(creation.finish().await, Err(Settled)));
+    assert!(matches!(creation.take_result(), Err(Taken)));
     creation.phase = Phase::Acquiring(lost());
+    abandon_after_ready(creation.wait()).await?;
     assert!(matches!(
-        creation.finish().await,
+        creation.take_result(),
         Err(Created(Failure::WorkerLost))
     ));
-    assert!(matches!(creation.finish().await, Err(Settled)));
+    assert!(matches!(creation.take_result(), Err(Taken)));
     assert!(serde_json::to_vec(&creation.command)? == original);
     Ok(())
 }
@@ -367,7 +460,8 @@ async fn the_host_can_monitor_the_fresh_writer_after_handoff() -> Test {
         listener.local_addr()?.port(),
     )
     .await?;
-    let mut writer = creation.finish().await?;
+    creation.wait().await;
+    let mut writer = creation.take_result()?;
     drop(timeout(LIMIT, child::ready(&listener)).await??);
     assert!(matches!(
         timeout(LIMIT, writer.wait_for_loss()).await?,

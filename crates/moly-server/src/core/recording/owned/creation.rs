@@ -25,14 +25,22 @@ pub(in crate::core) enum CreateError {
     Unconfirmed(Failure),
     #[error("session created but fresh writer unavailable: {0}")]
     Created(Failure),
-    #[error("creation already settled")]
-    Settled,
+    #[error("creation still pending")]
+    Pending,
+    #[error("creation result already taken")]
+    Taken,
 }
 
 enum Phase {
     Creating(JoinHandle<Result<StoreClient, Failure>>),
     Acquiring(JoinHandle<Result<Box<Writer>, Failure>>),
-    Settled,
+    Complete(Option<Result<Box<Writer>, CreateError>>),
+}
+
+impl Phase {
+    fn failed(error: CreateError) -> Self {
+        Self::Complete(Some(Err(error)))
+    }
 }
 
 /// One Server configuration observed before saving. The host supplies a
@@ -145,56 +153,71 @@ impl Creation {
         })
     }
 
-    /// Dropping the wait never drops the exchange. A confirmed creation is
-    /// permanent even if acquisition, paging or the second worker fails.
-    pub(in crate::core) async fn finish(&mut self) -> Result<Box<Writer>, CreateError> {
-        use CreateError::{Created, NotSent, Settled, Unconfirmed};
+    /// A parent future may buffer even a completed wait and then be dropped.
+    /// Keep both the exchange and its result here until explicit handoff.
+    pub(in crate::core) async fn wait(&mut self) {
+        use CreateError::{Created, NotSent, Unconfirmed};
         if let Phase::Creating(job) = &mut self.phase {
-            let result = job.await;
-            self.phase = Phase::Settled;
-            let mut client = match result {
-                Ok(Ok(client)) => client,
+            self.phase = match job.await {
+                Ok(Ok(client)) => self.acquire(client),
                 Ok(Err(e @ Failure::Store(Error::Unconfirmed(_) | Error::Uncertain))) => {
-                    return Err(Unconfirmed(e));
+                    Phase::failed(Unconfirmed(e))
                 }
-                Ok(Err(e)) => return Err(NotSent(e)),
-                Err(_) => return Err(Unconfirmed(Failure::WorkerLost)),
+                Ok(Err(e)) => Phase::failed(NotSent(e)),
+                Err(_) => Phase::failed(Unconfirmed(Failure::WorkerLost)),
             };
-            let Command::Create {
-                session_id, header, ..
-            } = self.command.clone()
-            else {
-                return Err(Created(Failure::Inconsistent));
-            };
-            let binding = self.binding.clone();
-            let waker = self.handoff.clone();
-            self.phase = Phase::Acquiring(worker(move || async move {
-                let grant = client.acquire_with_capacity(session_id).await?;
-                if grant.header != header {
-                    return Err(Failure::Inconsistent);
-                }
-                // Another owner can commit and release between calls. Even
-                // a head-only change to the empty root advances revision.
-                let pin = &grant.summary;
-                if pin.revision != Revision(0) || pin.head.is_some() || pin.count != 0 {
-                    return Err(Failure::Advanced);
-                }
-                let mut writer = Box::new(Writer::load(binding, client, grant).await?);
-                probe(&mut writer, &waker);
-                Ok(writer)
-            }));
         }
-        let Phase::Acquiring(job) = &mut self.phase else {
-            return Err(Settled);
+        if let Phase::Acquiring(job) = &mut self.phase {
+            let result = job
+                .await
+                .unwrap_or(Err(Failure::WorkerLost))
+                .map_err(Created)
+                .and_then(|writer| Self::checked(writer, &self.handoff));
+            self.phase = Phase::Complete(Some(result));
+        }
+    }
+
+    // A confirmed creation remains confirmed even if acquisition fails.
+    fn acquire(&self, mut client: StoreClient) -> Phase {
+        let Command::Create {
+            session_id, header, ..
+        } = self.command.clone()
+        else {
+            return Phase::failed(CreateError::Created(Failure::Inconsistent));
         };
-        let result = job.await;
-        self.phase = Phase::Settled;
-        let mut writer = result
-            .map_err(|_| Created(Failure::WorkerLost))?
-            .map_err(Created)?;
-        probe(&mut writer, Waker::noop());
+        let binding = self.binding.clone();
+        let waker = self.handoff.clone();
+        Phase::Acquiring(worker(move || async move {
+            let grant = client.acquire_with_capacity(session_id).await?;
+            if grant.header != header {
+                return Err(Failure::Inconsistent);
+            }
+            // Another owner can commit and release between calls. Even
+            // a head-only change to the empty root advances revision.
+            let pin = &grant.summary;
+            if pin.revision != Revision(0) || pin.head.is_some() || pin.count != 0 {
+                return Err(Failure::Advanced);
+            }
+            let mut writer = Box::new(Writer::load(binding, client, grant).await?);
+            probe(&mut writer, &waker);
+            Ok(writer)
+        }))
+    }
+
+    /// Transfer the outcome once, directly into host ownership. Never
+    /// infer current Store ownership from an earlier completed wait.
+    pub(in crate::core) fn take_result(&mut self) -> Result<Box<Writer>, CreateError> {
+        let Phase::Complete(result) = &mut self.phase else {
+            return Err(CreateError::Pending);
+        };
+        let writer = result.take().ok_or(CreateError::Taken)??;
+        Self::checked(writer, Waker::noop())
+    }
+
+    fn checked(mut writer: Box<Writer>, waker: &Waker) -> Result<Box<Writer>, CreateError> {
+        probe(&mut writer, waker);
         if writer.is_fenced() {
-            return Err(Created(Failure::Fenced));
+            return Err(CreateError::Created(Failure::Fenced));
         }
         Ok(writer)
     }
