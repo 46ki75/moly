@@ -125,9 +125,22 @@ per line before LF, 192 MiB per file and 100,000 directory entries
 including dot entries, sidecars and staging residue. Listing retains at
 most one page plus a lookahead and finishes a page after inspecting
 at least 32 MiB of journals, even if the requested count is higher.
-Each data read revalidates the selected journal; large histories can be
-slow or exceed a host deadline, particularly in debug builds. These are
-encoded limits, not peak-memory or latency guarantees.
+These are encoded limits, not peak-memory or latency guarantees.
+
+Each ordinary `store.read` revalidates the selected journal. After a
+successful nonfinal page, the process can reuse the previous validation
+for the same session, revision and length **only** by rereading and
+matching every byte against SHA-256 digests of line-aligned blocks
+(at least 32 KiB except the last). It decodes entries for the requested
+page from those reads. A mismatch discards the partial result and restarts
+normal validation from byte zero under the same lock. This saves repeated
+decoding, not I/O; large histories can still exceed a host deadline.
+
+Only one such index is kept, in memory, without headers or entries.
+It can remain while idle or if the protocol rejects a request before
+dispatch. The next backend operation consumes it, retaining an index
+only for another successful nonfinal read. It never supplies a claim,
+commit budget, retry decision or frozen discovery view.
 
 On MSSP v2, JSONL guarantees 100,000 minus the number of distinct commits
 in the verified journal, excluding creation. It counts even selection-only

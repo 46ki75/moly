@@ -8,6 +8,7 @@ use tempfile::TempDir;
 
 mod discovery;
 mod inspection;
+mod pages;
 
 fn root() -> TempDir {
     tempfile::Builder::new()

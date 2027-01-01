@@ -20,7 +20,7 @@ use rustix::{
 use std::{
     collections::{BTreeSet, HashMap},
     fs::{File, Metadata, TryLockError},
-    io::{self, BufReader, Read, Write},
+    io::{self, BufReader, Read, Seek, Write},
     os::unix::fs::MetadataExt,
     path::Path,
 };
@@ -267,6 +267,7 @@ pub(super) struct Files {
     dir: File,
     namespace: String,
     owners: HashMap<Uuid, Owner>,
+    pages: Option<journal::Index>,
     sync: fn(&File) -> io::Result<()>,
     #[cfg(test)]
     before_read: BeforeRead,
@@ -287,6 +288,7 @@ impl Files {
             dir,
             namespace: namespace.into(),
             owners: HashMap::new(),
+            pages: None,
             sync: File::sync_all,
             #[cfg(test)]
             before_read: Box::new(|_| Ok(())),
@@ -344,11 +346,38 @@ impl Files {
         Ok(receipt(id, op, Revision(0), Durability::ProcessCrash))
     }
 
-    fn load_file(&self, file: &File, id: SessionId) -> Result<Journal, Code> {
+    fn length(&self, file: &File, _id: SessionId) -> Result<u64, Code> {
         let bytes = metadata(file, false)?.len();
         #[cfg(test)]
-        (self.before_read)(id)?;
+        (self.before_read)(_id)?;
+        Ok(bytes)
+    }
+
+    fn load_file(&self, file: &File, id: SessionId) -> Result<Journal, Code> {
+        let bytes = self.length(file, id)?;
         journal::load(prefix(file, bytes), &self.namespace, id, self.history)
+    }
+
+    fn read(
+        &self,
+        previous: Option<journal::Index>,
+        id: SessionId,
+        revision: Revision,
+        offset: u32,
+        limit: u32,
+    ) -> Result<(Reply, journal::Index), Code> {
+        let mut file = open(&self.dir, &format!("{id}.jsonl"), false)?.ok_or(Code::NotFound)?;
+        let bytes = self.length(&file, id)?;
+        if let Some(index) = previous.filter(|i| i.matches(id, revision, bytes)) {
+            if let Some(reply) = index.read(prefix(&file, bytes), offset, limit)? {
+                return Ok((reply, index));
+            }
+            // Revalidate the same captured range under the same transaction.
+            file.rewind().map_err(|_| Code::Unavailable)?;
+        }
+        let (tree, index) =
+            journal::Index::build(prefix(&file, bytes), &self.namespace, id, self.history)?;
+        Ok((tree.read(revision, offset, limit)?, index))
     }
 
     fn load(&self, id: SessionId, write: bool) -> Result<(File, Journal), Code> {
@@ -440,6 +469,7 @@ impl Files {
     }
 
     pub fn execute(&mut self, command: &Command) -> Result<Response, Code> {
+        let previous = self.pages.take();
         let _gate = transaction(&self.dir)?;
         match command {
             Command::Create {
@@ -472,8 +502,18 @@ impl Files {
                 offset,
                 limit,
             } => {
-                let (_, saved) = self.load(*session_id, false)?;
-                saved.tree.read(*revision, *offset, *limit)
+                let (reply, index) =
+                    self.read(previous, *session_id, *revision, *offset, *limit)?;
+                if matches!(
+                    reply,
+                    Reply::Page {
+                        next_offset: Some(_),
+                        ..
+                    }
+                ) {
+                    self.pages = Some(index);
+                }
+                Ok(reply)
             }
             Command::Commit {
                 session_id,

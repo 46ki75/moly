@@ -76,29 +76,61 @@ pub(super) fn selection(head: Option<EntryId>, revision: Revision) -> Result<Str
     .map_err(|_| Code::InvalidParams)
 }
 
-// Both revision-pinned reads and frozen discovery views return original records.
+// Apply the same limits to frozen views, complete trees and streamed commits.
+pub(super) struct EntryPage {
+    offset: u32,
+    limit: usize,
+    room: usize,
+    entries: Vec<String>,
+}
+
+impl EntryPage {
+    pub fn new(offset: u32, limit: u32) -> Self {
+        Self {
+            offset,
+            limit: limit as usize,
+            room: MAX_RECORD_BYTES,
+            entries: vec![],
+        }
+    }
+
+    pub fn full(&self) -> bool {
+        self.room == 0 || self.entries.len() == self.limit
+    }
+
+    pub fn extend(&mut self, start: u32, records: &[String]) {
+        let skip = self.offset.saturating_sub(start) as usize;
+        for text in records.iter().skip(skip) {
+            if self.full() {
+                break;
+            }
+            if text.len() > self.room {
+                // Never skip a record to fit a smaller one from a later commit.
+                self.room = 0;
+                break;
+            }
+            self.room -= text.len();
+            self.entries.push(text.clone());
+        }
+    }
+
+    pub fn finish(self, count: u32) -> Result<(Vec<String>, Option<u32>), Code> {
+        if self.offset > count {
+            return Err(Code::InvalidParams);
+        }
+        let end = self.offset + self.entries.len() as u32;
+        Ok((self.entries, (end < count).then_some(end)))
+    }
+}
+
 pub(super) fn entry_page(
     records: &[String],
     offset: u32,
     limit: u32,
 ) -> Result<(Vec<String>, Option<u32>), Code> {
-    let mut entries = vec![];
-    let mut room = MAX_RECORD_BYTES;
-    for text in records
-        .get(offset as usize..)
-        .ok_or(Code::InvalidParams)?
-        .iter()
-        .take(limit as usize)
-    {
-        if text.len() > room {
-            break;
-        }
-        room -= text.len();
-        entries.push(text.clone());
-    }
-    let count = records.len() as u32;
-    let end = offset + entries.len() as u32;
-    Ok((entries, (end < count).then_some(end)))
+    let mut page = EntryPage::new(offset, limit);
+    page.extend(0, records);
+    page.finish(records.len() as u32)
 }
 
 impl Tree {

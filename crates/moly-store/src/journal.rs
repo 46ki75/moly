@@ -13,6 +13,8 @@ use std::{
     io::{BufRead, Read},
 };
 
+mod pages;
+pub(super) use pages::Index;
 #[cfg(test)]
 mod tests;
 
@@ -111,8 +113,19 @@ impl Journal {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static PARSED_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn parse(bytes: &[u8]) -> Result<Line, Code> {
+    #[cfg(test)]
+    PARSED_LINES.set(PARSED_LINES.get() + 1);
+    serde_json::from_slice(bytes).map_err(|_| Code::Corrupt)
+}
+
 fn decode(bytes: &[u8], previous: [u8; 32]) -> Result<(Record, [u8; 32]), Code> {
-    let line: Line = serde_json::from_slice(bytes).map_err(|_| Code::Corrupt)?;
+    let line = parse(bytes)?;
     let payload = serde_json::to_vec(&line.record).map_err(|_| Code::Corrupt)?;
     let check = Sha256::new()
         .chain_update(previous)
@@ -207,11 +220,29 @@ pub(super) fn inspect(
 
 // Only an unterminated final line can follow an otherwise valid prefix.
 fn scan(
+    reader: impl BufRead,
+    namespace: &str,
+    session: SessionId,
+    history: HistoryVersion,
+    snapshot_limit: usize,
+) -> Result<Verified, Code> {
+    scan_with(
+        reader,
+        namespace,
+        session,
+        history,
+        snapshot_limit,
+        |_, _| {},
+    )
+}
+
+fn scan_with(
     mut reader: impl BufRead,
     namespace: &str,
     session: SessionId,
     history: HistoryVersion,
     snapshot_limit: usize,
+    mut observe: impl FnMut(&[u8], usize),
 ) -> Result<Verified, Code> {
     let mut tree = None;
     let mut boundaries = vec![];
@@ -228,17 +259,17 @@ fn scan(
         if size == 0 {
             break true;
         }
-        if line.pop() != Some(b'\n') {
+        let Some(payload) = line.strip_suffix(b"\n") else {
             if size > MAX_LINE {
                 return Err(Code::Corrupt);
             }
             break false;
-        }
+        };
         bytes += size;
         if bytes > MAX_JOURNAL || boundaries.len() > MAX_COMMITS {
             return Err(Code::LimitExceeded);
         }
-        let (record, digest) = decode(&line, last)?;
+        let (record, digest) = decode(payload, last)?;
         last = digest;
         match record {
             Record::Create {
@@ -274,6 +305,7 @@ fn scan(
             _ => return Err(Code::Corrupt),
         }
         let current = tree.as_ref().ok_or(Code::Corrupt)?;
+        observe(&line, current.entries.len());
         boundaries.push(Boundary {
             count: current.entries.len(),
             revision: current.revision,

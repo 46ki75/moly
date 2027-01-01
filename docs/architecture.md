@@ -568,7 +568,13 @@ before publication, including v2 run order on unselected branches.
 The Linux scanner constructs an appendable journal only after a complete
 scan. Both Linux modes reject EOF before the observed file length.
 Ordinary operations keep the namespace lock through validation and
-publication. The separate [`--jsonl-discovery` mode](session-store-protocol.md#linux-discovery-channel)
+publication. For ordinary reads, one nonfinal page can leave a private
+[validation index](session-store-protocol.md#linux-jsonl-implementation)
+of up to 6,144 block digests, lengths and entry counts plus session,
+revision, selected head and file length. It retains no records, journal
+descriptor or append state. Every page still rereads the journal.
+
+The separate [`--jsonl-discovery` mode](session-store-protocol.md#linux-discovery-channel)
 opens an existing namespace without creating it. For one page or inspection,
 it captures journal identities, lengths and advisory availability under the
 lock, then releases it before reading. Cooperative writers can append during
