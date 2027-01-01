@@ -322,6 +322,13 @@ def v2_recovery(root):
         assert result["summary"] == dict(**view, availability="in_use")
         page = peer.call("read", dict(**V2_SESSION, revision=revision, offset=0, limit=8))
         assert page == dict(**view, offset=0, entries=entries, next_offset=None)
+        # Read across the dispatch, selection-only change and recovery commits.
+        for offset in range(0, len(entries), 3):
+            request = dict(**V2_SESSION, revision=revision, offset=offset, limit=3)
+            end = offset + 3
+            assert peer.call("read", request) == dict(
+                **view, offset=offset, entries=entries[offset:end],
+                next_offset=end if end < len(entries) else None)
         return result["claim"]
 
     intent = change(0, 4, dispatch, pending)
