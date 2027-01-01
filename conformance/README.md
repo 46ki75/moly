@@ -67,6 +67,7 @@ Keep this directory outside implementation archives.
 `mise run --silent test` builds the workspace executables before running test adapters.
 For standalone tests, first build the workspace binaries beside the test profile,
 or set `MOLY_TEST_SERVER_BIN` and `MOLY_TEST_PROVIDER_BIN` to explicit executables.
+Linux recording and SDK discovery tests also support `MOLY_TEST_STORE_BIN`.
 Only test harnesses read these overrides. Python 3 is required for cross-language
 Provider tests (`python3` on Unix, `python` on Windows). Missing executables or
 interpreters are failures, not skips; no external Python packages are required.
@@ -188,6 +189,18 @@ The [public API suite](sdk/public_api.rs) checks default Server refusal.
 Store and observe launches before Store negotiation. They check invalid
 startup input, mismatched bindings, page and inspection lifetimes and
 remote errors without a Provider.
+
+On Linux, [public SDK tests](sdk/jsonl.rs) use a private socket, the
+standalone Server and the bundled JSONL discovery process. An independent
+[Python writer fixture](session-store/sdk_writer.py) holds a claim during
+workspace pagination, then commits the rest of a v1 or v2 tree, releases
+the claim and adds an incomplete tail. The tests check scope gaps, typed
+refusals, the new selection and exact warning boundary, and snapshot bytes
+across Store pages and Agent chunks. The fixture compares files and metadata
+before and after each read phase, excluding access times. Only the fixture
+writes; the SDK and Server do not save or resume a conversation.
+After building the binaries, run
+`cargo test --locked -p moly-client --test public_api discovery::jsonl`.
 
 Run `cargo test --locked -p moly-store-client` for the internal process host.
 These tests use the same volatile peer and an independent [fault script](session-store/fault.py).
