@@ -235,8 +235,12 @@ impl std::fmt::Debug for Unavailable {
 impl Mailbox {
     // Only for a newly reconciled, idle writer. Never use stored messages
     // as submissions or continue an open run from history.
-    pub(in crate::core) fn new(writer: Writer) -> Result<Self, Unavailable> {
-        if let Err(reason) = writer.settled_selection() {
+    pub(in crate::core) fn new(mut writer: Writer) -> Result<Self, Unavailable> {
+        let refusal = writer.settled_selection().err();
+        // The claim can be lost after extraction or during inspection.
+        // Fence even a writer returned for a separate history refusal.
+        probe(&mut writer, Waker::noop());
+        if let Some(reason) = refusal.or(writer.is_fenced().then_some(Failure::Fenced)) {
             return Err(Unavailable {
                 reason,
                 writer: Box::new(writer),

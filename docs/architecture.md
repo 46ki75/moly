@@ -257,8 +257,14 @@ Store honesty, detect silent remote lease loss or validate user consent.
 A [private mailbox](../crates/moly-server/src/core/recording/owned/mailbox.rs)
 exercises the [saved cancellation rules](session-store.md#cancellation-races)
 for successive starts with synthetic model responses.
-It requires an owned, settled tree at a boundary. Its activation is an
-in-process identity, not a public address. It retains up to 1,024 nonzero
+It requires an owned, settled tree at a boundary. After inspecting the
+tree and before issuing an activation, check for channel loss again:
+even a freshly extracted writer can lose its claim. On observed loss,
+return the original writer fenced for explicit reconciliation. Preserve
+any history refusal as the reason for denying activation.
+
+The activation is an in-process identity, not a public address.
+The mailbox retains up to 1,024 nonzero
 submission IDs per live connection and activation, including early
 cancellations and rejected starts. A new scope is needed at exhaustion.
 Retire the scope on disconnect without cancelling the turn. The submission,

@@ -62,8 +62,27 @@ pub(in crate::core::recording::owned) async fn close_queued<T>(
     done.0.notified().await;
     assert!(job.is_finished());
 
-    // Close stdout with the confirmed receipt still queued. Keep the child
-    // alive so process exit cannot mask a missing pipe-loss check.
+    close_armed(listener, loss).await
+}
+
+/// Arm the reader after a successful handoff, then make loss observable
+/// without polling the writer again. Caller bounds the wait.
+pub(in crate::core::recording::owned) async fn lose_idle(
+    writer: &mut super::Writer,
+    listener: &TcpListener,
+) -> Test<BufReader<TcpStream>> {
+    let loss = Signal::new();
+    super::super::probe(writer, &Waker::from(loss.clone()));
+    assert!(!writer.is_fenced());
+    close_armed(listener, loss).await
+}
+
+/// Close stdout after the reader is armed. Keep the child alive so
+/// process exit cannot mask a missing pipe-loss check. Caller bounds the wait.
+pub(in crate::core::recording::owned) async fn close_armed(
+    listener: &TcpListener,
+    loss: Arc<Signal>,
+) -> Test<BufReader<TcpStream>> {
     drop(ready(listener).await?);
     let after_close = ready(listener).await?;
     loss.0.notified().await;
