@@ -91,6 +91,11 @@ acceptance facts with synthetic titles and workspace groups. They check
 masking, explicit reveal, separate empty and uncertain sections, quoting
 and failed output. There is no runtime `--continue` or picker.
 
+The [deletion prompt tests](session-store/cli_deletion.rs) check target
+identification, the fork warning and single-use answers across redraws,
+withdrawal and failed output. They use synthetic decisions, not REPL input,
+and never delete data.
+
 The [workspace tests](session-store/cli_location.rs) check a single
 proposed execution location with injected answers and memory sinks.
 They do not resume a session. Separately, the [v3 queue tests](state-transitions/messages.rs)

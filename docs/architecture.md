@@ -1058,6 +1058,29 @@ Group rows by accepted, uncertain or absent user input, independently
 of titles and blockers. The fixture models neither title generation
 nor listing acquisition, pagination, interactive input or authorization.
 
+### Deletion confirmation (conformance only)
+
+The [CLI fixture](../crates/moly/src/saving/deletion.rs) identifies
+[one proposed target](session-store.md#titles-and-retention) by full session
+ID, revision and a quoted, escaped destination label. The host must supply
+a nonsecret label that distinguishes the Store and namespace. The prompt
+warns that copies of shared history may remain in forks. It needs no title,
+workspace association, fork list or conversation text.
+
+Each display attempt withdraws the previous prompt, even if the new one
+fails. Only a successful flush yields a single-use handle for that UI
+interaction. A late answer cannot confirm or cancel a newer prompt, even
+for the same target. An affirmative answer returns the original observation,
+not permission to delete. The UI must withdraw invalidated proposals and
+supply prompt-specific decisions, not the next REPL line: input can be
+buffered before display.
+
+This tests local correlation only. A discovery view cannot substitute for
+a current deletion proposal. For example, the same ID and revision can occur
+in different bindings, and an incomplete tail can grow without changing the
+verified prefix. There is no terminal integration, Server authorization,
+atomic target check, deletion protocol or storage mutation here.
+
 ### Continuation workspace policy (conformance only)
 
 The [CLI fixture](../crates/moly/src/saving/location.rs) checks

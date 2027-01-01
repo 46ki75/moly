@@ -3,6 +3,7 @@ use crate::Mode;
 use moly_client::protocol::store::discovery::MAX_WORKSPACE_BYTES;
 use std::{ffi::OsString, path::PathBuf};
 
+mod deletion;
 mod latest;
 mod location;
 mod notice;
