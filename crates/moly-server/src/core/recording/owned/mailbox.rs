@@ -740,7 +740,9 @@ impl Mailbox {
     fn stop(&mut self, error: Failure) -> Failure {
         self.activation.0.cancel();
         self.turn = None;
-        if self.reserved().is_none() {
+        if self.reserved().is_some() {
+            self.queue.hold_unreserved();
+        } else {
             self.queue.hold_all();
         }
         if let Lane::Ready(writer) = std::mem::replace(&mut self.lane, Lane::Stopped(None)) {

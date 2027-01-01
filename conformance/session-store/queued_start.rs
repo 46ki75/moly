@@ -311,6 +311,60 @@ fn an_unresolved_item_stays_charged_and_cannot_be_replaced_by_a_steer() -> Test 
     Ok(())
 }
 
+#[test]
+fn stopping_preserves_queue_order_and_charges_even_with_an_expired_target() -> Test {
+    use crate::core::messages::saved::Deliveries;
+    let session_id = SessionId::new();
+    let run = RunId::new();
+    for (n, bytes) in [(16, 1), (4, 32_768)] {
+        let mut q = Deliveries::default();
+        let input = MessageSend {
+            session_id,
+            mode: MessageMode::Steer,
+            message: "x".repeat(bytes),
+            expected_run_id: Some(run),
+        };
+        let expired = q.enqueue(run, input.clone(), config()?)?;
+        let follow = MessageSend {
+            mode: MessageMode::FollowUp,
+            expected_run_id: None,
+            ..input
+        };
+        let mut ids = Vec::new();
+        for _ in 1..n {
+            ids.push(q.enqueue(run, follow.clone(), config()?)?);
+        }
+        let (next, _) = q.next_start().ok_or("reservation")?;
+        ids.push(expired);
+        for _ in 0..2 {
+            q.hold_unreserved();
+            assert_eq!(q.reserved(), Some((ids[0], next)));
+            assert!(q.pending().map(|p| p.message_id).eq(ids.iter().copied()));
+            assert!(q.pending().all(|p| p.held == (p.message_id != ids[0])
+                && p.expected_run_id == (p.message_id == expired).then_some(run)
+                && p.message == follow.message));
+            assert_eq!(
+                q.enqueue(
+                    next,
+                    MessageSend {
+                        message: "x".into(),
+                        ..follow.clone()
+                    },
+                    config()?
+                )
+                .expect_err("full")
+                .code,
+                "queue_full"
+            );
+        }
+        q.discard(ids.remove(1))?;
+        q.hold_after_nonpublication();
+        assert!(q.reserved().is_none() && q.pending().all(|p| p.held));
+        assert!(q.pending().map(|p| p.message_id).eq(ids));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_lost_start_worker_is_not_a_confirmed_nonpublication() -> Test {
     let (mut m, listener) = gated("queue").await?;
@@ -335,6 +389,11 @@ async fn a_lost_start_worker_is_not_a_confirmed_nonpublication() -> Test {
         timeout(LIMIT, m.next()).await?.take(),
         Err(Failure::WorkerLost)
     ));
+    assert!(
+        m.pending()
+            .map(|p| (p.message_id, p.held))
+            .eq([(id, false), (other, true)])
+    );
     m.discard(other)?;
     unresolved(&mut m, id);
     assert_eq!(m.reconcile(None), Err(Reject::Fenced));
@@ -568,6 +627,36 @@ async fn a_base_pin_proves_nonpublication_even_if_the_pending_read_fails() -> Te
 }
 
 #[tokio::test]
+async fn a_successor_head_change_leaves_only_the_uncertain_start_reserved() -> Test {
+    let dir = tempfile::tempdir()?;
+    let marker = dir.path().join("advanced");
+    let mut m = open("advanced_queued", marker.to_str().ok_or("marker")?.into()).await?;
+    let (id, other) = first(&mut m).await?;
+    assert!(matches!(next(&mut m).await?, Progress::Ended { .. }));
+    assert!(matches!(
+        timeout(LIMIT, m.next()).await?.take(),
+        Err(Failure::Store(Error::Uncertain))
+    ));
+    unresolved(&mut m, id);
+    m.reconcile(None)?;
+    assert!(matches!(
+        timeout(LIMIT, m.next()).await?.take(),
+        Err(Failure::Inconsistent)
+    ));
+    assert_eq!(m.reconcile(None), Err(Reject::Fenced));
+    assert!(
+        m.pending()
+            .map(|p| (p.message_id, p.held))
+            .eq([(id, false), (other, true)])
+    );
+    m.discard(other)?;
+    unresolved(&mut m, id);
+    assert_eq!(m.pending().count(), 1);
+    stopped(&mut m).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_lost_queued_receipt_requires_the_stopped_writers_exact_outcome() -> Test {
     let dir = tempfile::tempdir()?;
     for scenario in ["lose_queued", "miss_queued"] {
@@ -576,7 +665,17 @@ async fn a_lost_queued_receipt_requires_the_stopped_writers_exact_outcome() -> T
         let (id, other) = first(&mut m).await?;
         assert!(matches!(next(&mut m).await?, Progress::Ended { .. }));
         let run = m.turn.as_ref().ok_or("missing queued start")?.run;
+        let pending = |m: &Mailbox, held| {
+            assert_eq!(
+                m.pending()
+                    .map(|p| (p.message_id, p.held))
+                    .collect::<Vec<_>>(),
+                [(id, false), (other, held)]
+            );
+        };
+        pending(&m, false);
         abandon_after_ready(m.next()).await?;
+        pending(&m, true);
         assert_eq!(m.reconcile(None), Err(Reject::Busy));
         assert!(matches!(
             buffered(&mut m).await,
@@ -585,6 +684,7 @@ async fn a_lost_queued_receipt_requires_the_stopped_writers_exact_outcome() -> T
         unresolved(&mut m, id);
         stopped(&mut m).await;
         m.reconcile(None)?;
+        pending(&m, true);
         unresolved(&mut m, id);
         let published = scenario == "lose_queued";
         assert_eq!(m.cancel_run(run, 60), Err(Reject::Fenced));
@@ -596,6 +696,7 @@ async fn a_lost_queued_receipt_requires_the_stopped_writers_exact_outcome() -> T
                 timeout(LIMIT, m.next()).await?.take(),
                 Err(Failure::Store(Error::Uncertain))
             ));
+            pending(&m, true);
             unresolved(&mut m, id);
             m.reconcile(None)?;
         }
@@ -612,7 +713,12 @@ async fn a_lost_queued_receipt_requires_the_stopped_writers_exact_outcome() -> T
         assert_eq!(m.reserved(), None);
         // Even a verified publication settles the reservation only.
         assert_eq!(m.accepted_inputs().len(), 1);
-        assert_eq!(m.pending().count(), if published { 1 } else { 2 });
+        let expected = if published {
+            vec![other]
+        } else {
+            vec![id, other]
+        };
+        assert!(m.pending().map(|p| p.message_id).eq(expected));
         assert!(m.pending().all(|p| p.held));
         stopped(&mut m).await;
         assert_eq!(answer(&mut m, run), Err(Reject::Fenced));

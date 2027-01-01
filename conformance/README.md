@@ -304,7 +304,10 @@ exercise a successor claim before the mailbox consumes the old receipt
 and verify that closing neither changes history nor discards queued input.
 [Queued starts](session-store/queued_start.rs) check the original activation
 and sender at admission. They also exercise reservation, lost receipts,
-explicit reconciliation and observed ownership loss.
+explicit reconciliation and observed ownership loss. For both queued starts
+and steering, a lost receipt must leave only the reserved message unresolved.
+Other pending messages are held and discardable before the host collects the
+failure, even if reconciliation never succeeds.
 [Idle writer handoffs](session-store/idle_handoff.rs) close the scripted
 Store's stdout while keeping the child alive. They separate confirmed ends
 and delivery outcomes from ownership at receipt consumption, report

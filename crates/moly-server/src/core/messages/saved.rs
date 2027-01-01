@@ -60,7 +60,7 @@ impl Deliveries {
     // keep the target for inspection but not the send-time configuration.
     pub(in crate::core) fn next_start(&mut self) -> Option<(RunId, String)> {
         debug_assert!(self.reserved.is_none());
-        self.hold(true);
+        self.hold(|input| input.expected_run_id.is_some());
         let input = &self.queue.waiting.front()?.input;
         let run = RunId::new();
         self.reserved = Some((input.message_id, run));
@@ -69,16 +69,31 @@ impl Deliveries {
 
     pub(in crate::core) fn hold_all(&mut self) {
         self.reserved = None;
-        self.hold(false);
+        self.hold(|_| true);
     }
 
-    fn hold(&mut self, targets_only: bool) {
+    // On retirement only the reserved write may still have taken effect.
+    // Keep the pending order across repeated stops, including when a later
+    // acquisition rules out publication and the reserved head becomes held.
+    pub(in crate::core) fn hold_unreserved(&mut self) {
+        let reserved = self.reserved.map(|(id, _)| id);
+        let held = std::mem::take(&mut self.queue.held);
+        self.hold(|input| Some(input.message_id) != reserved);
+        self.queue.held.extend(held);
+    }
+
+    pub(in crate::core) fn hold_after_nonpublication(&mut self) {
+        self.reserved = None;
+        self.hold_unreserved();
+    }
+
+    fn hold(&mut self, should_hold: impl Fn(&PendingMessage) -> bool) {
         for mut item in std::mem::take(&mut self.queue.waiting) {
-            if targets_only && item.input.expected_run_id.is_none() {
-                self.queue.waiting.push_back(item);
-            } else {
+            if should_hold(&item.input) {
                 item.input.held = true;
                 self.queue.held.push(item.input);
+            } else {
+                self.queue.waiting.push_back(item);
             }
         }
     }
