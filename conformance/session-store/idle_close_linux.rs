@@ -43,14 +43,14 @@ async fn idle_close_is_explicit_and_cannot_affect_a_successor_at_the_same_revisi
         m.close_idle(&successor.activation(), &c, 26),
         Err(Reject::Fenced)
     );
-    assert!(matches!(m.next().await?, Progress::Released));
+    assert!(matches!(m.next().await.take()?, Progress::Released));
     assert!(matches!(
         f.open().await,
         Err(Failure::Store(Error::Rejected(Code::InUse)))
     ));
     assert!(f.reader().inspect(f.session_id).await?.availability == Availability::InUse);
     successor.close_idle(&successor.activation(), &c, 26)?;
-    assert!(matches!(successor.next().await?, Progress::Released));
+    assert!(matches!(successor.next().await.take()?, Progress::Released));
     let after = f.reader().inspect(f.session_id).await?;
     assert!(after.availability == Availability::Available);
     assert!(after.view == before.view && after.snapshot == before.snapshot);
@@ -70,7 +70,7 @@ async fn idle_close_never_discards_a_turn_reservation_or_held_input() -> Test {
         run,
         work: Some(work),
         ..
-    } = m.next().await?
+    } = m.next().await.take()?
     else {
         return Err("expected direct start".into());
     };
@@ -86,7 +86,7 @@ async fn idle_close_never_discards_a_turn_reservation_or_held_input() -> Test {
         run,
         work: Some(_),
         ..
-    } = m.next().await?
+    } = m.next().await.take()?
     else {
         return Err("expected queued start".into());
     };
@@ -96,7 +96,7 @@ async fn idle_close_never_discards_a_turn_reservation_or_held_input() -> Test {
     m.cancel_run(run, 3)?;
     assert_eq!(m.close_idle(&a, &c, 4), Err(Reject::Busy));
     assert!(matches!(
-        m.next().await?,
+        m.next().await.take()?,
         Progress::Ended {
             disposition: Disposition::Cancelled,
             ..
@@ -107,7 +107,7 @@ async fn idle_close_never_discards_a_turn_reservation_or_held_input() -> Test {
     m.discard(held)?;
     assert_eq!(m.close_idle(&a, &c, 0), Err(Reject::Stale));
     m.close_idle(&a, &c, 5)?;
-    assert!(matches!(m.next().await?, Progress::Released));
+    assert!(matches!(m.next().await.take()?, Progress::Released));
     let mut writer = f.open().await?;
     assert_eq!(writer.view.entries.len(), 5);
     assert_eq!(writer.view.grant.summary.revision.0, 5);

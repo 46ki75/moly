@@ -267,8 +267,12 @@ A [scripted child](session-store/mailbox.py) holds individual receipts or
 loses replies. [Accepted-run cases](session-store/accepted.rs) distinguish
 Client cancellation from internal control across direct and queued
 receipts. [Local ordering](session-store/input_order.rs) separates worker
-completion, mailbox acceptance and loss of a buffered report. It checks
-Server isolation and counter exhaustion, not durable recency.
+completion, mailbox acceptance and report collection. It checks Server
+isolation and counter exhaustion, not durable recency. The fixtures
+[abandon completed waits](session-store/handoff.rs) inside unfinished
+joins, then check immediate recovery of the original report, including
+failures and one-use assignments. They check report order across queued
+starts and suppress work revoked before collection.
 Attachment and permission changes are synthetic, not authentication
 tests. [Linux cases](session-store/mailbox_linux.rs) check the
 private mailbox against real JSONL processes, including early cancellation,
@@ -290,9 +294,9 @@ and sender at admission. They also exercise reservation, lost receipts,
 explicit reconciliation and observed ownership loss.
 [Idle writer handoffs](session-store/idle_handoff.rs) close the scripted
 Store's stdout while keeping the child alive. They separate confirmed ends
-and delivery outcomes from ownership at receipt consumption, extraction
-and subsequent mailbox creation. A separate case checks that refusing
-an unfinished run also returns a fenced writer if its channel was lost.
+and delivery outcomes from ownership at receipt consumption, report
+collection, extraction and subsequent mailbox creation. Refusing an
+unfinished run also returns a fenced writer if its channel was lost.
 The same gates check that a local start or selection refusal survives
 channel loss without leaving a usable address or stranding queued input.
 The [Linux queue cases](session-store/queued_start_linux.rs) check priority,

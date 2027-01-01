@@ -121,7 +121,7 @@ pub(in crate::core) enum Progress {
     SavingSteer(MessageId),
     Deferred {
         message_id: MessageId,
-        call: ModelCallId,
+        call: Option<ModelCallId>,
         reason: Defer,
     },
     Steered {
@@ -231,9 +231,62 @@ pub(in crate::core) struct Mailbox {
     turn: Option<Turn>,
     queue: messages::saved::Deliveries,
     lane: Lane,
+    // Independent of the writer: a transition can already have launched
+    // the following worker while the host has yet to take this report.
+    report: Option<Result<Progress, Failure>>,
     // Conformance observer for readiness during a writer handoff.
     // Waking alone is never treated as evidence of loss.
     handoff: Waker,
+}
+
+// A join may buffer this borrow and then disappear. Only a synchronous
+// take can transfer the report, including any one-use work assignment.
+#[must_use]
+pub(in crate::core) struct Report<'a>(&'a mut Mailbox);
+
+impl Report<'_> {
+    pub(in crate::core) fn take(self) -> Result<Progress, Failure> {
+        let mailbox = self.0;
+        let Some(result) = mailbox.report.take() else {
+            // A stopped mailbox remains immediately pollable after draining.
+            return Err(Failure::Fenced);
+        };
+        // Selection and settlement retire the address but may retain
+        // a live writer. Never stop twice or disturb a successor job.
+        match &mut mailbox.lane {
+            Lane::Ready(writer) => {
+                probe(writer, Waker::noop());
+                if writer.is_fenced() {
+                    mailbox.stop(Failure::Fenced);
+                }
+            }
+            Lane::Stopped(Some(writer)) => probe(writer, Waker::noop()),
+            Lane::Pending(..) | Lane::Stopped(None) => {}
+        }
+        let mut progress = result?;
+        // Cancellation may already be writing the end. Preserve input
+        // and deferral evidence, but never issue work after revocation.
+        if !matches!(mailbox.lane, Lane::Ready(_)) {
+            match &mut progress {
+                Progress::Accepted { work, .. } | Progress::Delivered { work, .. } => *work = None,
+                Progress::Steered { call, .. } | Progress::Deferred { call, .. } => *call = None,
+                Progress::Dispatched(_) | Progress::Continue(_) => {
+                    return if mailbox.fenced() {
+                        Err(Failure::Fenced)
+                    } else {
+                        Ok(Progress::Closing)
+                    };
+                }
+                _ => {}
+            }
+        } else if let Progress::Dispatched(dispatch) = &progress
+            && dispatch.route.is_closed()
+        {
+            mailbox.end(Disposition::Failed, dispatch.time);
+            return Ok(Progress::Closing);
+        }
+        Ok(progress)
+    }
 }
 
 impl Drop for Mailbox {
@@ -282,6 +335,7 @@ impl Mailbox {
             turn: None,
             queue: Default::default(),
             lane: Lane::Ready(Box::new(writer)),
+            report: None,
             handoff: Waker::noop().clone(),
         })
     }
@@ -368,7 +422,7 @@ impl Mailbox {
         let Lane::Ready(writer) = &self.lane else {
             return Err(Reject::Busy);
         };
-        if self.turn.is_some() || self.pending().next().is_some() {
+        if self.report.is_some() || self.turn.is_some() || self.pending().next().is_some() {
             return Err(Reject::Busy);
         }
         if writer.view.grant.summary.revision.0 != revision {
@@ -457,7 +511,7 @@ impl Mailbox {
             Some(Used::Submitted) => return Err(Reject::Reused),
             None => ids.insert(target.id, Used::Submitted),
         };
-        if self.turn.is_some() || !matches!(self.lane, Lane::Ready(_)) {
+        if self.report.is_some() || self.turn.is_some() || !matches!(self.lane, Lane::Ready(_)) {
             return Err(Reject::Busy);
         }
         messages::validate(&text).map_err(|_| Reject::Invalid)?;
@@ -548,6 +602,16 @@ impl Mailbox {
         Ok(Cancellation::Stopping)
     }
 
+    fn check_work(&self) -> Result<(), Reject> {
+        if self.fenced() {
+            return Err(Reject::Fenced);
+        }
+        if self.report.is_some() {
+            return Err(Reject::Busy);
+        }
+        Ok(())
+    }
+
     // A trusted host supplies an MPP-decoded (frame/depth bounded)
     // final model result and its provenance.
     // Submission for validation is NOT the completion decision.
@@ -559,9 +623,7 @@ impl Mailbox {
         attribution: Attribution,
         time: u64,
     ) -> Result<(), Reject> {
-        if self.fenced() {
-            return Err(Reject::Fenced);
-        }
+        self.check_work()?;
         if !matches!(self.lane, Lane::Ready(_))
             || !self
                 .turn
@@ -681,27 +743,34 @@ impl Mailbox {
         error
     }
 
-    // Poll alongside mailbox requests. Dropping this wait never drops
-    // an outstanding exchange. After consuming the join result, install
-    // its transition without yielding the mailbox.
-    pub(in crate::core) async fn next(&mut self) -> Result<Progress, Failure> {
-        let (step, result) = match &mut self.lane {
-            Lane::Pending(step, job) => (*step, job.await),
-            Lane::Ready(writer) => {
-                let error = writer.wait_for_loss().await;
-                return Err(self.stop(error));
-            }
-            Lane::Stopped(_) => return Err(Failure::Fenced),
-        };
-        let Ok((mut writer, result)) = result else {
-            return Err(self.stop(Failure::WorkerLost));
-        };
-        // Loss while the completion waited changes ownership, not the result.
-        if step.monitor_handoff(&result) {
-            probe(&mut writer, Waker::noop());
+    // Poll alongside mailbox requests. Install the transition and its
+    // report without yielding after consuming the join. Never let a
+    // subsequent completion overtake an uncollected report.
+    pub(in crate::core) async fn next(&mut self) -> Report<'_> {
+        if self.report.is_none() {
+            let result = match &mut self.lane {
+                Lane::Pending(step, job) => {
+                    let step = *step;
+                    match job.await {
+                        Ok((mut writer, result)) => {
+                            if step.monitor_handoff(&result) {
+                                probe(&mut writer, Waker::noop());
+                            }
+                            self.lane = Lane::Ready(writer);
+                            self.advance(step, result)
+                        }
+                        Err(_) => Err(self.stop(Failure::WorkerLost)),
+                    }
+                }
+                Lane::Ready(writer) => {
+                    let error = writer.wait_for_loss().await;
+                    Err(self.stop(error))
+                }
+                Lane::Stopped(_) => return Report(self),
+            };
+            self.report = Some(result);
         }
-        self.lane = Lane::Ready(writer);
-        self.advance(step, result)
+        Report(self)
     }
 
     // A confirmed start or steer is delivered even if cancellation or
@@ -874,7 +943,8 @@ impl Mailbox {
         // Explicit reconciliation has no live turn. All held input may
         // be discarded before its join is consumed; the worker still owns
         // the only writer until the mailbox handles that completion.
-        if self.turn.is_some()
+        if self.report.is_some()
+            || self.turn.is_some()
             || self.pending().next().is_some()
             || matches!(self.lane, Lane::Pending(..))
         {

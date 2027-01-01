@@ -38,9 +38,10 @@ async fn selection_keeps_the_only_writer_until_receipt_even_after_disconnect() -
     queued(&m).await?;
     assert!(matches!(m.take_writer(), Err(Reject::Busy)));
     assert_eq!(m.select_head(&a, &other, 2, None), Err(Reject::Busy));
-    assert!(matches!(next(&mut m).await?, Progress::Selected));
-    queued_start::stopped(&mut m).await;
+    abandon_after_ready(m.next()).await?;
     timeout(LIMIT, a.retired()).await?;
+    assert!(matches!(buffered(&mut m).await?, Progress::Selected));
+    queued_start::stopped(&mut m).await;
     assert_eq!(m.close_idle(&a, &other, 3), Err(Reject::Fenced));
     assert_eq!(
         m.select_head(&a, &other, 3, Some(id(2))),
@@ -62,10 +63,9 @@ async fn selection_receipt_survives_loss_but_the_claim_does_not() -> Test {
     let loss = observe(&mut m);
     m.select_head(&m.activation(), &c, 2, None)?;
     let _closed = close_before_next(&mut m, &listener, loss).await?;
-    assert!(matches!(next(&mut m).await?, Progress::Selected));
+    fenced_before_collection(&mut m).await?;
+    assert!(matches!(buffered(&mut m).await?, Progress::Selected));
     queued_start::stopped(&mut m).await;
-    // Extraction probes again; verify the loss was already detected here.
-    assert!(matches!(&m.lane, Lane::Stopped(Some(w)) if w.is_fenced()));
     let writer = m.take_writer()?;
     assert!(writer.is_fenced() && writer.pending.is_none());
     assert!(writer.view.grant.summary.head.is_none());
@@ -102,6 +102,7 @@ async fn selection_cannot_spend_an_exhausted_grant() -> Test {
 async fn next_failure(m: &mut Mailbox) -> Test<Failure> {
     timeout(LIMIT, m.next())
         .await?
+        .take()
         .err()
         .ok_or_else(|| "expected refusal".into())
 }

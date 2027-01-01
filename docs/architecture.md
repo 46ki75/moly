@@ -290,8 +290,8 @@ For this proof, the mailbox retains those entry IDs in acceptance order
 for its own activation, at most one per new user entry. A checked counter
 shared by clones of the same Agent Server orders acceptances across its
 mailboxes. Assign the position when consuming the validated receipt, before
-issuing work or retiring the activation. A worker may finish earlier;
-an enclosing wait may collect the report out of order or drop it entirely.
+issuing work or retiring the activation. Workers can finish in a different
+order, and hosts can collect reports from different mailboxes out of order.
 Different Servers and exhausted positions are incomparable. Exhaustion
 does not erase acceptance or wrap the counter.
 
@@ -302,14 +302,27 @@ or suffice for title publication or `--continue`.
 
 The mailbox owns one writer, either idle or in one worker. The join handle
 ties a completion to the pending step; no second turn can replace it.
-Poll the completion or idle loss alongside requests. Dropping the wait
-does not drop the exchange. Before returning work or an idle writer, arm
-loss monitoring in the worker and check again when the mailbox consumes
-the completion. This includes every terminal disposition, even if the
-last queued input is discarded while the receipt waits. Check again at
-writer extraction: a claim can be lost while input is held. Observed
-loss fences the writer without erasing a confirmed end or reconciliation
-outcome. A pending check does not prove the pipe or lease is live.
+Poll the completion or idle loss alongside requests. The host must retain
+the mailbox through settlement. `Mailbox::next` returns a borrow: dropping
+even a completed wait leaves the report in the mailbox. Only a synchronous
+`Report::take` transfers it to the host. A following worker can finish in
+the meantime, but its result cannot overtake the report. Collect it before
+submitting more work, changing the head, closing, reconciling or extracting
+the writer. Cancellation and disconnect remain independent.
+
+Before returning work or an idle writer, arm loss monitoring in the worker
+and check again when the mailbox consumes the completion. This includes
+every terminal disposition, even if the last queued input is discarded
+while the receipt waits. Check the retained writer again at report
+collection and at extraction, even on a retired activation. A pending
+check does not prove the pipe or lease is live.
+
+Cancellation or observed Store loss before collection suppresses new work,
+not confirmed inputs, deferrals, terminal outcomes or settlement. Recheck
+the original Executor route before handing out a synthetic assignment.
+If it closed, fail the turn rather than reassigning it; the recorded
+dispatch still requires inspection and acknowledgment. This handoff
+does not recover a report lost after transfer or a Server crash.
 
 A locally refused start or head change also returns an idle writer.
 Check for loss in the worker and again when consuming the refusal,
@@ -407,11 +420,11 @@ the checked unsteered request unless cancelled or fenced.
 
 This is test-only, not the live v3 session actor. It does not start
 Providers or Executors or send Client notifications.
-The host must retain the mailbox through settlement. Synchronous validation
-and Store I/O use a blocking worker per outstanding step in these tests;
-a runtime host must budget workers **and** pipe capacity, handle shutdown
-and limit concurrent bindings. A worker failure stops progress and may
-lose in-memory evidence; it is not proof of nonpublication.
+Synchronous validation and Store I/O use a blocking worker per outstanding
+step in these tests. A runtime host must budget workers **and** pipe
+capacity, handle shutdown and limit concurrent bindings. A worker failure
+stops progress and may lose in-memory evidence; it is not proof of
+nonpublication.
 
 ## Dependency boundaries
 

@@ -20,7 +20,7 @@ async fn selection_preserves_the_tree_and_retires_delayed_addresses_even_after_a
         let before = m.activation();
         let revision = 26 + i as u64;
         m.select_head(&before, &c, revision, head)?;
-        assert!(matches!(m.next().await?, Progress::Selected));
+        assert!(matches!(m.next().await.take()?, Progress::Selected));
         assert_eq!(
             m.start(target(&before, &c, 2), "late".into(), 0),
             Err(Reject::Fenced)
@@ -49,13 +49,13 @@ async fn selection_preserves_the_tree_and_retires_delayed_addresses_even_after_a
     m.start(target(&m.activation(), &c, 1), "new branch".into(), 0)?;
     let Progress::Accepted {
         run, work: Some(_), ..
-    } = m.next().await?
+    } = m.next().await.take()?
     else {
         return Err("missing start".into());
     };
     m.cancel_run(run, 1)?;
     assert!(matches!(
-        m.next().await?,
+        m.next().await.take()?,
         Progress::Ended {
             disposition: Disposition::Cancelled,
             ..
@@ -92,7 +92,7 @@ async fn selection_refuses_stale_sources_and_non_boundary_targets_without_writes
     for bad in [1, 9, 14, 16, 20, 25, 27] {
         m.select_head(&a, &c, 26, Some(id(bad)))?;
         assert!(matches!(
-            m.next().await,
+            m.next().await.take(),
             Err(Failure::Refused(Refusal::Invalid))
         ));
     }
@@ -119,7 +119,7 @@ async fn selection_never_redirects_a_turn_or_its_held_input() -> Test {
         run,
         work: Some(work),
         ..
-    } = m.next().await?
+    } = m.next().await.take()?
     else {
         return Err("missing run".into());
     };
@@ -135,7 +135,7 @@ async fn selection_never_redirects_a_turn_or_its_held_input() -> Test {
         run,
         work: Some(_),
         ..
-    } = m.next().await?
+    } = m.next().await.take()?
     else {
         return Err("missing queued delivery".into());
     };
@@ -145,7 +145,7 @@ async fn selection_never_redirects_a_turn_or_its_held_input() -> Test {
     m.cancel_run(run, 2)?;
     assert_eq!(m.select_head(&a, &c, 4, None), Err(Reject::Busy));
     assert!(matches!(
-        m.next().await?,
+        m.next().await.take()?,
         Progress::Ended {
             disposition: Disposition::Cancelled,
             ..
@@ -156,7 +156,7 @@ async fn selection_never_redirects_a_turn_or_its_held_input() -> Test {
     m.discard(pending)?;
     assert_eq!(m.select_head(&a, &c, 0, None), Err(Reject::Stale));
     m.select_head(&a, &c, 5, None)?;
-    assert!(matches!(m.next().await?, Progress::Selected));
+    assert!(matches!(m.next().await.take()?, Progress::Selected));
     let mut writer = m.take_writer()?;
     assert_eq!(writer.view.entries.len(), 5);
     assert!(writer.view.grant.summary.head.is_none());

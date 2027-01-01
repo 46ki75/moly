@@ -3,7 +3,7 @@ use super::super::{
     Failure, Reconciled, Writer,
     peer::{
         child,
-        handoff::{Signal, close_queued},
+        handoff::{Signal, abandon_after_ready, close_queued},
     },
 };
 use super::{Cancellation, Lane, Mailbox, Progress, Reject, Step, Submission};
@@ -113,8 +113,27 @@ async fn closed_channel() -> Test<(Mailbox, SessionId)> {
     Ok((m, session_id))
 }
 
+// Nothing else may have to wake the host after its first wait completed.
+pub(in crate::core::recording::owned) async fn buffered(
+    m: &mut Mailbox,
+) -> Result<Progress, Failure> {
+    tokio::select! {
+        biased;
+        report = m.next() => report.take(),
+        () = std::future::ready(()) => panic!("lost buffered report"),
+    }
+}
+
+// Collection and extraction probe again. Neither should be needed
+// to observe loss that was already visible at receipt consumption.
+async fn fenced_before_collection(m: &mut Mailbox) -> Test {
+    abandon_after_ready(m.next()).await?;
+    assert!(matches!(&m.lane, Lane::Stopped(Some(w)) if w.is_fenced()));
+    Ok(())
+}
+
 async fn next(mailbox: &mut Mailbox) -> Test<Progress> {
-    Ok(timeout(LIMIT, mailbox.next()).await??)
+    Ok(timeout(LIMIT, mailbox.next()).await?.take()?)
 }
 
 // Poll again after dropping the owner's first wait. No timer races the receipt:
@@ -233,7 +252,28 @@ async fn cancellation_loses_at_freeze_but_only_the_end_receipt_reveals_the_answe
     assert_eq!(mailbox.start(fresh, "next".into(), 60), Err(Reject::Busy));
     still_waiting(&mut mailbox).await;
     drop(end);
-    assert!(matches!(next(&mut mailbox).await?, Progress::Ended {
+    abandon_after_ready(mailbox.next()).await?;
+    assert!(matches!(mailbox.take_writer(), Err(Reject::Busy)));
+    assert_eq!(
+        mailbox.close_idle(turn.activation, &peer, 3),
+        Err(Reject::Busy)
+    );
+    assert_eq!(
+        mailbox.select_head(turn.activation, &peer, 3, None),
+        Err(Reject::Busy)
+    );
+    assert_eq!(
+        mailbox.start(
+            Submission {
+                id: NonZeroU64::new(3).expect("id"),
+                ..turn
+            },
+            "late".into(),
+            70
+        ),
+        Err(Reject::Busy)
+    );
+    assert!(matches!(buffered(&mut mailbox).await?, Progress::Ended {
         run: ended, disposition: Disposition::Completed, answer: Some(text),
     } if ended == run && text == "result"));
     mailbox.take_writer()?.release().await?;
@@ -262,7 +302,7 @@ async fn idle_store_loss_revokes_work_and_rejects_a_late_completion() -> Test {
     assert!(!work.is_cancelled());
     drop(peer);
     assert!(matches!(
-        timeout(LIMIT, mailbox.next()).await?,
+        timeout(LIMIT, mailbox.next()).await?.take(),
         Err(Failure::Store(Error::Unavailable))
     ));
     assert!(work.is_cancelled());
@@ -307,7 +347,10 @@ pub(in crate::core::recording::owned) async fn accept_without_work_on_last_tick(
                     }
                     tick.made_progress();
                 }
-                pin!(mailbox.next()).poll(cx)
+                pin!(mailbox.next()).poll(cx).map(|report| {
+                    assert!(matches!(&report.0.report, Some(Ok(Progress::Accepted { work: None, .. }))));
+                    report.take()
+                })
             })
             .await?;
             assert!(matches!(accepted, Progress::Accepted { entry_id, work: None, .. } if entry_id == start));
@@ -381,7 +424,7 @@ async fn a_lost_worker_cannot_leave_a_live_run_or_authorize_replacement_work() -
         panic!("synthetic worker failure")
     });
     assert!(matches!(
-        timeout(LIMIT, mailbox.next()).await?,
+        timeout(LIMIT, mailbox.next()).await?.take(),
         Err(Failure::WorkerLost)
     ));
     assert!(work.is_cancelled());
@@ -430,7 +473,7 @@ async fn lost_replies_fence_the_exact_write_until_explicit_reconciliation() -> T
         if confirmed == 2 {
             assert!(matches!(next(&mut mailbox).await?, Progress::Closing));
         }
-        let Err(Failure::Store(error)) = timeout(LIMIT, mailbox.next()).await? else {
+        let Err(Failure::Store(error)) = timeout(LIMIT, mailbox.next()).await?.take() else {
             return Err("expected unconfirmed change".into());
         };
         assert_eq!(
@@ -453,7 +496,7 @@ async fn lost_replies_fence_the_exact_write_until_explicit_reconciliation() -> T
         );
         assert_eq!(answer(&mut mailbox, run), Err(Reject::Fenced));
         assert!(matches!(
-            timeout(LIMIT, mailbox.next()).await?,
+            timeout(LIMIT, mailbox.next()).await?.take(),
             Err(Failure::Fenced)
         ));
 
@@ -480,7 +523,7 @@ async fn lost_replies_fence_the_exact_write_until_explicit_reconciliation() -> T
         );
         let unsettled = matches!(scenario, "lose_start" | "lose_answer" | "miss_end");
         assert_eq!(writer.inspect_recovery()?.is_some(), unsettled);
-        assert!(matches!(mailbox.next().await, Err(Failure::Fenced)));
+        assert!(matches!(mailbox.next().await.take(), Err(Failure::Fenced)));
         writer.release().await?;
     }
     Ok(())

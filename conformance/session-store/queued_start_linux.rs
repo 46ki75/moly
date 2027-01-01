@@ -31,7 +31,7 @@ async fn start(
         run,
         work: Some(work),
         ..
-    } = m.next().await?
+    } = m.next().await.take()?
     else {
         return Err("missing direct acceptance".into());
     };
@@ -41,10 +41,10 @@ async fn start(
 
 pub(super) async fn complete(m: &mut Mailbox, run: RunId, time: u64) -> Test {
     m.answer(run, "done".into(), None, source(), time)?;
-    assert!(matches!(m.next().await?, Progress::Frozen));
-    assert!(matches!(m.next().await?, Progress::Closing));
+    assert!(matches!(m.next().await.take()?, Progress::Frozen));
+    assert!(matches!(m.next().await.take()?, Progress::Closing));
     assert!(m.reserved().is_none());
-    assert!(matches!(m.next().await?, Progress::Ended {
+    assert!(matches!(m.next().await.take()?, Progress::Ended {
         run: ended, disposition: Disposition::Completed, answer: Some(_),
     } if ended == run));
     Ok(())
@@ -64,11 +64,11 @@ async fn queue_admission_never_redirects_delayed_input_after_a_head_change_or_re
         let steer = input(&f, Steer, "late", None);
         // Keep the same Store claim and connection throughout.
         m.select_head(&old, &origin, 26, None)?;
-        assert!(matches!(m.next().await?, Progress::Selected));
+        assert!(matches!(m.next().await.take()?, Progress::Selected));
         m = Mailbox::new(*m.take_writer()?)?;
         if back {
             m.select_head(&m.activation(), &origin, 27, Some(id(15)))?;
-            assert!(matches!(m.next().await?, Progress::Selected));
+            assert!(matches!(m.next().await.take()?, Progress::Selected));
             m = Mailbox::new(*m.take_writer()?)?;
         }
         let current = m.activation();
@@ -97,7 +97,7 @@ async fn queue_admission_never_redirects_delayed_input_after_a_head_change_or_re
             run,
             work: Some(_),
             ..
-        } = m.next().await?
+        } = m.next().await.take()?
         else {
             return Err("missing queued start".into());
         };
@@ -140,7 +140,7 @@ async fn tool_turn_scope_rejects_pending_steering_queued_delivery_and_later_dire
         message_id,
         work: Some(work),
         ..
-    } = m.next().await?
+    } = m.next().await.take()?
     else {
         return Err("delivery".into());
     };
@@ -204,7 +204,7 @@ async fn priority_fifo_preserves_send_time_config_and_reopens_in_delivery_order(
             config_revision,
             config,
             ..
-        } = m.next().await?
+        } = m.next().await.take()?
         else {
             return Err("missing queued delivery".into());
         };
@@ -272,7 +272,7 @@ async fn targets_expire_together_and_direct_cancellation_cannot_stop_the_next_ru
         run,
         work: Some(work),
         ..
-    } = m.next().await?
+    } = m.next().await.take()?
     else {
         return Err("disconnect lost queued work".into());
     };
@@ -292,7 +292,7 @@ async fn targets_expire_together_and_direct_cancellation_cannot_stop_the_next_ru
     assert!(!work.is_cancelled());
     assert_eq!(m.cancel_run(run, 5)?, Cancellation::Stopping);
     assert!(work.is_cancelled());
-    assert!(matches!(m.next().await?, Progress::Ended {
+    assert!(matches!(m.next().await.take()?, Progress::Ended {
         run: ended, disposition: Disposition::Cancelled, answer: None,
     } if ended == run));
     m.discard(before)?;
@@ -368,10 +368,10 @@ async fn held_inputs_still_count_toward_both_limits_but_never_restart() -> Test 
             let mut invalid = source();
             invalid.model.clear();
             m.answer(run, "bad".into(), None, invalid, 2)?;
-            assert!(matches!(m.next().await?, Progress::InvalidAnswer));
+            assert!(matches!(m.next().await.take()?, Progress::InvalidAnswer));
             Disposition::Failed
         };
-        assert!(matches!(m.next().await?, Progress::Ended {
+        assert!(matches!(m.next().await.take()?, Progress::Ended {
             run: ended, disposition, answer: None,
         } if ended == run && disposition == expected));
         assert!(m.reserved().is_none());
