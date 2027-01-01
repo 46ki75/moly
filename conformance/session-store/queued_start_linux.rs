@@ -167,6 +167,58 @@ async fn tool_turn_scope_rejects_pending_steering_queued_delivery_and_later_dire
 }
 
 #[tokio::test]
+async fn a_queued_model_failure_holds_later_input_without_losing_the_delivered_user() -> Test {
+    let f = Fixture::seed(&[]).await?;
+    let mut m = Mailbox::new(f.open().await?)?;
+    let (c, _rx) = Connection::new();
+    let a = m.activation();
+    let first = start(&mut m, target(&a, &c, 1), 1).await?;
+    let queued = m.enqueue(&a, &c, input(&f, FollowUp, "next", None), config()?)?;
+    let later = m.enqueue(&a, &c, input(&f, FollowUp, "later", None), config()?)?;
+    complete(&mut m, first, 2).await?;
+    let Progress::Delivered {
+        message_id,
+        run,
+        entry_id,
+        work: Some(work),
+        ..
+    } = m.next().await.take()?
+    else {
+        return Err("missing delivery".into());
+    };
+    assert_eq!(message_id, queued);
+    assert_eq!(m.model_failed(first, None, 3), Err(Reject::Stale));
+    assert!(!work.is_cancelled());
+    m.model_failed(run, None, 4)?;
+    assert!(matches!(m.next().await.take()?, Progress::Ended {
+        run: ended, disposition: Disposition::Failed, answer: None
+    } if ended == run));
+    assert!(work.is_cancelled() && m.reserved().is_none());
+    assert!(m.pending().any(|p| p.message_id == later && p.held));
+    assert!(matches!(m.take_writer(), Err(Reject::Busy)));
+    let fresh = start(&mut m, target(&a, &c, 2), 5).await?;
+    assert_eq!(m.model_failed(run, None, 6), Err(Reject::Stale));
+    complete(&mut m, fresh, 7).await?;
+    assert!(m.reserved().is_none());
+    m.discard(later)?;
+
+    let mut w = m.take_writer()?;
+    let mut fresh = f.reopen(&mut w).await?;
+    let h = &fresh.view.recording.history;
+    assert_eq!(h.entries.len(), 8);
+    assert!(matches!(h.entries[4].data, EntryData::End {
+        run_id, disposition: Disposition::Failed
+    } if run_id == entry_id));
+    let view = project(h).expect("settled");
+    assert!(matches!(view.messages.as_slice(), [
+        ModelMessage::User { .. }, ModelMessage::Assistant { .. },
+        ModelMessage::User { text }, ModelMessage::User { .. }, ModelMessage::Assistant { .. }
+    ] if text == "next"));
+    fresh.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn priority_fifo_preserves_send_time_config_and_reopens_in_delivery_order() -> Test {
     let f = Fixture::seed(&[]).await?;
     let mut m = Mailbox::new(f.open().await?)?;

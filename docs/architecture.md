@@ -256,7 +256,7 @@ Store honesty, detect silent remote lease loss or validate user consent.
 
 A [private mailbox](../crates/moly-server/src/core/recording/owned/mailbox.rs)
 exercises the [saved cancellation rules](session-store.md#cancellation-races)
-for successive starts with synthetic model responses.
+for successive starts with synthetic model outcomes.
 It requires an owned, settled tree at a boundary. After inspecting the
 tree and before issuing an activation, check for channel loss again:
 even a freshly extracted writer can lose its claim. On observed loss,
@@ -333,8 +333,16 @@ refusal alone.
 A checked final proposal belongs to the exact installed view.
 If cancellation wins before the mailbox accepts it, discard
 the proposal. Otherwise record it and then the completed end. A rejected
-candidate instead leads to a failed end. An uncertain write stops the
-mailbox; reconcile explicitly, never resume the old run automatically.
+candidate instead leads to a failed end.
+
+If a model call fails without an answer, there is no candidate to check.
+The host supplies the run ID and, for tool-enabled turns, the exact
+outstanding model call ID. The mailbox rejects late failures, including
+during tool execution or answer validation. If failure wins, stop work
+and submit only a failed end, without Provider error details. As with
+cancellation, report the end only on confirmation and hold pending input.
+An uncertain write stops the mailbox; reconcile explicitly, never resume
+the old run automatically.
 
 The [queued-start proof](../crates/moly-server/src/core/messages/saved.rs)
 reuses v3 input validation, send-time configuration and the bounded priority

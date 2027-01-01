@@ -319,7 +319,11 @@ while preserving input queued before disconnect.
 [Tool receipt gates](session-store/tool_gates.rs) use a [scripted
 Store](session-store/tool_gates.py) for held dispatch, result,
 [steering](session-store/steering_gates.rs) and end
-receipts, observed channel loss and exact reconciliation. [Linux tool
+receipts, observed channel loss and exact reconciliation. Model failures
+without answers race cancellation before the end receipt. The cases
+also cover stale calls, lost end replies, held input and loss of Store
+ownership after a confirmed tool result and failed end.
+[Linux tool
 cases](session-store/tool_replies.rs) reopen real journals after cancellation,
 Executor disconnect, stale or invalid replies and successive batches.
 [In-run steering](session-store/steering_linux.rs) checks the working

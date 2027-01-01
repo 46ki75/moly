@@ -23,6 +23,80 @@ fn offline() -> Test<moly_protocol::ResolvedConfig> {
 }
 
 #[tokio::test]
+async fn model_failure_and_cancellation_compete_for_one_terminal_write() -> Test {
+    for tools in [false, true] {
+        for scenario in ["failed", "cancel"] {
+            let (mut m, listener) = gated(scenario).await?;
+            let (c, _rx) = Connection::new();
+            let key = Submission {
+                activation: &m.activation(),
+                connection: &c,
+                id: NonZeroU64::MIN,
+            };
+            allow(&mut m, &c)?;
+            m.start(key, "fixture".into(), 10)?;
+            let start = timeout(LIMIT, child::cancel(m.next(), &listener)).await??;
+            let run = m.turn.as_ref().ok_or("reservation")?.run;
+            assert_eq!(m.model_failed(run, None, 11), Err(Reject::Stale));
+            drop(start);
+            abandon_after_ready(m.next()).await?;
+            assert_eq!(m.model_failed(run, None, 12), Err(Reject::Busy));
+            let Progress::Accepted {
+                run: accepted,
+                work: Some(work),
+                ..
+            } = buffered(&mut m).await?
+            else {
+                return Err("missing acceptance".into());
+            };
+            assert_eq!(run, accepted);
+            let call = if tools {
+                Some(m.enable_tools(run, Registry::default(), offline()?)?)
+            } else {
+                None
+            };
+            assert_eq!(m.model_failed(RunId::new(), call, 13), Err(Reject::Stale));
+            assert_eq!(
+                m.model_failed(run, Some(ModelCallId::new()), 14),
+                Err(Reject::Stale)
+            );
+            if tools {
+                assert_eq!(m.model_failed(run, None, 15), Err(Reject::Stale));
+            }
+            assert!(!work.is_cancelled());
+
+            let expected = if scenario == "failed" {
+                m.model_failed(run, call, 20)?;
+                Disposition::Failed
+            } else {
+                assert_eq!(m.cancel(key, 20)?, Cancellation::Stopping);
+                Disposition::Cancelled
+            };
+            assert!(work.is_cancelled());
+            assert_eq!(m.model_failed(run, call, 21), Err(Reject::Stale));
+            assert_eq!(answer(&mut m, run), Err(Reject::Stale));
+            assert_eq!(m.cancel(key, 22), Err(Reject::TooLate));
+            let end = timeout(LIMIT, child::cancel(m.next(), &listener)).await??;
+            assert_eq!(
+                m.cancel_accepted(key.activation, &c, run, 23),
+                Err(Reject::TooLate)
+            );
+            still_waiting(&mut m).await;
+            drop(end);
+            abandon_after_ready(m.next()).await?;
+            assert!(matches!(buffered(&mut m).await?, Progress::Ended {
+                run: ended, disposition, answer: None
+            } if ended == run && disposition == expected));
+            let mut w = m.take_writer()?;
+            assert_eq!(w.view.entries.len(), 2);
+            assert!(w.inspect_recovery()?.is_none());
+            w.release().await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_already_lost_store_cannot_issue_the_first_tool_enabled_model_step() -> Test {
     let (mut m, listener) = gated("idle_loss").await?;
     let (client, _rx) = Connection::new();
@@ -180,6 +254,40 @@ async fn valid_reply(
     m.disconnect(&executor);
     m.tool_done(returned, 30)?;
     Ok((m, listener, run, call))
+}
+
+#[tokio::test]
+async fn a_confirmed_model_failure_survives_store_loss_after_a_tool_batch() -> Test {
+    let (mut m, listener, run, first) = valid_reply("failed_eof", None).await?;
+    // The worker holds the tool state. An empty slot does not imply
+    // that a plain model call is outstanding.
+    assert_eq!(m.model_failed(run, None, 31), Err(Reject::Stale));
+    assert!(matches!(next(&mut m).await?, Progress::SavingResult));
+    drop(timeout(LIMIT, child::cancel(m.next(), &listener)).await??);
+    abandon_after_ready(m.next()).await?;
+    let Some(Ok(Progress::Continue(call))) = &m.report else {
+        return Err("missing continuation".into());
+    };
+    let call = *call;
+    assert_eq!(m.model_failed(run, Some(call), 32), Err(Reject::Busy));
+    assert!(matches!(buffered(&mut m).await?, Progress::Continue(id) if id == call));
+    assert_eq!(m.model_failed(run, Some(first), 33), Err(Reject::Stale));
+    assert!(m.working_messages(call).is_some());
+
+    let loss = observe(&mut m);
+    m.model_failed(run, Some(call), 40)?;
+    let _closed = close_before_next(&mut m, &listener, loss).await?;
+    fenced_before_collection(&mut m).await?;
+    assert!(matches!(buffered(&mut m).await?, Progress::Ended {
+        run: ended, disposition: Disposition::Failed, answer: None
+    } if ended == run));
+    assert_eq!(m.model_failed(run, Some(call), 41), Err(Reject::Fenced));
+    let w = m.take_writer()?;
+    assert!(w.is_fenced() && w.pending.is_none());
+    assert_eq!(w.view.entries.len(), 6);
+    let evidence = w.view.recording.history.inspect()?;
+    assert!(evidence.open_run.is_none() && evidence.unacknowledged.is_none());
+    Ok(())
 }
 
 #[tokio::test]

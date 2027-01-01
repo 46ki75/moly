@@ -246,6 +246,21 @@ impl Mailbox {
         Ok(&mut turn.tools)
     }
 
+    // Plain turns have one model step addressed by run alone. Once tools
+    // are enabled, only the exact outstanding model call can finish it.
+    pub(super) fn current_model(
+        &mut self,
+        run: RunId,
+        call: Option<ModelCallId>,
+    ) -> Result<&mut Option<Box<Run>>, Reject> {
+        let slot = self.current_tools(run)?;
+        match (slot.as_ref().map(|r| &r.awaiting), call) {
+            (None, None) => Ok(slot),
+            (Some(Awaiting::Model(id)), Some(call)) if *id == call => Ok(slot),
+            _ => Err(Reject::Stale),
+        }
+    }
+
     // Inspect the working context for one current synthetic inference.
     // This is not a projection, a publication or a Client-visible snapshot.
     pub(in crate::core) fn working_messages(&self, call: ModelCallId) -> Option<&[ModelMessage]> {
@@ -265,11 +280,10 @@ impl Mailbox {
         attribution: Attribution,
         time: u64,
     ) -> Result<(), Reject> {
-        let slot = self.current_tools(run)?;
-        if !matches!(slot.as_ref().map(|r| &r.awaiting), Some(Awaiting::Model(id)) if *id == call) {
-            return Err(Reject::Stale);
-        }
-        let state = slot.take().expect("matched step");
+        let state = self
+            .current_model(run, Some(call))?
+            .take()
+            .expect("matched step");
         match step {
             ModelStep::Completed { text, metadata } => {
                 self.answer(run, text, metadata, attribution, time)
