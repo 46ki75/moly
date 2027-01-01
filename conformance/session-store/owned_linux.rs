@@ -22,11 +22,11 @@ use moly_protocol::{
 };
 use moly_store_client::{Config, Error, StoreClient};
 use serde_json::json;
-use std::{env, fs::Permissions, os::unix::fs::PermissionsExt};
 use tempfile::TempDir;
 
 #[path = "fork_linux.rs"]
 mod fork;
+mod jsonl_fixture;
 #[path = "mailbox_linux.rs"]
 mod mailbox;
 
@@ -35,7 +35,7 @@ type Test = Result<(), Failure>;
 #[tokio::test]
 async fn fresh_creation_returns_only_the_exclusive_empty_writer()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut root = Fixture::root();
+    let mut root = jsonl_fixture::root();
     let mut previous = None;
     let server = Server::with_local_executor(None)?;
     configure(&server, EXECUTION)?;
@@ -87,7 +87,7 @@ async fn fresh_creation_is_discoverable_only_under_its_original_exact_key_or_all
     };
     let server = Server::with_local_executor(None)?;
     configure(&server, EXECUTION)?;
-    let root = Fixture::root();
+    let root = jsonl_fixture::root();
     let key = format!("{} \tλ\n", "a".repeat(MAX_WORKSPACE_BYTES - 5));
     assert_eq!(key.len(), MAX_WORKSPACE_BYTES);
     let pin = Association::prepare(&server, |path| (path == EXECUTION).then(|| key.clone()))?;
@@ -140,22 +140,9 @@ impl Fixture {
     }
 
     fn binding(root: &TempDir) -> Config {
-        let path = match env::var_os("MOLY_TEST_STORE_BIN") {
-            Some(path) => std::path::absolute(path).expect("absolute Store executable"),
-            None => env::current_exe()
-                .expect("test executable")
-                .parent()
-                .and_then(|deps| deps.parent())
-                .expect("test profile directory")
-                .join("moly-store"),
-        };
-        assert!(
-            path.is_file(),
-            "build moly-store or set MOLY_TEST_STORE_BIN"
-        );
         Config {
             command: ComponentCommand {
-                executable: path.to_str().expect("UTF-8 Store path").to_owned(),
+                executable: jsonl_fixture::executable(),
                 args: vec!["--jsonl".into()],
                 env: Default::default(),
             },
@@ -189,13 +176,6 @@ impl Fixture {
         Self::seed_at(entries, None).await
     }
 
-    fn root() -> TempDir {
-        tempfile::Builder::new()
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir()
-            .expect("private Store root")
-    }
-
     async fn seed_at(entries: &[String], head: Option<EntryId>) -> Result<Self, Error> {
         let empty = grant(0, 0);
         Self::seed_tree(empty.summary.session_id, empty.header, entries, head).await
@@ -208,7 +188,7 @@ impl Fixture {
         head: Option<EntryId>,
     ) -> Result<Self, Error> {
         let fixture = Self {
-            root: Self::root(),
+            root: jsonl_fixture::root(),
             session_id,
         };
         assert!(matches!(

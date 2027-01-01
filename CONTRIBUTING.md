@@ -60,8 +60,8 @@ fixtures launch `moly-server`, which owns its Providers; direct CLI/MPP SDK fixt
 host independent Provider processes without an Agent Server. Tests never import
 executable internals across roles. Python 3 is required for cross-language Provider
 conformance (no external Python packages). For direct test invocations, build Agent Server
-and Provider first, plus `moly-store` for Linux Agent Server recording tests,
-or set test-only `MOLY_TEST_SERVER_BIN`, `MOLY_TEST_PROVIDER_BIN` and
+and Provider first, plus `moly-store` for Linux recording and SDK discovery
+tests, or set test-only `MOLY_TEST_SERVER_BIN`, `MOLY_TEST_PROVIDER_BIN` and
 `MOLY_TEST_STORE_BIN` overrides (see [conformance](conformance/README.md)).
 
 Linux CI additionally checks the portable Client library and profile tests

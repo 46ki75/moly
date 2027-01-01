@@ -1,4 +1,4 @@
-//! Native public SDK → standalone Agent Server → independent scripted Store.
+//! Native public SDK → standalone Agent Server → scripted or Linux JSONL Store.
 use super::{Client, Error, ServerProcess, TestError, json};
 use moly_client::protocol::{
     SessionId,
@@ -13,6 +13,9 @@ use std::{path::Path, time::Duration};
 
 #[path = "../session-store/interpreter.rs"]
 mod interpreter;
+#[cfg(target_os = "linux")]
+#[path = "jsonl.rs"]
+mod jsonl;
 
 fn private_endpoint() -> Result<(tempfile::TempDir, String), TestError> {
     #[cfg(unix)]

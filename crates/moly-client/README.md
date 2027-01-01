@@ -785,5 +785,7 @@ cargo run --locked -p moly-client --example run -- <endpoint> <message>
 
 It does not spawn or configure the Agent Server. Build all workspace binaries before
 running subprocess conformance, or set test-only `MOLY_TEST_SERVER_BIN` and
-`MOLY_TEST_PROVIDER_BIN` overrides. Python 3 is required for the independent
-Provider fixture. No live service is used by ordinary tests.
+`MOLY_TEST_PROVIDER_BIN` overrides, plus `MOLY_TEST_STORE_BIN` for Linux
+[JSONL discovery tests](../../conformance/README.md#session-store-protocol).
+Python 3.9+ is required for the independent fixtures. No live service is used
+by ordinary tests.
