@@ -297,6 +297,12 @@ writer extraction: a claim can be lost while input is held. Observed
 loss fences the writer without erasing a confirmed end or reconciliation
 outcome. A pending check does not prove the pipe or lease is live.
 
+A locally refused start or head change also returns an idle writer.
+Check for loss in the worker and again when consuming the refusal,
+even though no write was sent. Preserve the refusal and hold any
+reserved input. Retire the activation on observed loss, not on the
+refusal alone.
+
 A checked final proposal belongs to the exact installed view.
 If cancellation wins before the mailbox accepts it, discard
 the proposal. Otherwise record it and then the completed end. A rejected

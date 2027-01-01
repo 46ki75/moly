@@ -1,6 +1,6 @@
-//! A confirmed operation and continued Store ownership are separate facts.
+//! A mailbox decision and continued Store ownership are separate facts.
 use super::*;
-use crate::core::recording::owned::peer::handoff::lose_idle;
+use crate::core::recording::owned::peer::handoff::{close_armed, lose_idle};
 
 fn fenced_writer(m: &mut Mailbox, count: usize) -> Test {
     let w = m.take_writer()?;
@@ -13,8 +13,8 @@ fn fenced_writer(m: &mut Mailbox, count: usize) -> Test {
     Ok(())
 }
 
-async fn completed_before_loss() -> Test<(Mailbox, TcpListener)> {
-    let (mut m, listener) = gated("queue_end_eof").await?;
+async fn completed_before_loss(scenario: &str) -> Test<(Mailbox, TcpListener)> {
+    let (mut m, listener) = gated(scenario).await?;
     let (a, b) = first(&mut m).await?;
     m.discard(a)?;
     m.discard(b)?;
@@ -25,7 +25,7 @@ async fn completed_before_loss() -> Test<(Mailbox, TcpListener)> {
 
 #[tokio::test]
 async fn activation_rechecks_loss_after_healthy_extraction() -> Test {
-    let (mut m, listener) = completed_before_loss().await?;
+    let (mut m, listener) = completed_before_loss("queue_end_eof").await?;
     let mut w = m.take_writer()?;
     let binding = w.binding.clone();
     let view = w.view.identity.clone();
@@ -84,11 +84,99 @@ async fn extraction_rechecks_a_ready_writer_before_another_activation() -> Test 
     let (mut m, _) = closed_channel().await?;
     fenced_writer(&mut m, 0)?;
 
-    let (mut m, listener) = completed_before_loss().await?;
+    let (mut m, listener) = completed_before_loss("queue_end_eof").await?;
     let Lane::Ready(w) = &mut m.lane else {
         return Err("lost healthy writer".into());
     };
     let _closed = timeout(LIMIT, lose_idle(w, &listener)).await??;
+    fenced_writer(&mut m, 3)
+}
+
+async fn refused_after_loss(m: &mut Mailbox, expected: Refusal) -> Test {
+    let a = m.activation();
+    let Err(Failure::Refused(reason)) = timeout(LIMIT, m.next()).await? else {
+        return Err("lost local refusal".into());
+    };
+    assert_eq!(reason, expected);
+    // Neither another wait nor extraction should be needed to fence the writer.
+    let (c, _rx) = Connection::new();
+    let late = Submission {
+        activation: &a,
+        connection: &c,
+        id: NonZeroU64::MIN,
+    };
+    assert_eq!(m.start(late, "late".into(), 40), Err(Reject::Fenced));
+    assert!(m.turn.is_none() && m.reserved().is_none());
+    let Lane::Stopped(Some(w)) = &m.lane else {
+        return Err("lost stopped writer".into());
+    };
+    assert!(w.is_fenced() && w.pending.is_none() && !w.retired);
+    assert_eq!(
+        w.view.grant.summary.head,
+        Some(w.view.recording.history.entries[2].id)
+    );
+    timeout(LIMIT, a.retired()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn selection_refusal_fences_loss_while_the_decision_waits() -> Test {
+    for (scenario, expected) in [
+        ("queue_end_eof", Refusal::Invalid),
+        ("queue_full_eof", Refusal::Capacity),
+    ] {
+        let (mut m, listener) = completed_before_loss(scenario).await?;
+        let (c, _rx) = Connection::new();
+        let Lane::Ready(w) = &m.lane else {
+            return Err("missing writer".into());
+        };
+        // A start is not a boundary. The root is valid but needs one commit.
+        let head = (expected == Refusal::Invalid).then_some(w.view.recording.history.entries[0].id);
+        let loss = observe(&mut m);
+        m.select_head(&m.activation(), &c, 3, head)?;
+        queued(&m).await?;
+        let _closed = timeout(LIMIT, close_armed(&listener, loss)).await??;
+        refused_after_loss(&mut m, expected).await?;
+        fenced_writer(&mut m, 3)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn start_refusal_fences_loss_already_observable_during_preflight() -> Test {
+    let (mut m, listener) = completed_before_loss("queue_full_eof").await?;
+    let Lane::Ready(w) = &mut m.lane else {
+        return Err("missing writer".into());
+    };
+    let _closed = timeout(LIMIT, lose_idle(w, &listener)).await??;
+    let (c, _rx) = Connection::new();
+    let key = Submission {
+        activation: &m.activation(),
+        connection: &c,
+        id: NonZeroU64::MIN,
+    };
+    m.start(key, "direct".into(), 31)?;
+    refused_after_loss(&mut m, Refusal::Capacity).await?;
+    fenced_writer(&mut m, 3)
+}
+
+#[tokio::test]
+async fn queued_start_refusal_holds_input_and_fences_loss_while_waiting() -> Test {
+    let (mut m, listener) = gated("queue_full_eof").await?;
+    let (id, other) = first(&mut m).await?;
+    drop(timeout(LIMIT, child::cancel(m.next(), &listener)).await??);
+    // Observe the queued start worker, not the preceding end.
+    let loss = observe(&mut m);
+    assert!(matches!(next(&mut m).await?, Progress::Ended { .. }));
+    queued(&m).await?;
+    let _closed = timeout(LIMIT, close_armed(&listener, loss)).await??;
+    unresolved(&mut m, id);
+    refused_after_loss(&mut m, Refusal::Capacity).await?;
+    assert!(m.pending().map(|p| p.message_id).eq([id, other]));
+    assert!(m.pending().all(|p| p.held));
+    assert!(matches!(m.take_writer(), Err(Reject::Busy)));
+    m.discard(id)?;
+    m.discard(other)?;
     fenced_writer(&mut m, 3)
 }
 

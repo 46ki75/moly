@@ -53,12 +53,14 @@ def main():
             "miss_queued": 4, "miss_queued_page": 4,
             "base_queued_eof": 4, "retry_queued_eof": 4}.get(scenario)
     close_at = {"stdout_loss": 1, "cancel_eof": 2, "failed_eof": 2, "queue_end_eof": 3,
-                "queue_start_eof": 4, "retry_queued_eof": 4}.get(scenario)
+                "queue_full_eof": 3, "queue_start_eof": 4, "retry_queued_eof": 4}.get(scenario)
     capacity = 6 if "queue" in scenario else 3
     if scenario.startswith("release_"):
         capacity = 0
     if scenario == "queue_full":
         capacity = 5
+    if scenario == "queue_full_eof":
+        capacity = 3  # Exactly one complete turn; no room even for a head change.
     marker = Path(extra[0] if extra else argument) if loss else None
     retry = marker is not None and marker.exists()
     ids = []

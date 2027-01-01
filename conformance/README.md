@@ -287,6 +287,8 @@ Store's stdout while keeping the child alive. They separate confirmed ends
 and delivery outcomes from ownership at receipt consumption, extraction
 and subsequent mailbox creation. A separate case checks that refusing
 an unfinished run also returns a fenced writer if its channel was lost.
+The same gates check that a local start or selection refusal survives
+channel loss without leaving a usable address or stranding queued input.
 The [Linux queue cases](session-store/queued_start_linux.rs) check priority,
 expiry, held limits and projected input order after reopening. They also
 reject delayed sends after a head change or return to the original branch

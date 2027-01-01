@@ -161,6 +161,7 @@ impl Drop for Turn {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Step {
     Release,
     Select,
@@ -173,11 +174,12 @@ enum Step {
 }
 
 impl Step {
-    // A successful completion can hand off work or the writer itself.
-    // Never depend on queue contents: discard can race the receipt.
-    fn monitor_handoff(&self) -> bool {
+    // A local refusal can also return an idle writer. Never depend on
+    // queue contents: discard can race the completion.
+    fn monitor_handoff(self, result: &Result<Outcome, Failure>) -> bool {
         match self {
-            Self::Start | Self::Tools(_) | Self::End(..) | Self::Resolve | Self::Select => true,
+            Self::Start | Self::Select => matches!(result, Ok(_) | Err(Failure::Refused(_))),
+            Self::Tools(_) | Self::End(..) | Self::Resolve => result.is_ok(),
             Self::Check(_) | Self::Answer(_) | Self::Release => false,
         }
     }
@@ -565,15 +567,13 @@ impl Mailbox {
             Lane::Stopped(Some(writer)) if matches!(step, Step::Resolve) => writer,
             _ => unreachable!("mailbox serializes writes"),
         };
-        let handoff = step.monitor_handoff().then(|| self.handoff.clone());
+        let handoff = self.handoff.clone();
         let task = worker(move || async move {
             let (mut writer, result) = job(writer).await;
             // A cold Windows pipe read can require a blocking task.
             // Arm it before the completion sits in the slot.
-            if let Some(waker) = handoff
-                && result.is_ok()
-            {
-                probe(&mut writer, &waker);
+            if step.monitor_handoff(&result) {
+                probe(&mut writer, &handoff);
             }
             (writer, result)
         });
@@ -653,8 +653,8 @@ impl Mailbox {
     // an outstanding exchange. After consuming the join result, install
     // its transition without yielding the mailbox.
     pub(in crate::core) async fn next(&mut self) -> Result<Progress, Failure> {
-        let result = match &mut self.lane {
-            Lane::Pending(_, job) => job.await,
+        let (step, result) = match &mut self.lane {
+            Lane::Pending(step, job) => (*step, job.await),
             Lane::Ready(writer) => {
                 let error = writer.wait_for_loss().await;
                 return Err(self.stop(error));
@@ -664,15 +664,11 @@ impl Mailbox {
         let Ok((mut writer, result)) = result else {
             return Err(self.stop(Failure::WorkerLost));
         };
-        // A confirmed change cannot be erased, but observe loss while its
-        // receipt was queued before handing off work or an idle writer.
-        if matches!(&self.lane, Lane::Pending(step, _) if step.monitor_handoff()) && result.is_ok()
-        {
+        // Loss while the completion waited changes ownership, not the result.
+        if step.monitor_handoff(&result) {
             probe(&mut writer, Waker::noop());
         }
-        let Lane::Pending(step, _) = std::mem::replace(&mut self.lane, Lane::Ready(writer)) else {
-            unreachable!()
-        };
+        self.lane = Lane::Ready(writer);
         self.advance(step, result)
     }
 
@@ -705,8 +701,19 @@ impl Mailbox {
                 _ => Err(Failure::Inconsistent),
             };
         }
+        if matches!(step, Step::Start | Step::Select)
+            && let Err(error @ Failure::Refused(_)) = result
+        {
+            // No write was sent. Release any start reservation even if
+            // the lost claim also requires retiring this activation.
+            self.turn = None;
+            self.queue.hold_all();
+            if matches!(&self.lane, Lane::Ready(w) if w.is_fenced()) {
+                return Err(self.stop(error));
+            }
+            return Err(error);
+        }
         if matches!(step, Step::Select) {
-            // A local refusal leaves the old selection and activation intact.
             // A confirmed change retires the activation: never redirect a
             // delayed submission to the new branch, even after an ABA move.
             return match result {
@@ -714,7 +721,6 @@ impl Mailbox {
                     self.stop(Failure::Fenced);
                     Ok(Progress::Selected)
                 }
-                Err(error @ Failure::Refused(_)) => Err(error),
                 Err(error) => Err(self.stop(error)),
                 _ => Err(self.stop(Failure::Inconsistent)),
             };
@@ -732,11 +738,6 @@ impl Mailbox {
         let turn = self.turn.as_ref().expect("pending run");
         let run = turn.run;
         match (step, result) {
-            (Step::Start, Err(error @ Failure::Refused(_))) => {
-                self.turn = None;
-                self.queue.hold_all();
-                Err(error)
-            }
             (Step::Start, Ok(Outcome::Recorded)) => {
                 let entry_id = turn.start;
                 let delivered = self.reserved().map(|_| self.queue.deliver());

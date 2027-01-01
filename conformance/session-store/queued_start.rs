@@ -358,6 +358,7 @@ async fn observed_loss_blocks_the_next_reservation_or_work_but_not_confirmed_del
 #[tokio::test]
 async fn insufficient_recording_capacity_holds_without_a_phantom_run_or_bypass() -> Test {
     let mut m = open("queue_full", "unused".into()).await?;
+    let a = m.activation();
     let (id, other) = first(&mut m).await?;
     assert!(matches!(next(&mut m).await?, Progress::Ended { .. }));
     unresolved(&mut m, id);
@@ -367,6 +368,9 @@ async fn insufficient_recording_capacity_holds_without_a_phantom_run_or_bypass()
     ));
     assert!(m.turn.is_none() && m.reserved().is_none());
     assert_eq!(m.pending().filter(|p| p.held).count(), 2);
+    // Held input prevents closing, but the original address is still live.
+    let (c, _rx) = Connection::new();
+    assert_eq!(m.close_idle(&a, &c, 3), Err(Reject::Busy));
     assert!(matches!(m.take_writer(), Err(Reject::Busy)));
     m.discard(id)?;
     m.discard(other)?;
