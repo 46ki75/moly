@@ -1,7 +1,7 @@
 //! Receipt-gated mailbox transitions for synthetic saved turns. No Client
 //! transport, real activation or execution authority.
 use super::{Failure, Proposal, Reconciled, Refusal, Writer, probe, worker};
-use crate::core::{Connection, messages};
+use crate::core::{Connection, Server, messages};
 use moly_protocol::{
     ConnectionId, MessageId, MessageState, ModelCallId, ResolvedConfig, RunId,
     history::{
@@ -14,7 +14,10 @@ use moly_store_client::{Error, StoreClient};
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU64,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::Waker,
 };
 use tokio::task::JoinHandle;
@@ -140,6 +143,23 @@ pub(in crate::core) enum Progress {
     },
 }
 
+// Entry identity is scoped to the mailbox's binding and session. Only
+// relative order within the same Server incarnation is comparable.
+pub(in crate::core) struct AcceptedInput {
+    pub(in crate::core) entry_id: EntryId,
+    source: Arc<AtomicU64>,
+    position: Option<u64>,
+}
+
+impl AcceptedInput {
+    pub(in crate::core) fn compare(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        if !Arc::ptr_eq(&self.source, &other.source) {
+            return None;
+        }
+        Some(self.position?.cmp(&other.position?))
+    }
+}
+
 enum Used {
     Preempted,
     Submitted,
@@ -204,6 +224,8 @@ enum Lane {
 
 pub(in crate::core) struct Mailbox {
     activation: Activation,
+    input_order: Arc<AtomicU64>,
+    accepted: Vec<AcceptedInput>,
     controllers: HashSet<ConnectionId>,
     seen: HashMap<ConnectionId, HashMap<NonZeroU64, Used>>,
     turn: Option<Turn>,
@@ -237,7 +259,10 @@ impl std::fmt::Debug for Unavailable {
 impl Mailbox {
     // Only for a newly reconciled, idle writer. Never use stored messages
     // as submissions or continue an open run from history.
-    pub(in crate::core) fn new(mut writer: Writer) -> Result<Self, Unavailable> {
+    pub(in crate::core) fn on_server(
+        server: &Server,
+        mut writer: Writer,
+    ) -> Result<Self, Unavailable> {
         let refusal = writer.settled_selection().err();
         // The claim can be lost after extraction or during inspection.
         // Fence even a writer returned for a separate history refusal.
@@ -250,6 +275,8 @@ impl Mailbox {
         }
         Ok(Self {
             activation: Activation(Arc::default()),
+            input_order: server.0.input_order.clone(),
+            accepted: Vec::new(),
             controllers: HashSet::new(),
             seen: HashMap::new(),
             turn: None,
@@ -257,6 +284,11 @@ impl Mailbox {
             lane: Lane::Ready(Box::new(writer)),
             handoff: Waker::noop().clone(),
         })
+    }
+
+    // This activation only, never populated from history or reconciliation.
+    pub(in crate::core) fn accepted_inputs(&self) -> &[AcceptedInput] {
+        &self.accepted
     }
 
     pub(in crate::core) fn activation(&self) -> Activation {
@@ -674,7 +706,19 @@ impl Mailbox {
 
     // A confirmed start or steer is delivered even if cancellation or
     // observed Store loss at handoff prevents any subsequent work.
-    fn after_input(&mut self) -> Option<&mut Turn> {
+    fn accept_input(&mut self, entry_id: EntryId) -> Option<&mut Turn> {
+        // Order the acceptance here, before returning work or retiring the
+        // activation. Only the counter's modification order is shared;
+        // the mailbox owns the observations. Never wrap on exhaustion.
+        let position = self
+            .input_order
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .ok();
+        self.accepted.push(AcceptedInput {
+            entry_id,
+            source: self.input_order.clone(),
+            position,
+        });
         if matches!(&self.lane, Lane::Ready(writer) if writer.is_fenced()) {
             self.stop(Failure::Fenced);
             None
@@ -741,7 +785,9 @@ impl Mailbox {
             (Step::Start, Ok(Outcome::Recorded)) => {
                 let entry_id = turn.start;
                 let delivered = self.reserved().map(|_| self.queue.deliver());
-                let work = self.after_input().map(|turn| turn.work.child_token());
+                let work = self
+                    .accept_input(entry_id)
+                    .map(|turn| turn.work.child_token());
                 if let Some((input, config_revision, config)) = delivered {
                     Ok(Progress::Delivered {
                         entry_id,

@@ -168,8 +168,9 @@ async fn detaching_cannot_recycle_ids_or_make_a_denied_cancellation_effective() 
 
 #[tokio::test]
 async fn fences_are_single_use_and_scoped_even_at_the_identity_limit() -> Test {
+    let server = crate::core::Server::with_local_executor(None)?;
     let f = Fixture::seed(&[]).await?;
-    let mut m = Mailbox::new(f.open().await?)?;
+    let mut m = Mailbox::on_server(&server, f.open().await?)?;
     let a = m.activation();
     let (first, _rx) = Connection::new();
     let (second, _other) = Connection::new();
@@ -226,7 +227,8 @@ async fn fences_are_single_use_and_scoped_even_at_the_identity_limit() -> Test {
     assert_eq!(m.start(two, "x".into(), 7), Err(Reject::Reused));
 
     let mut w = m.take_writer()?;
-    let mut next = Mailbox::new(f.reopen(&mut w).await?)?;
+    let mut next = Mailbox::on_server(&server, f.reopen(&mut w).await?)?;
+    assert!(next.accepted_inputs().is_empty());
     let b = next.activation();
     allow(&mut next, &first)?;
     let fresh = target(&b, &first, 1);
@@ -253,6 +255,14 @@ async fn fences_are_single_use_and_scoped_even_at_the_identity_limit() -> Test {
         entries.iter().map(|e| e.timestamp_ms).collect::<Vec<_>>(),
         [3, 5, 9, 10]
     );
+    let ([prior], [new]) = (m.accepted_inputs(), next.accepted_inputs()) else {
+        return Err("expected one input per activation".into());
+    };
+    assert_eq!(
+        (prior.entry_id, new.entry_id),
+        (entries[0].id, entries[2].id)
+    );
+    assert_eq!(prior.compare(new), Some(std::cmp::Ordering::Less));
     assert!(entries[2].parent_id == Some(entries[1].id));
     assert_eq!(w.view.grant.guaranteed_commits, 99996);
     w.release().await?;

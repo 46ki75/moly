@@ -186,6 +186,8 @@ impl Connection {
 }
 struct Shared {
     id: ServerId,
+    #[cfg(test)]
+    input_order: Arc<std::sync::atomic::AtomicU64>,
     config: Mutex<ConfigSnapshot>,
     sessions: Mutex<HashMap<SessionId, mpsc::Sender<Command>>>,
     provider: Arc<ModelProvider>,
@@ -220,6 +222,8 @@ impl Server {
     ) -> Result<Self, ProtocolError> {
         Ok(Self(Arc::new(Shared {
             id: ServerId::new(),
+            #[cfg(test)]
+            input_order: Arc::default(),
             config: Mutex::new(ConfigSnapshot {
                 revision: 0,
                 config: None,

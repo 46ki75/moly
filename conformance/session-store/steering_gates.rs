@@ -102,6 +102,7 @@ impl SteerGate {
     }
 
     async fn steered(&mut self) -> Test<(EntryId, Option<ModelCallId>)> {
+        assert_eq!(self.m.accepted_inputs().len(), 1);
         let Progress::Steered {
             message_id,
             entry_id,
@@ -113,6 +114,8 @@ impl SteerGate {
         };
         assert_eq!((message_id, run), (self.id, self.run));
         self.delivered();
+        assert!(matches!(self.m.accepted_inputs(), [start, steer]
+            if steer.entry_id == entry_id && start.compare(steer) == Some(std::cmp::Ordering::Less)));
         assert!(self.m.working_messages(self.first).is_none());
         Ok((entry_id, call))
     }
@@ -289,6 +292,7 @@ async fn uncertain_steer_stays_reserved_until_explicit_settlement_without_resumi
         stopped(&mut t.m).await;
         assert_eq!(t.m.cancel_run(t.run, 40), Err(Reject::Fenced));
         assert!(t.m.reserved().is_none());
+        assert_eq!(t.m.accepted_inputs().len(), 1);
         if published {
             t.delivered();
         } else {
@@ -327,6 +331,7 @@ async fn seven_commits_defer_the_steer_but_eight_allow_a_steered_continuation() 
             assert_eq!(message_id, t.id);
             assert!(t.m.reserved().is_none());
             t.pending(false);
+            assert_eq!(t.m.accepted_inputs().len(), 1);
             (None, call)
         };
         assert_ne!(call, t.first);
