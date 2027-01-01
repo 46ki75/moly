@@ -62,7 +62,7 @@ impl Mailbox {
             Ok(Outcome::Resolved(outcome)) => outcome,
             Err(error) => {
                 if matches!(&self.lane, Lane::Ready(writer) if writer.ruled_out_publication()) {
-                    self.queue.hold_all();
+                    self.queue.hold_after_nonpublication();
                 }
                 return Err(self.stop(error));
             }
@@ -75,7 +75,7 @@ impl Mailbox {
                     MessageState::Delivered { run_id }
                 }
                 Reconciled::NotPublished => {
-                    self.queue.hold_all();
+                    self.queue.hold_after_nonpublication();
                     MessageState::Held
                 }
                 Reconciled::Reloaded => return Err(self.stop(Failure::Inconsistent)),

@@ -362,13 +362,17 @@ public cancellation permission.
 
 Confirming a queued start consumes its reservation even if no work can
 follow. Definite nonpublication holds the input and stops automatic delivery;
-an uncertain receipt leaves it reserved. The stopped mailbox keeps its
-writer and reuses the worker slot for explicit reconciliation without
-requiring the user to discard held input. An unchanged exclusive base can
-rule out publication even if a later read fails. Hold the input in that
-case but keep the writer fenced. Even a recovered delivery cannot signal
-work or revive the mailbox. Pending or held input blocks ordinary
-writer extraction and remains volatile.
+an uncertain receipt leaves it reserved. When the mailbox stops during
+a queued start or steer, it immediately holds every other pending message
+without its send-time configuration. Only the unresolved message cannot
+be discarded. The pending order stays the same if it later becomes held.
+
+If the writer survives, the stopped mailbox reuses its worker slot for
+explicit reconciliation without requiring the user to discard held input.
+An unchanged exclusive base can rule out publication even if a later read
+fails. Hold the input in that case but keep the writer fenced. Even a
+recovered delivery cannot signal work or revive the mailbox. Pending or
+held input blocks ordinary writer extraction and remains volatile.
 
 The test-only mailbox also serializes explicit
 [execution-head changes](session-store.md#what-survives). The host supplies

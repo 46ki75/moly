@@ -17,6 +17,14 @@ struct SteerGate {
 }
 
 async fn checking_steer(scenario: &str, marker: Option<&Path>) -> Test<SteerGate> {
+    Ok(checking_queue(scenario, marker, &[]).await?.0)
+}
+
+async fn checking_queue(
+    scenario: &str,
+    marker: Option<&Path>,
+    extra: &[MessageMode],
+) -> Test<(SteerGate, Vec<MessageId>)> {
     let (executor, _out) = Connection::new();
     let (mut m, listener, run, first) = proposed(scenario, marker, &executor).await?;
     drop(intent(&mut m, &listener).await?);
@@ -33,7 +41,16 @@ async fn checking_steer(scenario: &str, marker: Option<&Path>) -> Test<SteerGate
         expected_run_id: Some(run),
     };
     let (sender, _rx) = Connection::new();
-    let id = m.enqueue(&m.activation(), &sender, request, config()?)?;
+    let id = m.enqueue(&m.activation(), &sender, request.clone(), config()?)?;
+    let mut others = Vec::new();
+    for &mode in extra {
+        let sibling = MessageSend {
+            mode,
+            expected_run_id: (mode == MessageMode::Steer).then_some(run),
+            ..request.clone()
+        };
+        others.push(m.enqueue(&m.activation(), &sender, sibling, config()?)?);
+    }
     let lease = dispatch.lease.clone();
     let returned = dispatch.returned(Ok(ToolResult {
         lease,
@@ -48,14 +65,17 @@ async fn checking_steer(scenario: &str, marker: Option<&Path>) -> Test<SteerGate
     let preview_loss = observe(&mut m);
     assert!(matches!(next(&mut m).await?, Progress::CheckingSteer(i) if i == id));
     assert!(m.reserved().is_none() && m.working_messages(first).is_none());
-    Ok(SteerGate {
-        m,
-        listener,
-        run,
-        first,
-        id,
-        preview_loss,
-    })
+    Ok((
+        SteerGate {
+            m,
+            listener,
+            run,
+            first,
+            id,
+            preview_loss,
+        },
+        others,
+    ))
 }
 
 impl SteerGate {
@@ -283,6 +303,69 @@ async fn loss_at_steer_handoff_delivers_once_without_continuation_or_end() -> Te
     let evidence = h.inspect()?;
     assert_eq!(evidence.open_run, Some(h.entries[0].id));
     assert!(evidence.unacknowledged.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_uncertain_steer_holds_other_steers_and_follow_ups_before_collection() -> Test {
+    use MessageMode::{FollowUp, Steer};
+    let dir = tempfile::tempdir()?;
+    for scenario in ["lose_steer", "miss_steer"] {
+        let marker = dir.path().join(scenario);
+        let (mut t, others) = checking_queue(scenario, Some(&marker), &[FollowUp, Steer]).await?;
+        let [follow, second] = others[..] else {
+            return Err("expected two more messages".into());
+        };
+        assert!(matches!(next(&mut t.m).await?, Progress::SavingSteer(i) if i == t.id));
+        let gate = timeout(LIMIT, child::cancel(t.m.next(), &t.listener)).await??;
+        let pending = |m: &Mailbox, held| {
+            assert_eq!(m.reserved(), Some(t.id));
+            assert_eq!(
+                m.pending()
+                    .map(|p| (p.message_id, p.held, p.expected_run_id))
+                    .collect::<Vec<_>>(),
+                [
+                    (t.id, false, Some(t.run)),
+                    (second, held, Some(t.run)),
+                    (follow, held, None),
+                ]
+            );
+        };
+        pending(&t.m, false);
+        drop(gate);
+        abandon_after_ready(t.m.next()).await?;
+        pending(&t.m, true);
+        assert_eq!(
+            t.m.discard(t.id).expect_err("reserved").code,
+            "delivery_unresolved"
+        );
+        t.m.discard(second)?;
+        assert!(matches!(
+            buffered(&mut t.m).await,
+            Err(Failure::Store(Error::Uncertain))
+        ));
+        t.m.reconcile(None)?;
+        assert!(t.m.pending().any(|p| p.message_id == follow && p.held));
+        t.m.discard(follow)?;
+        t.unresolved();
+        let published = scenario == "lose_steer";
+        let expected = if published {
+            MessageState::Delivered { run_id: t.run }
+        } else {
+            MessageState::Held
+        };
+        assert!(
+            matches!(next(&mut t.m).await?, Progress::Settled { delivery, .. }
+            if delivery == Some((t.id, expected)))
+        );
+        if published {
+            t.delivered();
+        } else {
+            t.pending(true);
+            t.m.discard(t.id)?;
+        }
+        t.m.take_writer()?.release().await?;
+    }
     Ok(())
 }
 

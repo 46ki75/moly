@@ -53,7 +53,7 @@ def main():
     loss = {"lose_start": 1, "lose_answer": 2, "lose_end": 3, "lose_cancel": 2,
             "refuse_start": 1, "miss_end": 3, "lose_failed": 2, "miss_failed": 2,
             "lose_queued": 4, "miss_queued": 4, "miss_queued_page": 4,
-            "base_queued_eof": 4, "retry_queued_eof": 4}.get(scenario)
+            "base_queued_eof": 4, "retry_queued_eof": 4, "advanced_queued": 4}.get(scenario)
     close_at = {"stdout_loss": 1, "cancel_eof": 2, "failed_eof": 2, "queue_end_eof": 3,
                 "queue_full_eof": 3, "queue_start_eof": 4, "retry_queued_eof": 4}.get(scenario)
     capacity = 6 if "queue" in scenario else 3
@@ -86,8 +86,15 @@ def main():
                              created_at_ms=0, scope="full_tree"))
     view = dict(session_id=session, revision=str(len(ids)), count=len(ids),
                 head=ids[-1] if ids else None)
+    if retry and scenario == "advanced_queued":
+        # A successor selected the root instead of publishing the queued start.
+        # The original writer has never reacquired at revision three.
+        view.update(count=3, head=None)
     reply(rpc, header=header, claim=claim, guaranteed_commits=capacity - len(ids),
           summary=dict(availability="in_use", **view))
+    if retry and scenario == "advanced_queued":
+        sys.stdin.buffer.read(1)
+        return
     read = peer["read_page"](view, 0)
     if retry and scenario == "miss_queued_page" and not lost_retry:
         marker.with_suffix(".retry").touch()
