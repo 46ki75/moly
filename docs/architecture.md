@@ -176,13 +176,19 @@ count before reading even the empty page. A later commit selecting the
 empty root still disqualifies the session. The returned idle writer is not
 permission to accept input; the actual recording budget still applies.
 
-Keep the creation owner through settlement. Dropping a wait does not
-abandon either worker. Distinguish nondispatch, unconfirmed creation
-(including a lost first worker), and confirmed creation without a fresh
-writer. A loss observed at handoff prevents returning the writer. These
-failures do not trigger retry, deletion or resumption. Unlike a commit
-at a superseded base, a creation retry could still publish. There is no
-creation reconciliation or live shutdown supervisor here.
+Keep the creation owner outside Client tasks. The host must drive
+`wait` to completion, but can drop and repeat that wait without losing
+either worker or its result. Even a completed wait inside a canceled
+join leaves the writer or failure with the owner. The host takes the
+result once, synchronously, and must retain any writer it receives.
+Check for channel loss both when collecting the worker result and when
+handing over the writer. Neither check proves continued ownership.
+
+Distinguish nondispatch, unconfirmed creation (including a lost first
+worker), and confirmed creation without a fresh writer. These failures
+do not trigger retry, deletion or resumption. Unlike a commit at a
+superseded base, a creation retry could still publish. This in-memory
+owner provides neither crash reconciliation nor live shutdown supervision.
 
 The writer previews each new commit and updates its view and remaining
 guarantee only on a matching durable receipt. Losing the channel fences

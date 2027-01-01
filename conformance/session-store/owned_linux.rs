@@ -4,7 +4,7 @@ use super::super::{
     live::{entry, grant, id, run},
 };
 use super::creation::{Association, Creation};
-use super::peer::{EXECUTION, configure};
+use super::peer::{EXECUTION, configure, handoff::abandon_after_ready};
 use super::recovery::{Decision, Selection};
 use super::{Failure, Writer};
 use crate::core::Server;
@@ -43,7 +43,8 @@ async fn fresh_creation_returns_only_the_exclusive_empty_writer()
         let pin =
             Association::prepare(&server, |path| (path == EXECUTION).then(|| "tree-A".into()))?;
         let mut creation = Creation::begin(&server, pin, Fixture::binding(&root), None, time)?;
-        let mut writer = creation.finish().await?;
+        abandon_after_ready(creation.wait()).await?;
+        let mut writer = creation.take_result()?;
         let header = &writer.view.recording.history.header;
         assert_eq!(header.created_at_ms, time);
         assert!(header.name.is_none() && header.forked_from.is_none());
@@ -91,7 +92,8 @@ async fn fresh_creation_is_discoverable_only_under_its_original_exact_key_or_all
     assert_eq!(key.len(), MAX_WORKSPACE_BYTES);
     let pin = Association::prepare(&server, |path| (path == EXECUTION).then(|| key.clone()))?;
     let mut creation = Creation::begin(&server, pin, Fixture::binding(&root), None, 0)?;
-    let mut writer = creation.finish().await?;
+    creation.wait().await;
+    let mut writer = creation.take_result()?;
     let fixture = Fixture {
         root,
         session_id: writer.view.grant.summary.session_id,

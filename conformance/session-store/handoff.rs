@@ -25,6 +25,25 @@ impl Signal {
     }
 }
 
+// The join has buffered the completed wait, but its other branch is still
+// pending when the caller goes away. Only the creation owner survives.
+pub(in crate::core::recording::owned) async fn abandon_after_ready<T>(
+    wait: impl Future<Output = T>,
+) -> Test {
+    let (done, ready) = tokio::sync::oneshot::channel();
+    let completed = async {
+        let output = wait.await;
+        done.send(()).expect("completion signal");
+        output
+    };
+    let join = async { tokio::join!(completed, std::future::pending::<()>()) };
+    tokio::select! {
+        _ = join => panic!("unexpected join completion"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(15), ready) => result??,
+    }
+    Ok(())
+}
+
 /// Caller bounds the whole handoff with a timeout.
 pub(in crate::core::recording::owned) async fn close_queued<T>(
     job: &mut JoinHandle<T>,
