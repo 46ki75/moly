@@ -4,7 +4,7 @@ use moly_protocol::history::v2::{ConversationHistory, Disposition, EntryData, Hi
 use moly_protocol::history::{HistoryError, ProviderData};
 use serde_json::json;
 
-fn entry(history: &ConversationHistory, sequence: u64) -> &HistoryEntry {
+pub(super) fn entry(history: &ConversationHistory, sequence: u64) -> &HistoryEntry {
     history
         .entries
         .iter()
@@ -12,7 +12,7 @@ fn entry(history: &ConversationHistory, sequence: u64) -> &HistoryEntry {
         .expect("fixture entry")
 }
 
-fn entry_mut(history: &mut ConversationHistory, sequence: u64) -> &mut HistoryEntry {
+pub(super) fn entry_mut(history: &mut ConversationHistory, sequence: u64) -> &mut HistoryEntry {
     history
         .entries
         .iter_mut()
@@ -20,7 +20,7 @@ fn entry_mut(history: &mut ConversationHistory, sequence: u64) -> &mut HistoryEn
         .expect("fixture entry")
 }
 
-fn fixture(last: u64, head: Option<u64>) -> ConversationHistory {
+pub(super) fn fixture(last: u64, head: Option<u64>) -> ConversationHistory {
     let mut history =
         ConversationHistory::from_jsonl(include_str!("runs.jsonl")).expect("v2 fixture");
     history.entries.retain(|e| e.sequence <= last);
@@ -30,7 +30,7 @@ fn fixture(last: u64, head: Option<u64>) -> ConversationHistory {
 
 // Pin promotion and correlation independently of the projection's traversal.
 // Compare payloads without including their contents in failure diagnostics.
-fn assert_projection(history: &ConversationHistory, sequences: &[u64], calls: &[&str]) {
+pub(super) fn assert_projection(history: &ConversationHistory, sequences: &[u64], calls: &[&str]) {
     let candidate = project(history).expect("settled boundary");
     assert_eq!(candidate.session_id, history.header.session_id);
     assert_eq!(candidate.revision, history.selection.revision);
