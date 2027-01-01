@@ -122,6 +122,50 @@ async fn repeated_text_links_each_live_input_to_its_own_reopened_source() -> Tes
 }
 
 #[tokio::test]
+async fn model_failure_after_steering_retains_tool_evidence_but_projects_only_users() -> Test {
+    let mut t = trial().await?;
+    let first = t.call;
+    let id = t.send(input(&t.f, Steer, "first", Some(t.run)), config()?)?;
+    let later = t.send(input(&t.f, Steer, "later", None), config()?)?;
+    let d = t.dispatch(&["echo"]).await?;
+    for call in [None, Some(first)] {
+        assert_eq!(t.m.model_failed(t.run, call, 3), Err(Reject::Stale));
+    }
+    t.reply(d, json!(1)).await?;
+    t.preview(id).await?;
+    let steer = t.receive_steer(id).await?;
+    assert_eq!(t.m.model_failed(t.run, Some(first), 4), Err(Reject::Stale));
+    assert_eq!(t.m.model_failed(t.run, None, 4), Err(Reject::Stale));
+    assert!(t.m.working_messages(t.call).is_some() && !t.work.is_cancelled());
+    t.m.model_failed(t.run, Some(t.call), 5)?;
+    assert!(t.m.working_messages(t.call).is_none() && t.work.is_cancelled());
+    assert_eq!(t.propose(&["echo"]), Err(Reject::Stale));
+    t.ended(Disposition::Failed).await?;
+    assert!(t.m.reserved().is_none() && t.m.pending().any(|p| p.message_id == later && p.held));
+    t.m.discard(later)?;
+
+    let mut w = t.reopen().await?;
+    let h = &w.view.recording.history;
+    assert_eq!(h.entries.len(), 7);
+    assert!(
+        matches!(&h.entries[4].data, EntryData::ToolResult { dispatch_id, output }
+        if *dispatch_id == h.entries[3].id && *output == json!(1))
+    );
+    assert_eq!(h.entries[5].id, steer);
+    assert_eq!(h.entries[6].timestamp_ms, 5);
+    assert!(matches!(h.entries[6].data, EntryData::End {
+        run_id, disposition: Disposition::Failed
+    } if run_id == t.start));
+    let view = project(h).expect("settled");
+    assert!(matches!(view.messages.as_slice(), [
+        ModelMessage::User { text: x }, ModelMessage::User { text: y }
+    ] if x == "x" && y == "first"));
+    assert!(view.users.iter().map(|u| u.entry.id).eq([t.start, steer]));
+    w.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn only_a_confirmed_steer_enters_the_run_after_the_full_batch() -> Test {
     let mut t = trial().await?;
     // The deliberately unusable send-time binding cannot replace this run's configuration.

@@ -422,6 +422,64 @@ async fn insufficient_recording_capacity_holds_without_a_phantom_run_or_bypass()
 }
 
 #[tokio::test]
+async fn an_unconfirmed_model_failure_holds_the_queue_through_reconciliation() -> Test {
+    let dir = tempfile::tempdir()?;
+    for (scenario, expected) in [
+        ("lose_failed", Reconciled::Published),
+        ("miss_failed", Reconciled::NotPublished),
+    ] {
+        let marker = dir.path().join(scenario);
+        let mut m = open(scenario, marker.to_str().ok_or("marker")?.into()).await?;
+        let (c, _rx) = Connection::new();
+        m.start(
+            Submission {
+                activation: &m.activation(),
+                connection: &c,
+                id: NonZeroU64::MIN,
+            },
+            "fixture".into(),
+            10,
+        )?;
+        let Progress::Accepted {
+            run,
+            work: Some(work),
+            entry_id,
+        } = next(&mut m).await?
+        else {
+            return Err("missing acceptance".into());
+        };
+        let id = add(&mut m, &c, "queued")?;
+        c.close();
+        m.disconnect(&c);
+        m.model_failed(run, None, 20)?;
+        assert!(work.is_cancelled() && m.reserved().is_none());
+        abandon_after_ready(m.next()).await?;
+        assert_eq!(m.reconcile(None), Err(Reject::Busy));
+        assert!(matches!(
+            buffered(&mut m).await,
+            Err(Failure::Store(Error::Uncertain))
+        ));
+        assert!(m.pending().any(|p| p.message_id == id && p.held));
+        assert_eq!(m.model_failed(run, None, 21), Err(Reject::Fenced));
+        m.reconcile(None)?;
+        assert!(matches!(next(&mut m).await?, Progress::Settled {
+            outcome, delivery: None
+        } if outcome == expected));
+        stopped(&mut m).await;
+        assert!(matches!(m.accepted_inputs(), [a] if a.entry_id == entry_id));
+        assert!(m.reserved().is_none() && m.pending().any(|p| p.message_id == id && p.held));
+        m.discard(id)?;
+        let mut w = m.take_writer()?;
+        assert_eq!(
+            w.inspect_recovery()?.is_some(),
+            expected == Reconciled::NotPublished
+        );
+        w.release().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn held_text_does_not_have_to_be_discarded_to_reconcile_a_terminal_write() -> Test {
     let dir = tempfile::tempdir()?;
     for scenario in ["lose_end", "miss_end"] {

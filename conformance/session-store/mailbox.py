@@ -45,12 +45,14 @@ def close_output():
 
 def main():
     session, scenario, argument, *extra = sys.argv[1:]
-    early_end = "failed" if scenario == "failed_eof" else None
-    if scenario in {"cancel", "cancel_eof", "lose_cancel", "refuse_start"}:
+    early_end = None
+    if scenario in {"failed", "failed_eof", "lose_failed", "miss_failed"}:
+        early_end = "failed"
+    elif scenario in {"cancel", "cancel_eof", "lose_cancel", "refuse_start"}:
         early_end = "cancelled"
     loss = {"lose_start": 1, "lose_answer": 2, "lose_end": 3, "lose_cancel": 2,
-            "refuse_start": 1, "miss_end": 3, "lose_queued": 4,
-            "miss_queued": 4, "miss_queued_page": 4,
+            "refuse_start": 1, "miss_end": 3, "lose_failed": 2, "miss_failed": 2,
+            "lose_queued": 4, "miss_queued": 4, "miss_queued_page": 4,
             "base_queued_eof": 4, "retry_queued_eof": 4}.get(scenario)
     close_at = {"stdout_loss": 1, "cancel_eof": 2, "failed_eof": 2, "queue_end_eof": 3,
                 "queue_full_eof": 3, "queue_start_eof": 4, "retry_queued_eof": 4}.get(scenario)
@@ -67,7 +69,7 @@ def main():
     if retry:
         operation, *ids = marker.read_text().split()
         assert len(ids) == loss
-        if scenario in {"refuse_start", "miss_end", "miss_queued", "miss_queued_page",
+        if scenario in {"refuse_start", "miss_end", "miss_failed", "miss_queued", "miss_queued_page",
                         "base_queued_eof"}:
             ids.pop()  # Reacquisition at the old base proves nonpublication.
     lost_retry = retry and marker.with_suffix(".retry").exists()
@@ -140,7 +142,7 @@ def main():
         if retry and scenario == "lose_queued" and not lost_retry:
             marker.with_suffix(".retry").touch()
             return
-        if (scenario == "cancel" or n == close_at or (scenario == "complete" and n > 1)
+        if (scenario in {"cancel", "failed"} or n == close_at or (scenario == "complete" and n > 1)
                 or (scenario == "queue" and n >= 3)):
             peer["block"]()
         reply(rpc, session_id=session, operation_id=operation,

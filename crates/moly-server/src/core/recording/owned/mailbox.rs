@@ -612,6 +612,20 @@ impl Mailbox {
         Ok(())
     }
 
+    // Trusted host notification, not a Client request. There is no
+    // answer to validate or record. Decide failure now, report it only
+    // after the end receipt. Never accept Provider error details here.
+    pub(in crate::core) fn model_failed(
+        &mut self,
+        run: RunId,
+        call: Option<ModelCallId>,
+        time: u64,
+    ) -> Result<(), Reject> {
+        self.current_model(run, call)?.take();
+        self.end(Disposition::Failed, time);
+        Ok(())
+    }
+
     // A trusted host supplies an MPP-decoded (frame/depth bounded)
     // final model result and its provenance.
     // Submission for validation is NOT the completion decision.
@@ -623,15 +637,7 @@ impl Mailbox {
         attribution: Attribution,
         time: u64,
     ) -> Result<(), Reject> {
-        self.check_work()?;
-        if !matches!(self.lane, Lane::Ready(_))
-            || !self
-                .turn
-                .as_ref()
-                .is_some_and(|t| t.run == run && t.tools.is_none())
-        {
-            return Err(Reject::Stale);
-        }
+        self.current_model(run, None)?;
         let data = EntryData::Assistant {
             text: Some(text),
             tool_calls: Vec::new(),

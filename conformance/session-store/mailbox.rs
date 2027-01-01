@@ -211,7 +211,9 @@ async fn freeze(mailbox: &mut Mailbox) -> Test<RunId> {
     };
     assert!(!work.is_cancelled());
     answer(mailbox, run)?;
+    assert_eq!(mailbox.model_failed(run, None, 31), Err(Reject::Stale));
     assert!(matches!(next(mailbox).await?, Progress::Frozen));
+    assert_eq!(mailbox.model_failed(run, None, 32), Err(Reject::Stale));
     assert!(work.is_cancelled());
     Ok(run)
 }

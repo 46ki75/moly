@@ -44,7 +44,8 @@ def records(ids, scenario):
             data = dict(kind="steer", text="queued")
         else:
             time = 40
-            data = dict(kind="end", run_id=ids[0], disposition="cancelled")
+            disposition = "failed" if scenario == "failed_eof" else "cancelled"
+            data = dict(kind="end", run_id=ids[0], disposition=disposition)
         entry = dict(type="entry", id=identity, parent_id=ids[n - 2] if n > 1 else None,
                      sequence=n, timestamp_ms=time, data=data)
         entries.append(json.dumps(entry, separators=(",", ":")))
@@ -54,7 +55,8 @@ def records(ids, scenario):
 def main():
     session, scenario, _port, *args = sys.argv[1:]
     uncertain = {"lose_result": 5, "miss_result": 5, "lose_steer": 6, "miss_steer": 6}.get(scenario)
-    close_at = {"dispatch_loss": 4, "result_loss": 5, "preview_loss": 5, "steer_loss": 6}.get(scenario)
+    close_at = {"dispatch_loss": 4, "result_loss": 5, "preview_loss": 5,
+                "steer_loss": 6, "failed_eof": 6}.get(scenario)
     last = {"unanswered": 5, "full": 3}.get(scenario, 7 if scenario in STEER else 6)
     marker = Path(args[0]) if uncertain else None
     retry = marker is not None and marker.exists()
@@ -102,7 +104,7 @@ def main():
                               base_revision=str(n - 1), revision=str(n), head=ids[-1],
                               entries=records(ids, scenario)[-1:])
         if not retry and n >= 4:
-            block()  # Intent, result, optional steer and cancelled end, before each receipt.
+            block()  # Intent, result, optional steer and end, before each receipt.
             if n == uncertain:
                 assert all(str(UUID(i)) == i for i in [operation, *ids])
                 marker.write_text(" ".join([operation, *ids]))
