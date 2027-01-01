@@ -26,7 +26,7 @@ impl Signal {
 }
 
 // The join has buffered the completed wait, but its other branch is still
-// pending when the caller goes away. Only the creation owner survives.
+// pending when the caller goes away. Only the operation owner survives.
 pub(in crate::core::recording::owned) async fn abandon_after_ready<T>(
     wait: impl Future<Output = T>,
 ) -> Test {

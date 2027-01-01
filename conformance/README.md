@@ -263,7 +263,10 @@ The same command exercises [saved turn cancellation](session-store/mailbox.rs).
 A [scripted child](session-store/mailbox.py) holds individual receipts or
 loses replies. [Accepted-run cases](session-store/accepted.rs) distinguish
 Client cancellation from internal control across direct and queued
-receipts. Attachment and permission changes are synthetic, not authentication
+receipts. [Local ordering](session-store/input_order.rs) separates worker
+completion, mailbox acceptance and loss of a buffered report. It checks
+Server isolation and counter exhaustion, not durable recency.
+Attachment and permission changes are synthetic, not authentication
 tests. [Linux cases](session-store/mailbox_linux.rs) check the
 private mailbox against real JSONL processes, including early cancellation,
 identity exhaustion, activation changes, scheduling and restored context.

@@ -471,7 +471,7 @@ impl Mailbox {
                 // Never install the send-time configuration in this run.
                 let (input, _, _) = self.queue.deliver();
                 let id = run.active.id;
-                let call = self.after_input().map(|turn| {
+                let call = self.accept_input(entry_id).map(|turn| {
                     run.active.messages.push(ModelMessage::User {
                         text: input.message,
                     });

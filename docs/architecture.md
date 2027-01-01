@@ -286,6 +286,20 @@ records within the bound session, not across Stores or copies. This
 in-memory observation is separate from later reconciliation; it is not a
 durable record of acceptance or proof that a Client was notified.
 
+For this proof, the mailbox retains those entry IDs in acceptance order
+for its own activation, at most one per new user entry. A checked counter
+shared by clones of the same Agent Server orders acceptances across its
+mailboxes. Assign the position when consuming the validated receipt, before
+issuing work or retiring the activation. A worker may finish earlier;
+an enclosing wait may collect the report out of order or drop it entirely.
+Different Servers and exhausted positions are incomparable. Exhaustion
+does not erase acceptance or wrap the counter.
+
+Reopening starts with no local observations. Settlement can resolve
+a queued delivery without witnessing the original acceptance. These
+observations do not establish a complete snapshot, survive a restart,
+or suffice for title publication or `--continue`.
+
 The mailbox owns one writer, either idle or in one worker. The join handle
 ties a completion to the pending step; no second turn can replace it.
 Poll the completion or idle loss alongside requests. Dropping the wait

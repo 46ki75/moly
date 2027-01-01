@@ -215,6 +215,7 @@ async fn only_a_confirmed_end_reserves_and_only_a_confirmed_start_delivers() -> 
     assert_eq!(m.cancel_run(reserved, 40)?, Cancellation::Stopping);
     unresolved(&mut m, id);
     still_waiting(&mut m).await;
+    assert_eq!(m.accepted_inputs().len(), 1);
     drop(input);
     let snapshot = config()?;
     assert!(matches!(next(&mut m).await?, Progress::Delivered {
@@ -222,6 +223,8 @@ async fn only_a_confirmed_end_reserves_and_only_a_confirmed_start_delivers() -> 
     } if message_id == id && entry_id == start && run == reserved
         && config_revision == snapshot.revision
         && Some(config.as_ref()) == snapshot.config.as_ref()));
+    assert!(matches!(m.accepted_inputs(), [first, second]
+        if second.entry_id == start && first.compare(second) == Some(std::cmp::Ordering::Less)));
     assert_eq!(m.reserved(), None);
     assert_eq!(m.discard(id).expect_err("delivered").code, "not_pending");
     let cancelled = timeout(LIMIT, child::cancel(m.next(), &listener)).await??;
@@ -351,6 +354,7 @@ async fn observed_loss_blocks_the_next_reservation_or_work_but_not_confirmed_del
         let w = m.take_writer()?;
         assert!(w.is_fenced() && w.pending.is_none());
         assert_eq!(w.view.entries.len(), if during_end { 3 } else { 4 });
+        assert_eq!(m.accepted_inputs().len(), if during_end { 1 } else { 2 });
     }
     Ok(())
 }
@@ -367,6 +371,7 @@ async fn insufficient_recording_capacity_holds_without_a_phantom_run_or_bypass()
         Err(Failure::Refused(Refusal::Capacity))
     ));
     assert!(m.turn.is_none() && m.reserved().is_none());
+    assert_eq!(m.accepted_inputs().len(), 1);
     assert_eq!(m.pending().filter(|p| p.held).count(), 2);
     // Held input prevents closing, but the original address is still live.
     let (c, _rx) = Connection::new();
@@ -509,6 +514,8 @@ async fn a_lost_queued_receipt_requires_the_stopped_writers_exact_outcome() -> T
             if message_id == id && state == expected)
         );
         assert_eq!(m.reserved(), None);
+        // Even a verified publication settles the reservation only.
+        assert_eq!(m.accepted_inputs().len(), 1);
         assert_eq!(m.pending().count(), if published { 1 } else { 2 });
         assert!(m.pending().all(|p| p.held));
         stopped(&mut m).await;

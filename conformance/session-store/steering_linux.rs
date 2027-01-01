@@ -91,6 +91,18 @@ async fn repeated_text_links_each_live_input_to_its_own_reopened_source() -> Tes
     let view = project(history).expect("settled");
     assert_eq!(view.session_id, t.f.session_id);
     assert_eq!(view.users.len(), ids.len());
+    let accepted = t.m.accepted_inputs();
+    assert!(
+        accepted
+            .iter()
+            .map(|input| input.entry_id)
+            .eq(ids.iter().copied())
+    );
+    assert!(
+        accepted
+            .windows(2)
+            .all(|pair| pair[0].compare(&pair[1]) == Some(std::cmp::Ordering::Less))
+    );
     for ((source, receipt), (position, index)) in
         view.users
             .iter()

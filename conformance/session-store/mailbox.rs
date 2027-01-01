@@ -25,12 +25,25 @@ const LIMIT: Duration = Duration::from_secs(15);
 mod accepted;
 #[path = "idle_close.rs"]
 mod idle_close;
+#[path = "input_order.rs"]
+mod input_order;
 #[path = "queued_start.rs"]
 mod queued_start;
 #[path = "selection.rs"]
 mod selection;
 #[path = "tool_gates.rs"]
 mod tool_gates;
+
+// Single-mailbox fixtures get an isolated order domain. To compare
+// acceptances, construct mailboxes on the same Server explicitly.
+impl Mailbox {
+    pub(in crate::core::recording::owned) fn new(
+        writer: Writer,
+    ) -> Result<Self, super::Unavailable> {
+        let server = crate::core::Server::with_local_executor(None).expect("fixture server");
+        Self::on_server(&server, writer)
+    }
+}
 
 pub(in crate::core::recording::owned) fn allow(
     m: &mut Mailbox,
@@ -52,6 +65,14 @@ async fn open_with_marker(
     argument: String,
     marker: Option<&std::path::Path>,
 ) -> Test<Mailbox> {
+    Ok(Mailbox::new(writer(scenario, argument, marker).await?)?)
+}
+
+async fn writer(
+    scenario: &str,
+    argument: String,
+    marker: Option<&std::path::Path>,
+) -> Test<Writer> {
     let session = SessionId::new();
     let mut command = child::fixture("mailbox.py").await?;
     command
@@ -66,7 +87,7 @@ async fn open_with_marker(
         options: json!({}),
         durability: Durability::ProcessCrash,
     };
-    Ok(Mailbox::new(Writer::open(binding, None, session).await?)?)
+    Ok(Writer::open(binding, None, session).await?)
 }
 
 async fn gated(scenario: &str) -> Test<(Mailbox, TcpListener)> {
@@ -333,6 +354,8 @@ async fn ownership_loss_while_a_receipt_is_queued_preserves_input_without_work()
     let writer = mailbox.take_writer()?;
     assert!(writer.is_fenced() && writer.pending.is_none());
     assert_eq!(writer.view.entries.len(), 1);
+    assert!(matches!(mailbox.accepted_inputs(), [input]
+        if input.entry_id == writer.view.recording.history.entries[0].id));
     Ok(())
 }
 
@@ -434,6 +457,7 @@ async fn lost_replies_fence_the_exact_write_until_explicit_reconciliation() -> T
             Err(Failure::Fenced)
         ));
 
+        assert_eq!(mailbox.accepted_inputs().len(), usize::from(confirmed != 0));
         let writer = mailbox.take_writer()?;
         assert!(writer.is_fenced());
         assert_eq!(writer.view.entries.len(), confirmed);
