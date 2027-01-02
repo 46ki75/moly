@@ -1,12 +1,12 @@
 //! Test-only workspace review for one authorized, immutable proposal.
-use super::{Invocation, Workspace, workspace_key};
+use super::{Workspace, review::Failure, workspace_key};
 use moly_client::protocol::SessionId;
 use std::io::{self, Write};
 
 #[path = "../../../../conformance/session-store/cli_location.rs"]
 mod tests;
 
-enum Intent<'a> {
+pub(super) enum Intent<'a> {
     Inspect,
     Continue {
         session: SessionId,
@@ -16,43 +16,21 @@ enum Intent<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum Original<'a> {
+pub(super) enum Original<'a> {
     Known(Workspace<'a>),
     UnknownDirectory { group: Option<&'a str> },
 }
 
-#[derive(Debug, thiserror::Error)]
-enum Failure {
-    #[error("saved sessions unavailable in this mode")]
-    Mode,
-    #[error("invalid session or workspace information")]
-    Invalid,
-    #[error("could not display the proposed workspace")]
-    Output,
-    #[error("could not read workspace confirmation")]
-    Input,
-    #[error("workspace change not confirmed")]
-    Unconfirmed,
-}
-
-impl Invocation {
-    /// Checks only the location prompt. Success is not execution authority.
-    fn check_location(
-        &self,
-        intent: Intent<'_>,
-        out: &mut impl Write,
-        confirm: impl FnOnce() -> io::Result<Option<bool>>,
-    ) -> Result<(), Failure> {
-        if !matches!(self, Self::Server) {
-            return Err(Failure::Mode);
-        }
+impl Intent<'_> {
+    /// Return whether this proposal required a prompt.
+    pub(super) fn write_prompt(&self, out: &mut impl Write) -> Result<bool, Failure> {
         let Intent::Continue {
             session,
             original,
             proposed,
-        } = intent
+        } = *self
         else {
-            return Ok(());
+            return Ok(false);
         };
 
         // The host supplies exact Server paths, not Client-local paths to resolve.
@@ -71,14 +49,11 @@ impl Invocation {
             return Err(Failure::Invalid);
         }
         if matches!(original, Original::Known(old) if old == proposed) {
-            return Ok(());
+            return Ok(false);
         }
 
         prompt(session, original, proposed, out).map_err(|_| Failure::Output)?;
-        match confirm().map_err(|_| Failure::Input)? {
-            Some(true) => Ok(()),
-            Some(false) | None => Err(Failure::Unconfirmed),
-        }
+        Ok(true)
     }
 }
 
@@ -108,6 +83,5 @@ fn prompt(
         "Proposed Agent Server directory \"{}\" (group \"{}\"). Confirm this location? [y/N]",
         proposed.directory.escape_default(),
         proposed.group.escape_default(),
-    )?;
-    out.flush()
+    )
 }
