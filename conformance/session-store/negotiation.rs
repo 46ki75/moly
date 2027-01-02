@@ -202,6 +202,30 @@ fn envelope_and_phase_checks_precede_parameters() {
     );
 }
 
+#[test]
+fn list_cursor_requires_room_for_a_later_session_id() -> Test {
+    let previous = "ffffffff-ffff-ffff-ffff-fffffffffffe";
+    let last = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+    let row = |id: &str| json!({"session_id":id,"revision":"0","count":0,"head":null,"availability":"unknown"});
+    for history in [V1, V2] {
+        for protocol in [Protocol::V1(history), Protocol::V2(history)] {
+            for (after, sessions, next, valid) in [
+                (None, json!([row(previous)]), Some(previous), true),
+                (Some(previous), json!([row(last)]), None, true),
+                (Some(last), json!([]), None, true),
+                (None, json!([row(previous), row(last)]), None, true),
+                (Some(previous), json!([row(last)]), Some(last), false),
+                (None, json!([row(previous), row(last)]), Some(last), false),
+            ] {
+                let bytes = request("store.list", json!({"after":after,"limit":2}));
+                let call = protocol.decode(&bytes, Phase::Configured, 0)?;
+                check_reply(&call, json!({"sessions":sessions,"next_after":next}), valid)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_header(history: HistoryVersion, header: &str, valid: bool) -> Test {
     check_command(
         history,
