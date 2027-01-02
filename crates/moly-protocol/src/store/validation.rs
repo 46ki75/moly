@@ -211,7 +211,9 @@ impl Request {
                         previous = Some(item.session_id);
                         ordered && summary(item)
                     })
-                    && next_after.is_none_or(|id| !sessions.is_empty() && Some(id) == previous)
+                    && next_after.is_none_or(|id| {
+                        !sessions.is_empty() && Some(id) == previous && !id.0.is_max()
+                    })
             }
             (
                 Command::Inspect { session_id },
