@@ -112,8 +112,11 @@ exercises the public Rust codec and an [independent Python peer](session-store/p
 over actual pipes with synthetic data. It reassembles the branched golden tree,
 tests revision fences, retry identity, ownership changes and discovery, and
 checks malformed replies and size limits. The fixture is one volatile namespace
-per process with empty options and no credentials. It checks v1 structural links
-and v2 run order and bounds, not every typed v1 rule or aggregate snapshot size.
+per process with empty options and no credentials. It checks typed entries,
+v1 structural links and v2 run order and bounds, but not aggregate snapshot size.
+[History v1 cases](session-store/entry_interop.rs) exercise all seven entry kinds
+under both MSSP versions, including malformed data off the selected path,
+atomic rejection and byte-exact reads after a corrected commit.
 [Negotiation cases](session-store/negotiation.rs) check both history versions
 through the Rust codec. [Capacity cases](session-store/capacity_interop.rs)
 check MSSP v2 acquisition, sparse and head-only commits, competing sessions

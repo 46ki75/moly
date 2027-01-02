@@ -100,6 +100,18 @@ fn failed_offers_leave_v2_available_but_success_pins_it() {
 }
 
 #[test]
+fn history_v2_limits_the_number_of_calls_before_admission() {
+    with_peer(|peer| {
+        let runs = Runs::acquire(peer);
+        let mut batch = runs.commit(0, 2, Some(2));
+        batch["entries"][1] = json!(runs.changed(2, "tool_calls", json!(super::tool_calls(33))));
+        peer.raw_rejection("store.commit", &batch, Code::InvalidParams);
+        batch["entries"][1] = json!(runs.changed(2, "tool_calls", json!(super::tool_calls(32))));
+        peer.write("store.commit", &batch, "2");
+    });
+}
+
+#[test]
 fn admission_order_and_per_call_budgets_survive_commit_boundaries() {
     with_peer(|peer| {
         let runs = Runs::acquire(peer);

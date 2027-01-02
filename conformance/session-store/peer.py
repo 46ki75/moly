@@ -1,7 +1,7 @@
 """Disposable MSSP v1/v2 peer for synthetic interoperability tests only.
 
-One channel, one volatile namespace. Check v1 structural links and v2 run
-evidence, not every v1 typed field or the aggregate snapshot byte limit.
+One channel, one volatile namespace. Check typed entries, v1 structural links
+and v2 run evidence, but not the aggregate snapshot byte limit.
 """
 
 import copy
@@ -28,10 +28,20 @@ PARAMS = {
     "store.read": "session_id revision offset limit",
     "store.commit": "session_id claim operation_id base_revision revision head entries",
 }
+ASSISTANT_FIELDS = "kind text tool_calls metadata attribution"
+V1_FIELDS = {
+    "user": "kind text",
+    "assistant": ASSISTANT_FIELDS,
+    "tool_result": "kind assistant_id call_id output",
+    "system_prompt": "kind text",
+    "tools": "kind tools",
+    "provider_state": "kind scope state",
+    "session_metadata": "kind name",
+}
 V2_FIELDS = {
     "start": "kind text",
     "steer": "kind text",
-    "assistant": "kind text tool_calls metadata attribution",
+    "assistant": ASSISTANT_FIELDS,
     "admit": "kind assistant_id max_output_bytes",
     "dispatch": "kind assistant_id call_index",
     "tool_result": "kind dispatch_id output",
@@ -177,26 +187,6 @@ def check_header(text, session_id, history):
     check_size(header)
 
 
-def v1_links(data):
-    require(data.get("kind") in (
-        "user", "assistant", "tool_result", "system_prompt", "tools", "provider_state", "session_metadata",
-    ))
-
-    # Only retain links needed to resolve results on this branch, not payloads.
-    calls, result = set(), None
-    if data["kind"] == "assistant":
-        require(isinstance(data.get("tool_calls"), list))
-        for call in data["tool_calls"]:
-            require(isinstance(call, dict) and isinstance(call.get("id"), str))
-            require(call["id"] and call["id"] not in calls)
-            calls.add(call["id"])
-    elif data["kind"] == "tool_result":
-        assistant, call = data.get("assistant_id"), data.get("call_id")
-        require(isinstance(assistant, str) and isinstance(call, str))
-        result = (assistant, call)
-    return calls, result
-
-
 def nonblank(value):
     # Python counts four extra C0 separators as Unicode whitespace.
     require(isinstance(value, str) and re.search(r"\S|[\x1c-\x1f]", value))
@@ -210,9 +200,16 @@ def check_payload(value, depth=0):
             check_payload(item, depth + 1)
 
 
-def check_assistant(data):
+def check_provider_data(data):
+    if data is not None:
+        require(isinstance(data, dict) and data.keys() == {"format", "value"})
+        nonblank(data["format"])
+        check_payload(data["value"])
+
+
+def check_assistant(data, *, max_calls=None):
     text, calls = data["text"], data["tool_calls"]
-    require(isinstance(calls, list) and len(calls) <= 32)
+    require(isinstance(calls, list) and (max_calls is None or len(calls) <= max_calls))
     require(isinstance(text, str) or (text is None and calls))
     ids = set()
     for call in calls:
@@ -222,28 +219,56 @@ def check_assistant(data):
         require(call["id"] not in ids and isinstance(call["arguments"], dict))
         ids.add(call["id"])
         check_payload(call["arguments"])
-    metadata = data["metadata"]
-    if metadata is not None:
-        require(isinstance(metadata, dict) and metadata.keys() == {"format", "value"})
-        nonblank(metadata["format"])
-        check_payload(metadata["value"])
+    check_provider_data(data["metadata"])
     attribution = data["attribution"]
     if attribution is not None:
         require(isinstance(attribution, dict) and attribution.keys() == {"provider", "binding", "model"})
         for value in attribution.values():
             nonblank(value)
+    return ids
+
+
+def v1_fields(data):
+    # Only retain links needed to resolve results on this branch, not payloads.
+    kind = data["kind"]
+    if kind in ("user", "system_prompt"):
+        require(isinstance(data["text"], str))
+    elif kind == "assistant":
+        return check_assistant(data), None
+    elif kind == "tool_result":
+        identity(data["assistant_id"])
+        nonblank(data["call_id"])
+        check_payload(data["output"])
+        return set(), (data["assistant_id"], data["call_id"])
+    elif kind == "tools":
+        require(isinstance(data["tools"], list))
+        names = set()
+        for tool in data["tools"]:
+            require(isinstance(tool, dict) and tool.keys() == {"name", "description", "input_schema"})
+            nonblank(tool["name"])
+            require(tool["name"] not in names and isinstance(tool["description"], str))
+            names.add(tool["name"])
+            require(isinstance(tool["input_schema"], dict))
+            check_payload(tool["input_schema"])
+    elif kind == "provider_state":
+        scope = data["scope"]
+        require(isinstance(scope, dict) and scope.keys() == {"provider", "binding"})
+        nonblank(scope["provider"])
+        nonblank(scope["binding"])
+        check_provider_data(data["state"])
+    elif kind == "session_metadata":
+        require(data["name"] is None or isinstance(data["name"], str))
+    return set(), None
 
 
 def v2_fields(key, parent, data):
-    kind = data.get("kind")
-    require(isinstance(kind, str) and kind in V2_FIELDS)
-    require(data.keys() == set(V2_FIELDS[kind].split()))
+    kind = data["kind"]
     require(key != parent and (kind == "start" or parent is not None))
     if kind in ("start", "steer"):
         text = data["text"]
         require(isinstance(text, str) and 1 <= len(text.encode()) <= 65536)
     elif kind == "assistant":
-        check_assistant(data)
+        check_assistant(data, max_calls=32)
     elif kind == "admit":
         bounds = data["max_output_bytes"]
         require(data["assistant_id"] == parent and isinstance(bounds, list) and 1 <= len(bounds) <= 32)
@@ -271,6 +296,7 @@ def batch(params, history):
     require(isinstance(entries, list) and len(entries) <= 64)
     if params["head"] is not None:
         identity(params["head"])
+    fields = V2_FIELDS if history == 2 else V1_FIELDS
     links, size = {}, 0
     for text in entries:
         entry, length = record(text)
@@ -284,13 +310,16 @@ def batch(params, history):
         if parent is not None:
             identity(parent)
         require(key not in links and isinstance(data, dict))
-        if data.get("kind") == "assistant":
+        kind = data.get("kind")
+        require(isinstance(kind, str) and kind in fields)
+        if kind == "assistant":
             data.setdefault("metadata", None)
             data.setdefault("attribution", None)
+        require(data.keys() == set(fields[kind].split()))
         if history == 2:
             evidence = (data, v2_fields(key, parent, data))
         else:
-            evidence = v1_links(data)
+            evidence = v1_fields(data)
         links[key] = (parent, evidence)
         check_size(entry)
         last = entry["sequence"]
