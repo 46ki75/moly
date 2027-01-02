@@ -73,10 +73,15 @@ def head_only(marker, attempt, session, claim, scenario):
         return
     reply(rpc, session_id=session, operation_id=operation, revision="3", durable_through="3")
     if scenario == "head_eof":
-        block()
-        os.close(1)
-        return block()
+        return lose_stdout()
     release(session, claim)
+
+
+def lose_stdout():
+    # Keep the peer alive on both sides of EOF to isolate idle pipe loss.
+    block()
+    os.close(1)
+    block()
 
 
 def recovery_commit(session, claim, operation, ack, end):
@@ -254,11 +259,18 @@ def main():
             ids = [params["operation_id"], *(json.loads(e)["id"] for e in params["entries"])]
             assert all(str(UUID(i)) == i and i != claim for i in ids)
             assert params == recovery_commit(session, claim, *ids)
-            if scenario != "recovery_last":
+            if scenario in ("recovery_gate", "recovery_eof"):
+                block()
+            elif scenario != "recovery_last":
                 marker.write_text(" ".join(ids))
+                if scenario == "recovery_conflict":
+                    reply(rpc, code="revision_conflict")
+                    return sys.stdin.buffer.read(1)
                 return  # Lost receipt.
         reply(rpc, session_id=session, operation_id=params["operation_id"],
               revision="7", durable_through="7")
+        if scenario == "recovery_eof":
+            return lose_stdout()
         return release(session, claim)
     if scenario == "head_full":
         return release(session, claim)

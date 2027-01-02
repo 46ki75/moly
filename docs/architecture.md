@@ -231,6 +231,16 @@ never moves the head. Closure explicitly keeps the old selection or selects
 the new end. The [history rules](conversation-history-v2.md#closure-and-unknown-outcomes)
 and recording budget still apply; no other execution evidence is created.
 
+In conformance, the host gives the sole writer and one decision to
+`Recovery::begin` and keeps the owner outside Client tasks. A worker
+runs the low-level write independently. Dropping `wait`, even after it
+returns readiness, leaves the outcome and writer for one synchronous
+`take`. Worker loss returns neither and does not rule out publication.
+The worker arms the idle monitor before queuing its result. Joining the
+worker and taking the result each recheck for observable loss. This
+can fence the writer without erasing a confirmed write or a specific
+refusal. Ambiguous writes still require explicit reconciliation.
+
 The test-only `Writer::fork_evidence` previews the installed selection of
 an idle writer. Like mailbox admission, it requires an unfenced writer,
 a settled **whole tree** and a root or end selection. It borrows the

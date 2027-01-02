@@ -2,7 +2,7 @@
 use super::super::live::{entry, id};
 use super::Refusal::RecoveryCapacity;
 use super::recovery::{
-    Decision, Pin,
+    Decision, Pin, Recovery,
     Selection::{self, Preserve, SelectEnd},
 };
 use super::{Failure, Reconciled, Writer};
@@ -203,7 +203,7 @@ async fn exact_retry_confirms_publication_without_overwriting_newer_selection() 
     Ok(())
 }
 
-fn inspect_attempt(writer: &Writer) -> Test<Pin> {
+pub(super) fn inspect_attempt(writer: &Writer) -> Test<Pin> {
     let review = writer
         .inspect_recovery()?
         .ok_or("missing recovery evidence")?;
@@ -213,7 +213,7 @@ fn inspect_attempt(writer: &Writer) -> Test<Pin> {
     Ok(review.pin)
 }
 
-fn interrupt(selection: Selection) -> Decision {
+pub(super) fn interrupt(selection: Selection) -> Decision {
     Decision::CloseInterrupted {
         run_id: id(1),
         acknowledge_after_inspection: Some(id(4)),
@@ -226,15 +226,19 @@ async fn lost_recovery_receipts_fence_decisions_until_explicit_reconciliation() 
     let dir = tempfile::tempdir()?;
     for scenario in ["recovery_published", "recovery_before"] {
         let marker = dir.path().join(scenario);
-        let mut writer = open(scenario, &marker).await?;
+        let writer = open(scenario, &marker).await?;
         let old = writer.view.grant.claim;
         let prior = inspect_attempt(&writer)?;
         let blocked = inspect_attempt(&writer)?;
         let pin = inspect_attempt(&writer)?;
+        let mut recovery = Recovery::begin(Box::new(writer), pin, interrupt(SelectEnd), 42);
+        handoff::abandon_after_ready(recovery.wait()).await?;
+        let done = recovery.wait().await.take()?;
         assert!(matches!(
-            writer.recover(pin, interrupt(SelectEnd), 42).await,
+            done.outcome,
             Err(Failure::Store(Error::Uncertain))
         ));
+        let mut writer = done.writer;
         assert!(marker.exists() && writer.is_fenced());
         assert!(matches!(writer.inspect_recovery(), Err(Failure::Fenced)));
         assert!(matches!(
@@ -319,14 +323,16 @@ async fn recovery_checks_remaining_commits_and_sequences_without_hiding_evidence
 async fn identical_evidence_and_claim_do_not_make_inspections_transferable() -> Test {
     let dir = tempfile::tempdir()?;
     let mut first = open("recovery_stale", &dir.path().join("first")).await?;
-    let mut second = open("recovery_stale", &dir.path().join("second")).await?;
+    let second = open("recovery_stale", &dir.path().join("second")).await?;
     assert!(first.view.grant.claim == second.view.grant.claim);
     assert!(first.view.entries == second.view.entries);
     let pin = inspect_attempt(&first)?;
-    assert!(matches!(
-        second.recover(pin, interrupt(SelectEnd), 42).await,
-        Err(Failure::StaleInspection)
-    ));
+    let mut recovery = Recovery::begin(Box::new(second), pin, interrupt(SelectEnd), 42);
+    handoff::abandon_after_ready(recovery.wait()).await?;
+    let done = recovery.wait().await.take()?;
+    assert!(matches!(done.outcome, Err(Failure::StaleInspection)));
+    let mut second = done.writer;
+    assert!(second.pending.is_none());
     inspect_attempt(&second)?;
     let foreign = inspect_attempt(&first)?;
     first.release().await?;

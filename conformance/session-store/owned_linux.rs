@@ -5,7 +5,7 @@ use super::super::{
 };
 use super::creation::{Association, Creation};
 use super::peer::{EXECUTION, configure, handoff::abandon_after_ready};
-use super::recovery::{Decision, Selection};
+use super::recovery::{Decision, Recovery, Selection};
 use super::{Failure, Writer};
 use crate::core::Server;
 use crate::core::reconstruction::{Blocked, project};
@@ -673,7 +673,8 @@ async fn exclusive_writer_recovers_confirmed_input_and_failure_without_charging_
 }
 
 #[tokio::test]
-async fn second_page_hidden_dispatch_requires_acknowledgment_then_interrupted_closure() -> Test {
+async fn second_page_hidden_dispatch_requires_acknowledgment_then_interrupted_closure()
+-> crate::tests::Test {
     // The 32nd dispatch is entry 66. Both seed commits leave the root selected.
     let mut entries: Vec<_> = run(32)
         .iter()
@@ -702,7 +703,16 @@ async fn second_page_hidden_dispatch_requires_acknowledgment_then_interrupted_cl
     let ack = || Decision::AcknowledgeAfterInspection {
         dispatch_id: id(66),
     };
-    writer.recover(report.pin, ack(), 32).await?;
+    let pin = report.pin;
+    let mut recovery = Recovery::begin(Box::new(writer), pin, ack(), 32);
+    abandon_after_ready(recovery.wait()).await?;
+    assert!(matches!(
+        fixture.open().await,
+        Err(Failure::Store(Error::Rejected(Code::InUse)))
+    ));
+    let done = recovery.wait().await.take()?;
+    done.outcome?;
+    let mut writer = done.writer;
     assert!(matches!(
         writer.recover(stale, ack(), 33).await,
         Err(Failure::StaleInspection)
@@ -725,17 +735,20 @@ async fn second_page_hidden_dispatch_requires_acknowledgment_then_interrupted_cl
         Err(Failure::InvalidRecovery)
     ));
     let current = acknowledged.inspect_recovery()?.expect("still open").pin;
-    acknowledged
-        .recover(
-            current,
-            Decision::CloseInterrupted {
-                run_id: id(1),
-                acknowledge_after_inspection: None,
-                selection: Selection::Preserve,
-            },
-            34,
-        )
-        .await?;
+    let mut recovery = Recovery::begin(
+        Box::new(acknowledged),
+        current,
+        Decision::CloseInterrupted {
+            run_id: id(1),
+            acknowledge_after_inspection: None,
+            selection: Selection::Preserve,
+        },
+        34,
+    );
+    abandon_after_ready(recovery.wait()).await?;
+    let done = recovery.wait().await.take()?;
+    done.outcome?;
+    let mut acknowledged = done.writer;
     let last = &acknowledged.view.recording.history.entries[67];
     assert!(last.parent_id == Some(id(66)) && last.timestamp_ms == 34);
     entries.push(acknowledged.view.entries[67].clone());
