@@ -1,7 +1,7 @@
 """Disposable MSSP v1/v2 peer for synthetic interoperability tests only.
 
-One channel, one volatile namespace. Check typed entries, v1 structural links
-and v2 run evidence, but not the aggregate snapshot byte limit.
+One channel, one volatile namespace. Check typed entries, v1 structural links,
+v2 run evidence and both whole-tree snapshot byte limits.
 """
 
 import copy
@@ -10,10 +10,12 @@ import math
 import re
 import sys
 import uuid
+from typing import NamedTuple
 
 
 FRAME = 4 * 1024 * 1024
 PAGE = 1024 * 1024
+MAX_SNAPSHOT_BYTES = 67_108_864
 MAX_OUTPUT = PAGE - 512
 MAX_COMMITS = 100_000
 MAX_U64 = (1 << 64) - 1
@@ -166,8 +168,16 @@ def check_size(obj, limit=PAGE):
         raise Failure("invalid_params") from None
 
 
+class Records(NamedTuple):
+    """Validated header or entry batch, with one LF per record in each size."""
+
+    original: int
+    compact: int
+    links: dict
+
+
 def check_header(text, session_id, history):
-    header, _ = record(text)
+    header, size = record(text)
     required = {"type", "format_version", "session_id", "created_at_ms", "scope"}
     require(required <= header.keys() <= required | {"name", "workspace", "forked_from"})
     require(header["type"] == "session" and integer(header["format_version"], history, history))
@@ -184,7 +194,7 @@ def check_header(text, session_id, history):
             identity(fork["entry_id"])
     for key in ("name", "workspace", "forked_from"):
         header.setdefault(key, None)
-    check_size(header)
+    return Records(size + 1, check_size(header) + 1, {})
 
 
 def nonblank(value):
@@ -297,7 +307,7 @@ def batch(params, history):
     if params["head"] is not None:
         identity(params["head"])
     fields = V2_FIELDS if history == 2 else V1_FIELDS
-    links, size = {}, 0
+    links, size, compact = {}, 0, 0
     for text in entries:
         entry, length = record(text)
         size += length
@@ -321,9 +331,9 @@ def batch(params, history):
         else:
             evidence = v1_fields(data)
         links[key] = (parent, evidence)
-        check_size(entry)
+        compact += check_size(entry)
         last = entry["sequence"]
-    return links
+    return Records(size + len(entries), compact + len(entries), links)
 
 
 class RunOrder:
@@ -391,9 +401,12 @@ class RunOrder:
 
 
 class Session:
-    def __init__(self, session_id, header, history):
+    def __init__(self, session_id, header, history, records):
         self.session_id = session_id
         self.header = header
+        # Only the immutable prefix accumulates. Each commit replaces the selection.
+        self.original = records.original
+        self.compact = records.compact
         self.revision = "0"
         self.head = self.claim = None
         self.entries = []
@@ -424,16 +437,21 @@ class Session:
         # One receipt for creation, then one per distinct successful commit.
         return MAX_COMMITS - (len(self.operations) - 1)
 
-    def commit(self, params, links, protocol):
+    def commit(self, params, records, protocol):
         require(params["base_revision"] == self.revision, "revision_conflict")
         if protocol == 2:
             require(self.remaining_commits() > 0, "limit_exceeded")
         entries, head = params["entries"], params["head"]
         require(len(self.entries) + len(entries) <= 100000, "limit_exceeded")
+        selection = check_size(dict(type="selection", head=head, revision=int(params["revision"]))) + 1
+        original = self.original + records.original
+        compact = self.compact + records.compact
+        require(original + selection <= MAX_SNAPSHOT_BYTES, "limit_exceeded")
+
         # Stage both indexes until every new entry and the selection pass.
         graph = self.graph.copy()
         runs = copy.copy(self.runs)
-        for key, (parent, evidence) in links.items():
+        for key, (parent, evidence) in records.links.items():
             require(key not in graph and (parent is None or parent in graph))
             if runs is not None:
                 data, output_size = evidence
@@ -449,7 +467,15 @@ class Session:
                     require(prior != result)
                 require(ancestor == assistant and call in graph[assistant][1])
             graph[key] = (parent, calls, result)
-        require(head is None or head in graph)
+        # As in the history codecs, v1 checks the selected path before compact
+        # size, v2 after it. Both check original bytes before walking the tree.
+        valid_head = head is None or head in graph
+        if runs is None:
+            require(valid_head)
+        require(compact + selection <= MAX_SNAPSHOT_BYTES, "limit_exceeded")
+        if runs is not None:
+            require(valid_head)
+        self.original, self.compact = original, compact
         self.graph, self.runs = graph, runs
         self.entries.extend(entries)
         self.head, self.revision = head, params["revision"]
@@ -503,8 +529,9 @@ class Store:
             revision(params["revision"])
             require(integer(params["offset"], 0, 100000))
         if method == "store.create":
-            check_header(params["header"], sid, self.history)
-        links = batch(params, self.history) if method == "store.commit" else None
+            records = check_header(params["header"], sid, self.history)
+        elif method == "store.commit":
+            records = batch(params, self.history)
         session = self.sessions.get(sid)
         require(session is not None or method == "store.create", "not_found")
         if method == "store.acquire":
@@ -524,9 +551,9 @@ class Store:
             session.claim = None
             return dict(session_id=sid, released=True)
 
-        return self.write(session, method, params, links)
+        return self.write(session, method, params, records)
 
-    def write(self, session, method, params, links):
+    def write(self, session, method, params, records):
         # Check ownership before retrying, but compare changes without claims.
         sid, op = params["session_id"], params["operation_id"]
         change = (method, {k: v for k, v in params.items() if k != "claim"})
@@ -536,10 +563,10 @@ class Store:
             return receipt
         if method == "store.create":
             require(session is None, "already_exists")
-            session = Session(sid, params["header"], self.history)
+            session = Session(sid, params["header"], self.history, records)
             self.sessions[sid] = session
         else:
-            session.commit(params, links, self.protocol)
+            session.commit(params, records, self.protocol)
         receipt = dict(session_id=sid, operation_id=op, revision=session.revision, durable_through=None)
         session.operations[op] = (change, receipt)
         return receipt

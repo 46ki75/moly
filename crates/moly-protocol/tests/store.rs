@@ -6,10 +6,11 @@ mod interop;
 #[path = "../../../conformance/session-store/negotiation.rs"]
 mod negotiation;
 
-fn peer() -> interop::Fixture {
+fn python(script: &str) -> std::process::Command {
     use std::{path::Path, process::Command};
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/session-store/peer.py");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance/session-store")
+        .join(script);
     let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
     command.env_clear().env(
         "PATH",
@@ -20,8 +21,22 @@ fn peer() -> interop::Fixture {
         command.env("SystemRoot", root);
     }
     command.args(["-I", "-S"]).arg(script);
+    command
+}
+
+#[test]
+fn python_peer_checks_both_snapshot_limits_before_publication() -> std::io::Result<()> {
+    let output = python("snapshot.py").output()?;
+    assert!(
+        output.status.success() && output.stdout == b"ok\n",
+        "Python snapshot checks failed"
+    );
+    Ok(())
+}
+
+fn peer() -> interop::Fixture {
     interop::Fixture {
-        command,
+        command: python("peer.py"),
         root: (),
         namespace: "fixture",
         options: serde_json::json!({}),
