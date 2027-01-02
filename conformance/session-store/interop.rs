@@ -10,6 +10,8 @@ use std::{
 
 #[path = "capacity_interop.rs"]
 mod capacity_interop;
+#[path = "entry_interop.rs"]
+mod entry_interop;
 #[path = "run_interop.rs"]
 mod run_interop;
 
@@ -156,6 +158,12 @@ impl Peer {
 
 fn operation(n: u32) -> String {
     format!("11111111-1111-4111-8111-{n:012}")
+}
+
+fn tool_calls(count: usize) -> Vec<Value> {
+    (0..count)
+        .map(|i| json!({"id":i.to_string(),"name":"echo","arguments":{}}))
+        .collect()
 }
 
 fn exercise(peer: &mut Peer) {
@@ -479,7 +487,7 @@ fn version_negotiation_distinguishes_unsupported_and_malformed() {
 fn owned(peer: &mut Peer) -> Value {
     peer.call(
         "initialize",
-        &json!({"protocol_version":1,"history_version":1}),
+        &json!({"protocol_version":peer.protocol.number(),"history_version":1}),
     );
     peer.configure();
     let header = BRANCHED.lines().next().expect("header");
