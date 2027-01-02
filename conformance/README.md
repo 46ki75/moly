@@ -97,8 +97,9 @@ identification, the fork warning and single-use answers across redraws,
 withdrawal and failed output. They use synthetic decisions, not REPL input,
 and never delete data.
 
-The [workspace tests](session-store/cli_location.rs) check a single
-proposed execution location with injected answers and memory sinks.
+The [workspace tests](session-store/cli_location.rs) compare original and
+proposed Agent Server locations. They check delayed answers across redraws,
+failed output, separate UIs and switches between continuation and deletion.
 They do not resume a session. Separately, the [v3 queue tests](state-transitions/messages.rs)
 use two Clients, a standalone Server, the bundled Provider and loopback
 HTTP. They check which directory the bundled file reader uses when an

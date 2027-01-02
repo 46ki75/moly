@@ -8,6 +8,7 @@ mod latest;
 mod location;
 mod notice;
 mod picker;
+mod review;
 
 #[path = "../../../conformance/session-store/cli_saving.rs"]
 mod tests;
