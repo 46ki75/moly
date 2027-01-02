@@ -113,7 +113,11 @@ over actual pipes with synthetic data. It reassembles the branched golden tree,
 tests revision fences, retry identity, ownership changes and discovery, and
 checks malformed replies and size limits. The fixture is one volatile namespace
 per process with empty options and no credentials. It checks typed entries,
-v1 structural links and v2 run order and bounds, but not aggregate snapshot size.
+v1 structural links, v2 run order and bounds, and both snapshot size limits.
+[Snapshot cases](session-store/snapshot.py) call the Python request handler
+directly for all four version pairs. They fill a branched tree to 64 MiB in
+both encodings, check each one-byte overflow independently, and verify retries
+and selection-only changes at the boundary.
 [History v1 cases](session-store/entry_interop.rs) exercise all seven entry kinds
 under both MSSP versions, including malformed data off the selected path,
 atomic rejection and byte-exact reads after a corrected commit.
@@ -137,9 +141,9 @@ individual frames, not channel state.
 Run `cargo test --locked -p moly-store` to exercise the same
 [process suite](session-store/interop.rs) against the bundled Rust
 [volatile reference](../docs/session-store-protocol.md#volatile-reference-implementation).
-Unlike the Python fixture it validates the complete negotiated snapshot before
-publishing a change. A reduced-capacity unit test checks instance-wide
-accounting and retries. Neither volatile process provides durable storage.
+The Rust Store revalidates the complete negotiated snapshot before publishing
+a change. A reduced-capacity unit test checks instance-wide accounting and
+retries. Neither volatile process provides durable storage.
 
 On Linux the same command exercises the
 [JSONL mode](../docs/session-store-protocol.md#linux-jsonl-implementation)
