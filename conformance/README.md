@@ -268,11 +268,15 @@ and an empty tree after reopening. These tests do not resolve Git worktrees
 or display a CLI notice.
 The [scripted peer](session-store/owned_peer.py) simulates receipt loss
 and changes across processes; its durability echo is not a persistence
-test. On Linux, [JSONL cases](session-store/owned_linux.rs) use a disposable
+test. [Recovery waits](session-store/recovery.rs) cover dropped waits
+before and after a receipt, worker loss, unconfirmed writes, local refusal
+and channel loss while queued or awaiting handoff.
+On Linux, [JSONL cases](session-store/owned_linux.rs) use a disposable
 private root with the bundled binary next to the profile's `deps` directory
 or an explicit `MOLY_TEST_STORE_BIN` override. The writer cases exercise
 synthetic decisions on pinned inspections, acknowledgment and interrupted
-closure, including projection after reopening. They do not establish user
+closure, including exclusive ownership through an abandoned wait and
+projection after reopening. They do not establish user
 consent or involve live activation, inference, tools or the CLI.
 
 The writer tests also check fork evidence after reconciliation and at

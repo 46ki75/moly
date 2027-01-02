@@ -1,13 +1,17 @@
 //! Translate an explicit decision on a reconciled view into recovery evidence.
 //! The caller must independently establish interruption (no live work), Client
 //! authority, activation and user inspection. None follows from stored history.
-use super::{Failure, Writer};
+use super::{Failure, Writer, probe, worker};
 use Failure::{Fenced, Inconsistent, InvalidRecovery, Refused, StaleInspection};
 use moly_protocol::history::{
     EntryId, ToolCall,
     v2::{ConversationHistory, Disposition, EntryData, HistoryEntry, HistoryRecord},
 };
-use std::sync::Arc;
+use std::{sync::Arc, task::Waker};
+use tokio::task::JoinHandle;
+
+#[path = "../../../../../../conformance/session-store/recovery.rs"]
+mod tests;
 
 /// Correlates one immutable installed view, not a claim or permission.
 /// Keeping a pin alive does not retain the sensitive history or the writer.
@@ -41,6 +45,81 @@ pub(in crate::core) enum Decision {
         acknowledge_after_inspection: Option<EntryId>,
         selection: Selection,
     },
+}
+
+/// The host retains this owner outside Client tasks until synchronous
+/// handoff. Dropping a wait must not abandon either the exchange or its result.
+#[must_use]
+pub(in crate::core) struct Recovery(Phase);
+
+enum Phase {
+    Pending(JoinHandle<Completion>),
+    Complete(Slot),
+}
+
+type Slot = Option<Result<Completion, Failure>>;
+
+#[must_use]
+pub(in crate::core) struct Completion {
+    // A confirmed write can outlive the claim. Conversely, local refusal
+    // can return a usable writer. Neither fact determines the other.
+    pub(in crate::core) writer: Box<Writer>,
+    pub(in crate::core) outcome: Result<(), Failure>,
+}
+
+impl Recovery {
+    pub(in crate::core) fn begin(
+        writer: Box<Writer>,
+        pin: Pin,
+        decision: Decision,
+        timestamp_ms: u64,
+    ) -> Self {
+        Self::begin_with(writer, pin, decision, timestamp_ms, Waker::noop().clone())
+    }
+
+    fn begin_with(
+        mut writer: Box<Writer>,
+        pin: Pin,
+        decision: Decision,
+        timestamp_ms: u64,
+        handoff: Waker,
+    ) -> Self {
+        Self(Phase::Pending(worker(move || async move {
+            let outcome = writer.recover(pin, decision, timestamp_ms).await;
+            // Arm even on local refusal, before the completion can sit queued.
+            probe(&mut writer, &handoff);
+            Completion { writer, outcome }
+        })))
+    }
+
+    /// Only readiness is borrowed. A cancelled join may discard even a
+    /// completed wait without consuming the result or releasing the writer.
+    pub(in crate::core) async fn wait(&mut self) -> Ready<'_> {
+        if let Phase::Pending(job) = &mut self.0 {
+            let result = job.await.map_err(|_| Failure::WorkerLost).map(|mut done| {
+                probe(&mut done.writer, Waker::noop());
+                done
+            });
+            self.0 = Phase::Complete(Some(result));
+        }
+        let Phase::Complete(slot) = &mut self.0 else {
+            unreachable!("worker joined")
+        };
+        Ready(slot)
+    }
+}
+
+#[must_use]
+pub(in crate::core) struct Ready<'a>(&'a mut Slot);
+
+impl Ready<'_> {
+    /// Transfer once, directly into host ownership. As with a drained
+    /// mailbox, further attempts are fenced.
+    pub(in crate::core) fn take(self) -> Result<Completion, Failure> {
+        let mut done = self.0.take().ok_or(Fenced)??;
+        probe(&mut done.writer, Waker::noop());
+        Ok(done)
+    }
 }
 
 fn attempt(history: &ConversationHistory, dispatch_id: EntryId) -> Result<Attempt<'_>, Failure> {
@@ -86,7 +165,8 @@ impl Writer {
         }))
     }
 
-    pub(in crate::core) async fn recover(
+    // Low-level worker operation, also exercised directly by writer tests.
+    pub(super) async fn recover(
         &mut self,
         pin: Pin,
         decision: Decision,
